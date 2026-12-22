@@ -1,0 +1,5 @@
+@import "tailwindcss";
+
+/* htmx 4 loading indicator: visible only while a request is in flight. */
+.htmx-indicator { opacity: 0; transition: opacity 200ms ease 200ms; }
+.htmx-request .htmx-indicator { opacity: 1; }

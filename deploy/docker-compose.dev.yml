@@ -1,0 +1,16 @@
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: containix
+      POSTGRES_PASSWORD: containix
+      POSTGRES_DB: containix_test
+    ports:
+      - "55432:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U containix -d containix_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 10

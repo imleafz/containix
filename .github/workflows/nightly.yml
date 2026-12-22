@@ -1,0 +1,29 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: 漏洞检查
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: 全量测试
+        run: go test -race ./...
+      - name: 关键 E2E
+        run: mise run test-e2e

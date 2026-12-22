@@ -1,0 +1,23 @@
+# 产品规格
+
+[English](../en/spec.md)
+
+Containix 通过单一控制面统一管理 Docker Standalone、Docker Swarm 与 Kubernetes。节点可直接连接（socket/TCP），也可通过仅出站的 Agent 隧道接入。
+
+## v0.1.0 范围
+
+以旧实现的完整能力面为目标，从零重建。主要领域：
+
+- 认证、用户、团队、角色、细粒度 RBAC 与多租户隔离
+- 环境、节点、Agent、隧道、归属租约与事件流
+- Docker 资源、Compose、standalone 部署 saga 与 Swarm Stacks
+- Kubernetes 资源与 Helm；镜像扫描与部署阻断
+- 审计、合规导出、企业身份（OIDC/LDAP/SAML/SCIM）、通知
+- 节点文件访问、Agent 批量升级编排、团队配额与白标
+- 服务端渲染 Web 界面，以及面向自动化与 API Key 的版本化 JSON API
+
+## 非功能决策
+
+多副本/HA、选主、outbox、限流范围与审计防篡改等能力在 Phase 1 按实际需求逐项决定并落 ADR，不做隐式继承。
+
+v1.0.0 之前不承诺数据库迁移；发布文档会明确说明。

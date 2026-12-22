@@ -1,0 +1,95 @@
+# mise 是工具版本与 run 任务的唯一事实源。
+# 官方文档：https://mise.jdx.dev
+# 更新策略：锁定版本 + Renovate；优先采用最新稳定版。
+
+[settings]
+lockfile = true
+lockfile_platforms = ["macos-arm64", "linux-x64"]
+
+[tools]
+go = "1.27.5"
+node = "26.15.1"
+pnpm = "12.30.1"
+"github:a-h/templ" = "0.3.1118"
+actionlint = "1.7.12"
+golangci-lint = "2.16.0"
+
+[env]
+CGO_ENABLED = "0"
+
+[tasks.install]
+description = "Install all tools and web dependencies from lockfiles"
+run = ["mise install --locked", "pnpm -C web install --frozen-lockfile"]
+
+[tasks.setup]
+description = "First-time local setup"
+run = ["mise run install", "mkdir -p .tmp"]
+
+[tasks.generate]
+description = "Generate templ Go code"
+run = "templ generate"
+
+[tasks.assets]
+description = "Build embedded web assets"
+run = "pnpm -C web run assets"
+
+[tasks.build]
+description = "Build both binaries into dist/"
+run = [
+  "mise run generate",
+  "mkdir -p dist",
+  "go build -trimpath -o dist/containix ./cmd/containix",
+  "go build -trimpath -o dist/containix-agent ./cmd/containix-agent",
+]
+
+[tasks.dev]
+description = "Run the server locally"
+run = "go run ./cmd/containix"
+
+[tasks.fmt]
+description = "Format Go code"
+run = "gofmt -w cmd internal tools e2e"
+
+[tasks.fmt-check]
+description = "Check Go formatting"
+run = "sh -c 'unformatted=$(gofmt -l cmd internal tools e2e); test -z \"$unformatted\" || { echo \"$unformatted\"; exit 1; }'"
+
+[tasks.lint]
+description = "Static checks"
+run = ["go vet ./...", "golangci-lint run ./...", "actionlint"]
+
+[tasks.test]
+description = "Unit and contract tests"
+run = "go test ./..."
+
+[tasks.test-e2e]
+description = "Critical browser workflows (requires Chrome)"
+run = "CONTAINIX_E2E=1 go test ./e2e -count=1"
+
+[tasks.docs-check]
+description = "Validate bilingual docs and links"
+run = "go run ./tools/docscheck"
+
+[tasks.verify]
+description = "Pre-merge gate"
+run = ["mise run fmt-check", "mise run lint", "mise run test", "mise run docs-check"]
+
+[tasks.db-up]
+description = "Start development PostgreSQL"
+run = "docker compose -f deploy/docker-compose.dev.yml up -d db"
+
+[tasks.db-down]
+description = "Stop development PostgreSQL"
+run = "docker compose -f deploy/docker-compose.dev.yml down"
+
+[tasks.db-reset]
+description = "Recreate development PostgreSQL"
+run = "docker compose -f deploy/docker-compose.dev.yml down -v && docker compose -f deploy/docker-compose.dev.yml up -d db"
+
+[tasks.image-build]
+description = "Build the server image"
+run = "docker build -t containix:dev ."
+
+[tasks.clean]
+description = "Remove generated outputs and temp files"
+run = "rm -rf dist .tmp/playwright .tmp/artifacts"

@@ -1,0 +1,25 @@
+# Containix
+
+[English](./README.md)
+
+Containix 是一个私有化部署的容器与编排管理平台，通过单一控制面统一管理 Docker Standalone、Docker Swarm 与 Kubernetes。本仓库是基于 Go 1.27 与 htmx 4 的全新实现。
+
+当前状态：v1.0.0 之前的实验性开发；v1.0.0 之前的版本不承诺数据库兼容性。
+
+## 快速开始
+
+```bash
+mise install
+mise run setup
+mise run dev
+```
+
+常用任务：`mise run verify`、`mise run test-e2e`、`mise run image-build`。任务定义以 [mise.toml](./mise.toml) 为准。
+
+## 项目文档
+
+- [英文文档索引](./docs/en/README.md)
+- [中文文档索引](./docs/zh-CN/README.md)
+- [语言选择页](./docs/README.md)
+
+Web 界面由 templ 与 htmx 4 服务端渲染；同时提供版本化 JSON API 供自动化与 API Key 使用。两者共用同一 service 层。

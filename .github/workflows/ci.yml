@@ -1,0 +1,105 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      docs: ${{ steps.detect.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - id: detect
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          else
+            changed=$(git diff --name-only "HEAD~1..HEAD")
+          fi
+          echo "$changed" > .tmp-changed-files
+          if grep -Eq '^(cmd/|internal/|web/|schema/|tools/|e2e/|go\.mod|go\.sum|mise\.toml|mise\.lock|Dockerfile)' <<< "$changed"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -Eq '^(docs/|README|AGENTS|\.github/)' <<< "$changed"; then
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  go:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: 安装 mise 工具
+        run: |
+          curl https://mise.run | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mise install --locked
+      - name: 格式与静态检查
+        run: mise run fmt-check && mise run lint
+      - name: 单元测试
+        run: mise run test
+      - name: 构建二进制
+        run: mise run build
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: 双语文档检查
+        run: go run ./tools/docscheck
+
+  e2e:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: 运行关键 E2E
+        run: mise run test-e2e
+
+  ci-ok:
+    if: always()
+    needs: [changes, go, docs, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 汇总检查结果
+        shell: bash
+        run: |
+          results='${{ toJSON(needs.*.result) }}'
+          echo "$results"
+          if grep -Eq '"(failure|cancelled)"' <<< "$results"; then
+            exit 1
+          fi

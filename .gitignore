@@ -1,0 +1,86 @@
+# ============================================================
+# Containix .gitignore
+# 原则：只排除可再生的和本机专属的产物。
+# ============================================================
+
+# ---------- 构建产物 ----------
+/dist/
+/bin/
+/build/
+internal/ui/static/app.js
+internal/ui/static/app.css
+*.exe
+*.exe~
+*.test
+*.out
+*.prof
+coverage.out
+/coverage/
+
+# ---------- 依赖与缓存 ----------
+node_modules/
+web/node_modules/
+.pnpm-store/
+.cache/
+.mise/
+mise.local.toml
+.golangci-lint.cache/
+__pycache__/
+
+# ---------- 运行数据与密钥 ----------
+/data/
+e2e/data/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+!*.key.example
+secret.key
+/logs/
+*.log
+
+# ---------- 临时目录与工具私有目录 ----------
+.tmp/
+.tmp*/
+.tmp_data/
+*DATA_DIR/
+.worktrees/
+.worktree/
+/worktrees/
+*.worktree
+.openchamber/
+.playwright/
+.playwright-cli/
+.playwright-mcp/
+crypto-gm/
+
+# ---------- 编辑器与 IDE ----------
+.idea/
+.vscode/*
+!/.vscode/extensions.json
+!/.vscode/settings.json.example
+*.iml
+*.swp
+*.swo
+*~
+
+# ---------- 操作系统文件 ----------
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+.directory
+
+!.gitkeep

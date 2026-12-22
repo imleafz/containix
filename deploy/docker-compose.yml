@@ -1,0 +1,14 @@
+services:
+  server:
+    build: ..
+    image: containix:dev
+    ports:
+      - "8090:8090"
+    environment:
+      CONTAINIX_ADDR: ":8090"
+      CONTAINIX_DATA_DIR: "/data"
+    volumes:
+      - containix-data:/data
+
+volumes:
+  containix-data:

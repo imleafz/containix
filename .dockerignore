@@ -1,0 +1,17 @@
+# 白名单式构建上下文：文档、测试、CI 与本机工具文件不进入镜像上下文。
+*
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!web/
+!web/**
+!schema/
+!schema/**
+!go.mod
+!go.sum
+!mise.toml
+!mise.lock
+!Dockerfile
+
+web/node_modules/

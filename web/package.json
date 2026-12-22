@@ -1,0 +1,21 @@
+{
+  "name": "containix-web-assets",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.30.1",
+  "scripts": {
+    "assets": "pnpm run assets:js && pnpm run assets:css",
+    "assets:js": "esbuild src/app.ts --bundle --minify --target=es2022 --outfile=../internal/ui/static/app.js",
+    "assets:css": "tailwindcss -i src/input.css -o ../internal/ui/static/app.css --minify"
+  },
+  "dependencies": {
+    "@xterm/xterm": "6.0.0",
+    "codemirror": "6.0.2",
+    "htmx.org": "4.0.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "esbuild": "0.28.2",
+    "tailwindcss": "4.3.5"
+  }
+}
