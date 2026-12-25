@@ -18,6 +18,9 @@ const (
 	MetricRateLimitEvictionsTotal      = "containix_rate_limit_evictions_total"
 	MetricRateLimitErrorsTotal         = "containix_rate_limit_errors_total"
 	MetricReplicaDraining              = "containix_replica_draining"
+	MetricLeaderLeaseHeld              = "containix_leader_lease_held"
+	MetricLeaderLeaseTerm              = "containix_leader_lease_term"
+	MetricTasks                        = "containix_tasks"
 	MetricForwardedHeaderRejectedTotal = "containix_http_forwarded_header_rejected_total"
 	MetricRequestIDFallbackTotal       = "containix_http_request_id_fallback_total"
 )
@@ -26,6 +29,8 @@ const (
 var (
 	ReadyProbeChecks         = []string{"database", "storage"}
 	RateLimitTiers           = []string{"auth_ip", "auth_account", "api_default", "tool"}
+	LeaderLeaseNames         = []string{"maintenance"}
+	TaskStateLabelVals       = []string{"queued", "running"}
 	ForwardedHeaderLabelVals = []string{"forwarded", "x_forwarded_for", "x_forwarded_proto", "x_forwarded_host"}
 )
 
@@ -37,6 +42,8 @@ const (
 	LabelTier      = "tier"
 	LabelHeader    = "header"
 	LabelOperation = "operation"
+	LabelLease     = "lease"
+	LabelState     = "state"
 
 	RouteUnmatched = "unmatched"
 )
@@ -67,6 +74,9 @@ type Baseline struct {
 	RateLimitEvictions *Counter
 	RateLimitErrors    *Counter
 	ReplicaDraining    *Gauge
+	LeaderLeaseHeld    *GaugeVec
+	LeaderLeaseTerm    *GaugeVec
+	Tasks              *GaugeVec
 	ForwardedHeaderRej *CounterVec
 	RequestIDFallbacks *Counter
 }
@@ -96,6 +106,9 @@ func NewBaseline(version, role, goVersion string) *Baseline {
 		RateLimitEvictions: NewCounter(MetricRateLimitEvictionsTotal, "Rate-limit bucket LRU evictions."),
 		RateLimitErrors:    NewCounter(MetricRateLimitErrorsTotal, "Internal rate-limiter errors (fail-open)."),
 		ReplicaDraining:    NewGauge(MetricReplicaDraining, "Whether this replica is draining (1 draining, 0 active)."),
+		LeaderLeaseHeld:    NewGaugeVec(MetricLeaderLeaseHeld, "Whether this replica holds a singleton lease (1 held, 0 not held).", []string{LabelLease}),
+		LeaderLeaseTerm:    NewGaugeVec(MetricLeaderLeaseTerm, "Current held singleton lease term (0 when not held).", []string{LabelLease}),
+		Tasks:              NewGaugeVec(MetricTasks, "Current task queue counts by state.", []string{LabelState}),
 		ForwardedHeaderRej: NewCounterVec(MetricForwardedHeaderRejectedTotal, "Malformed or untrusted forwarding headers rejected.",
 			[]string{LabelHeader}),
 		RequestIDFallbacks: NewCounter(MetricRequestIDFallbackTotal, "Request ID generation fallbacks after CSPRNG failure."),
@@ -104,7 +117,8 @@ func NewBaseline(version, role, goVersion string) *Baseline {
 		b.BuildInfo, b.HTTPRequests, b.HTTPDuration, b.HTTPInFlight, b.Ready,
 		b.ReadyProbeFailures, b.ReadyProbeDuration, b.DBUp, b.DBErrors,
 		b.RateLimitRejected, b.RateLimitBuckets, b.RateLimitEvictions, b.RateLimitErrors,
-		b.ReplicaDraining, b.ForwardedHeaderRej, b.RequestIDFallbacks,
+		b.ReplicaDraining, b.LeaderLeaseHeld, b.LeaderLeaseTerm, b.Tasks,
+		b.ForwardedHeaderRej, b.RequestIDFallbacks,
 	} {
 		reg.MustRegister(f)
 	}
@@ -123,6 +137,13 @@ func NewBaseline(version, role, goVersion string) *Baseline {
 	}
 	for _, header := range ForwardedHeaderLabelVals {
 		b.ForwardedHeaderRej.Ensure(header)
+	}
+	for _, lease := range LeaderLeaseNames {
+		b.LeaderLeaseHeld.Ensure(lease)
+		b.LeaderLeaseTerm.Ensure(lease)
+	}
+	for _, state := range TaskStateLabelVals {
+		b.Tasks.Ensure(state)
 	}
 	b.DBErrors.Ensure("ping")
 	return b

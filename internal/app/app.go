@@ -9,7 +9,11 @@ import (
 
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/crypto"
+	"github.com/imleafz/containix/internal/events"
+	"github.com/imleafz/containix/internal/ha"
 	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/store"
+	"github.com/imleafz/containix/internal/worker"
 )
 
 // App 持有组合根装配的依赖与生命周期。
@@ -18,12 +22,16 @@ type App struct {
 	log         *slog.Logger
 	srv         *server.Server
 	cryptoSuite *crypto.Suite
+	runtime     *runtimeState
+	ownsStore   bool
 	closeOnce   sync.Once
 }
 
 // New 构造组合根；不产生任何 IO 副作用或监听。
 // 标准 provider 与只读密钥环在此按配置构造：密钥环缺失时允许无密钥单进程启动
 // （加密等写操作 fail-closed 返回 ErrKeyringMissing）；密钥环非法/不受支持时失败。
+// 该构造不打开 Store 或启动 worker/outbox 后台运行时（保留给测试/最小启动）；
+// 需要完整服务端组合根时使用 NewWithStore 或 RunFromEnv。
 func New(cfg config.Config, log *slog.Logger, opts ...server.Option) (*App, error) {
 	cryptoSuite, err := crypto.NewDefaultSuite(cfg.KeyringFile)
 	if err != nil {
@@ -36,12 +44,99 @@ func New(cfg config.Config, log *slog.Logger, opts ...server.Option) (*App, erro
 	return &App{cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite}, nil
 }
 
+// NewWithStore 构造带数据库运行时的组合根（App 接管 Store 生命周期并在停机时关闭）。
+// 自动注入 Store 给 /ready 数据库连通性探测，并按 ROLE 装配 outbox、副本心跳、
+// 选主与 worker：api 不运行 worker/leader；worker/all 运行任务与 leader；所有角色
+// 运行 outbox 监听/分发。构造本身不产生 IO/监听；Start 时注册副本并启动后台组件。
+func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...server.Option) (*App, error) {
+	if st == nil {
+		return nil, errors.New("app: nil store")
+	}
+	cryptoSuite, err := crypto.NewDefaultSuite(cfg.KeyringFile)
+	if err != nil {
+		return nil, err
+	}
+	srvOpts := append([]server.Option{server.WithDB(st)}, opts...)
+	srv, err := server.New(cfg, log, srvOpts...)
+	if err != nil {
+		return nil, err
+	}
+	rt, err := newRuntimeState(cfg, log, st, srv.Metrics())
+	if err != nil {
+		return nil, err
+	}
+	return &App{
+		cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite,
+		runtime: rt, ownsStore: true,
+	}, nil
+}
+
 // CryptoSuite 返回组合根构造的密码门面（已含 provider 与只读密钥环）。
 func (a *App) CryptoSuite() crypto.CryptoSuite { return a.cryptoSuite }
 
-// Start 绑定监听并启动角色对应的 HTTP 服务（worker 仅绑定运维监听）。
+// Store 返回组合根持有的 Store（未注入时为 nil）。
+func (a *App) Store() *store.Store {
+	if a.runtime == nil {
+		return nil
+	}
+	return a.runtime.store
+}
+
+// Outbox 返回运行时事件 outbox（未注入 Store 时为 nil）。
+func (a *App) Outbox() *events.Outbox {
+	if a.runtime == nil {
+		return nil
+	}
+	return a.runtime.outbox
+}
+
+// Queue 返回任务队列访问层（未注入 Store 时为 nil）。
+func (a *App) Queue() *worker.Queue {
+	if a.runtime == nil {
+		return nil
+	}
+	return a.runtime.queue
+}
+
+// Worker 返回 worker 运行时（api 角色或未注入 Store 时为 nil）。
+func (a *App) Worker() *worker.Worker {
+	if a.runtime == nil {
+		return nil
+	}
+	return a.runtime.worker
+}
+
+// Leader 返回 leader 管理器（api 角色或未注入 Store 时为 nil）。
+func (a *App) Leader() *ha.LeaderManager {
+	if a.runtime == nil {
+		return nil
+	}
+	return a.runtime.leader
+}
+
+// RegisterTaskHandler 注册任务处理器（必须在 Start 前调用；api 角色不可用）。
+func (a *App) RegisterTaskHandler(taskType string, handler worker.Handler) error {
+	if a.runtime == nil {
+		return errors.New("app: runtime not configured")
+	}
+	return a.runtime.RegisterHandler(taskType, handler)
+}
+
+// Start 启动运行时与角色对应的 HTTP 服务（worker 仅绑定运维监听）。
 func (a *App) Start() error {
+	if a.runtime != nil {
+		if err := a.runtime.Start(); err != nil {
+			a.closeResources()
+			return err
+		}
+	}
 	if err := a.srv.Start(); err != nil {
+		if a.runtime != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownCleanupGrace)
+			_ = a.runtime.Shutdown(ctx)
+			cancel()
+		}
+		a.closeResources()
 		return err
 	}
 	if a.cfg.Role.RunsWorker() {
@@ -76,11 +171,16 @@ func (a *App) Start() error {
 // Addr 返回实际绑定的监听地址。
 func (a *App) Addr() string { return a.srv.Addr() }
 
-// Wait 等待服务异常退出或 ctx 取消后按 SHUTDOWN_TIMEOUT 优雅停机，并释放配置锁。
+// Wait 等待服务异常退出或 ctx 取消后按 SHUTDOWN_TIMEOUT 优雅停机，并释放配置锁与 Store。
 func (a *App) Wait(ctx context.Context) error {
-	defer a.closeConfig()
+	defer a.closeResources()
 	select {
 	case err := <-a.srv.Done():
+		if a.runtime != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)
+			_ = a.runtime.Shutdown(shutdownCtx)
+			cancel()
+		}
 		return err
 	case <-ctx.Done():
 		a.log.Info("service shutting down", "event", "server.shutdown_start", "timeout", a.cfg.ShutdownTimeout.String())
@@ -89,34 +189,61 @@ func (a *App) Wait(ctx context.Context) error {
 		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)
 		defer cancel()
-		err := a.srv.Shutdown(shutdownCtx)
-		if err != nil {
-			a.log.Warn("graceful shutdown failed", "event", "server.shutdown_error", "error", err)
+		var (
+			serverErr  error
+			runtimeErr error
+			wg         sync.WaitGroup
+		)
+		if a.runtime != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtimeErr = a.runtime.Shutdown(shutdownCtx)
+			}()
+		}
+		serverErr = a.srv.Shutdown(shutdownCtx)
+		wg.Wait()
+		if runtimeErr != nil {
+			a.log.Warn("worker runtime shutdown incomplete", "event", "runtime.shutdown_error", "error_class", "shutdown_error")
+		}
+		if serverErr != nil {
+			a.log.Warn("graceful shutdown failed", "event", "server.shutdown_error", "error", serverErr)
 		} else {
 			a.log.Info("service stopped", "event", "server.shutdown_complete")
 		}
-		return err
+		if serverErr != nil {
+			return serverErr
+		}
+		return runtimeErr
 	}
 }
 
-func (a *App) closeConfig() {
+func (a *App) closeResources() {
 	a.closeOnce.Do(func() {
+		if a.runtime != nil {
+			a.runtime.Close()
+		}
+		if a.ownsStore && a.runtime != nil && a.runtime.store != nil {
+			if err := a.runtime.store.Close(); err != nil {
+				a.log.Warn("release store failed", "event", "store.close_error", "error", err)
+			}
+		}
 		if err := a.cfg.Close(); err != nil {
 			a.log.Warn("release config resources failed", "event", "config.close_error", "error", err)
 		}
 	})
 }
 
-// Run 启动角色生命周期直到 ctx 取消或异常退出，并释放配置持有的锁资源。
+// Run 启动角色生命周期直到 ctx 取消或异常退出，并释放配置与 Store 资源。
 func (a *App) Run(ctx context.Context) error {
-	defer a.closeConfig()
 	if err := a.Start(); err != nil {
+		a.closeResources()
 		return err
 	}
 	return a.Wait(ctx)
 }
 
-// RunFromEnv 从进程环境加载配置、构造日志并运行服务端，返回退出错误。
+// RunFromEnv 从进程环境加载配置、打开并初始化 Store、构造日志与运行时，返回退出错误。
 func RunFromEnv(ctx context.Context) error {
 	// 初始 logger 仅含固定字段，日志级别在配置加载后应用。
 	boot := NewLogger(os.Stdout, slog.LevelInfo, "")
@@ -126,8 +253,16 @@ func RunFromEnv(ctx context.Context) error {
 		return err
 	}
 	log := NewLogger(os.Stdout, cfg.LogLevel, cfg.Role)
-	a, err := New(cfg, log)
+	st, err := openStore(ctx, cfg)
 	if err != nil {
+		log.Error("data store initialization failed", "event", "data.init_failed", "error_class", "store_init_failed")
+		_ = cfg.Close()
+		return err
+	}
+	a, err := NewWithStore(cfg, log, st)
+	if err != nil {
+		_ = st.Close()
+		_ = cfg.Close()
 		log.Error("composition root failed", "event", "app.init_failed", "error", err)
 		return err
 	}
@@ -136,4 +271,28 @@ func RunFromEnv(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func openStore(ctx context.Context, cfg config.Config) (*store.Store, error) {
+	var (
+		st  *store.Store
+		err error
+	)
+	switch cfg.DBDriver {
+	case "postgres":
+		st, err = store.Open(ctx, store.DialectPostgres, cfg.DatabaseURL.Value())
+	case "sqlite":
+		st, err = store.Open(ctx, store.DialectSQLite, store.SQLiteDatabasePath(cfg.DataDir),
+			store.WithHeldLockFile(cfg.SQLiteLockFile()))
+	default:
+		return nil, errors.New("app: unsupported database driver")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := st.Initialize(ctx); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	return st, nil
 }

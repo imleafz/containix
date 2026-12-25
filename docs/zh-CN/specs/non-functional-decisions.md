@@ -2,7 +2,7 @@
 
 [English](../../en/specs/non-functional-decisions.md)
 
-> 状态：**草案，待评审**（issue #30）。本文记录目标模式下的可执行决策，不表示任何能力已实现或已评审通过。
+> 状态：**草案，待评审**（issue #30）。本文记录目标模式下的可执行决策，不表示任何能力已实现或已评审通过。实现进展：#44 已落地 NF-02/NF-04/NF-10 底座与 NF-03 SQLite fail-closed 运行期实现（`internal/events`/`internal/ha`/`internal/worker`，见 [ADR 0027](../adr/0027-outbox-events-and-worker-runtime.md)）；其余能力与下游领域仍按各自 issue 落地。
 >
 > 关系：产品范围见[产品规格](../spec.md)，功能面与兼容处置见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，架构概览见[系统架构](../architecture.md)，数据不变量见[数据模型](../data-model.md)，部署与运维见[部署](../deployment.md)/[运维](../operations.md)。决策依据与备选方案记录在 [ADR 0006–0015](../adr/README.md)；schema 表名/列名/索引已由 #31 定稿（见[数据模型](../data-model.md)），错误外壳/错误码全集由 #33 定稿（见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，草案，待评审），认证与限流档位数值由 #32 形成草案（待评审，见[安全基线](./security-baseline.md)与 [ADR 0016–0018](../adr/README.md)），配置项汇总由 #36/#38 落地。
 

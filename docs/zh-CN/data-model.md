@@ -2,7 +2,7 @@
 
 [English](../en/data-model.md)
 
-> 状态：**#31 定稿；#40 运行期初始化已落地**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go)（共享 `internal/schemashape`）执行。#40 已落地 `internal/store` 双方言驱动、DDL 执行、SQLite 临时文件库约束、`schema_meta` 初始化与结构指纹；#41 CryptoSuite/信封/密钥环/重加密引擎与 store 双方言适配已落地，业务字段 service 接入仍由下游承接；#44 outbox/worker 尚未实现，Store 不包含业务表 CRUD 或跨表 service 校验。ADR 0006–0026 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
+> 状态：**#31 定稿；#40 运行期初始化已落地；#44 后台底座已落地**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go)（共享 `internal/schemashape`）执行。#40 已落地 `internal/store` 双方言驱动、DDL 执行、SQLite 临时文件库约束、`schema_meta` 初始化与结构指纹；#41 CryptoSuite/信封/密钥环/重加密引擎与 store 双方言适配已落地，业务字段 service 接入仍由下游承接；#44 已落地 `event_outbox`/`event_outbox_state`/`replicas`/`leader_leases`/`tasks` 的事务 outbox、事件总线、选主副本心跳与 worker 底座（`internal/events`/`internal/ha`/`internal/worker`，见 [ADR 0027](./adr/0027-outbox-events-and-worker-runtime.md)），Store 仍不包含业务表 CRUD 或跨表 service 校验。ADR 0006–0027 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
 
 ## 1. 范围与状态
 
@@ -14,7 +14,7 @@
   - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型与字段错误；映射本文字段约定，API 响应外壳/错误码/分页/并发/幂等约定见 [API 契约规格](./specs/api-contract.md) 与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）。
   - #40 Store 双方言与单初始 schema 初始化：**已落地** `internal/store` 的纯 Go `modernc.org/sqlite` 与 `pgx/v5` 驱动、SQLite 临时文件库（拒绝 `:memory:`）与 WAL/PRAGMA/单连接/锁交接、PostgreSQL 连接池/超时、嵌入 DDL 的 `Initialize`/`VerifySchema`、`schema_meta` 单行初始化与结构指纹（ADR 0026，草案待评审）。#40 显式测试项已在 `internal/store`/`internal/schemashape` 落地：SQLite 临时文件库与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN` 独立 schema）执行两份 DDL/初始化，覆盖重复初始化、未知对象、`schema_meta` 缺失/篡改、指纹不一致、SQLite PRAGMA/单写约束、错误映射，以及第 6 节可由 schema 验证的唯一/外键/CHECK/级联；**服务层跨表环境一致性与最后 owner 校验仍未实现**，按第 6 节交接下游 service 测试。
   - #41 CryptoSuite：**已落地**标准 provider、`*_encrypted` 列 v1 信封加解密、密钥环严格加载/状态迁移、双读单写 CAS 重加密引擎（`internal/crypto`）与 `internal/store` 双方言适配；不改变表形状，业务列/审计锚点/游标服务层接入由下游承接。
-  - #44 outbox、事件总线与 worker：`event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期。
+  - #44 outbox、事件总线与 worker：**已落地** `event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期（`internal/events` 事务 outbox/事件总线/保留水位、`internal/ha` 租约选主与副本心跳、`internal/worker` 任务状态机/重试/取消/回收/排空，以及 `internal/app` 组合根装配；PG 提交顺序由事务级 advisory lock 串行化 outbox 插入，SQLite 单进程使用本地 leader 与进程内广播）。SSE 端点/授权过滤与业务任务处理器仍由下游承接。
 
 ## 2. 全局约定
 

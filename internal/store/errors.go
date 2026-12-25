@@ -35,6 +35,7 @@ var (
 	ErrSchemaIncomplete     = errors.New("store: schema is incomplete")
 	ErrSchemaMismatch       = errors.New("store: schema fingerprint does not match the embedded initial schema")
 	ErrSQLiteConfiguration  = errors.New("store: sqlite required PRAGMA configuration was not applied")
+	ErrPostgresOnly         = errors.New("store: operation requires PostgreSQL")
 )
 
 // ErrorKind 是跨方言归一化后的数据库错误类别。
@@ -162,6 +163,7 @@ func isKnownError(err error) bool {
 		ErrClosed, ErrTxDone, ErrNoRows, ErrUnsupportedDialect, ErrSQLiteMemoryDatabase,
 		ErrProcessLocked, ErrInvalidPostgresDSN, ErrUnknownTables, ErrSchemaMetaMissing,
 		ErrSchemaMetaInvalid, ErrSchemaIncomplete, ErrSchemaMismatch, ErrSQLiteConfiguration,
+		ErrPostgresOnly,
 	} {
 		if errors.Is(err, sentinel) {
 			return true
