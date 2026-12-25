@@ -13,7 +13,25 @@ Before changing a dependency, framework API, configuration or action, consult th
 | Tailwind CSS | https://tailwindcss.com/docs | 4.3.5 |
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
-| GitHub Actions | https://docs.github.com/actions | see `renovate.json` |
+| GitHub Actions | https://docs.github.com/actions | see pinned versions below |
+| govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.1.4 |
+
+## Pinned GitHub Actions versions
+
+Versions were checked on 2026-12-25 against each action repository's latest stable release and `action.yml`:
+
+| Action | Version | Source |
+| --- | --- | --- |
+| `actions/checkout` | `v7.0.1` | https://github.com/actions/checkout/releases/tag/v7.0.1 |
+| `actions/cache` | `v6.1.0` | https://github.com/actions/cache/releases/tag/v6.1.0 |
+| `actions/upload-artifact` | `v7.0.2` | https://github.com/actions/upload-artifact/releases/tag/v7.0.2 |
+| `actions/download-artifact` | `v8.0.2` | https://github.com/actions/download-artifact/releases/tag/v8.0.2 |
+| `jdx/mise-action` | `v5.7.0` | https://github.com/jdx/mise-action/releases/tag/v5.7.0 |
+| `docker/setup-buildx-action` | `v4.4.1` | https://github.com/docker/setup-buildx-action/releases/tag/v4.4.1 |
+| `docker/login-action` | `v4.8.0` | https://github.com/docker/login-action/releases/tag/v4.8.0 |
+| `docker/build-push-action` | `v7.4.0` | https://github.com/docker/build-push-action/releases/tag/v7.4.0 |
+
+The official mise guidance for GitHub Actions (`jdx/mise-action` and a download cache keyed on `mise.lock`) is at https://mise.jdx.dev/continuous-integration.html. The govulncheck version is published at https://github.com/golang/vuln/releases/tag/v1.1.4.
 
 Locally, if a personal global mise config adds extra tools, set `MISE_IGNORED_CONFIG_PATHS="$HOME/.config/mise"` before `mise install --locked`; CI runners have no such config.
 

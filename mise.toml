@@ -56,15 +56,31 @@ run = "sh -c 'unformatted=$(gofmt -l cmd internal tools e2e); test -z \"$unforma
 
 [tasks.lint]
 description = "Static checks"
-run = ["go vet ./...", "golangci-lint run ./...", "actionlint"]
+run = ["go vet ./...", "golangci-lint run ./...", "mise run lint-actions"]
+
+[tasks.lint-actions]
+description = "Validate GitHub Actions workflows"
+run = "actionlint"
 
 [tasks.test]
 description = "Unit and contract tests"
 run = "go test ./..."
 
+[tasks.test-race]
+description = "Full tests with race detector (requires CGO toolchain)"
+run = "CGO_ENABLED=1 go test -race ./..."
+
 [tasks.test-e2e]
 description = "Critical browser workflows (requires Chrome)"
 run = "CONTAINIX_E2E=1 go test ./e2e -count=1"
+
+[tasks.audit-deps]
+description = "Audit Go modules and web dependencies"
+run = ["go mod download", "go mod verify", "pnpm -C web audit --audit-level high --registry=https://registry.npmjs.org/"]
+
+[tasks.vulncheck]
+description = "Check Go code and dependencies against the vulnerability database"
+run = "go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./..."
 
 [tasks.docs-check]
 description = "Validate bilingual docs and links"

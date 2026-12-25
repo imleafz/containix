@@ -25,7 +25,13 @@ func TestSmoke(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctx, cancel := chromedp.NewContext(context.Background())
+	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
+	if os.Getenv("CONTAINIX_E2E_NO_SANDBOX") == "1" {
+		opts = append(opts, chromedp.NoSandbox)
+	}
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), opts...)
+	defer cancelAlloc()
+	ctx, cancel := chromedp.NewContext(allocCtx)
 	defer cancel()
 
 	// 第一次 Run 会启动浏览器，因此不能给它设置超时。
