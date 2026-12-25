@@ -2,11 +2,11 @@
 
 [English](../../en/specs/crypto-suite-and-keyring.md)
 
-> 状态：**草案，待评审**（issue #37）。本文是 #37 的规范契约与验收基线，**不表示密码实现、密钥环加载/轮换或私有构建已完成或已评审通过**。决策与备选方案见 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)。
+> 状态：**草案，待评审**（issue #37；#41 已按本文实现标准密码套件、v1 信封、密钥环加载与重加密引擎并补齐测试，但规格与 ADR 仍待负责人评审/确认）。决策与备选方案见 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)。
 >
 > 关系：数据模型与 `*_encrypted` 列见[数据模型](../data-model.md)；安全基线见[认证、授权与安全基线](./security-baseline.md)；配置与密钥环备份/镜像约束见[部署、可观测性与外挂工具基线](./deployment-observability-baseline.md)（ADR 0023/0024）；审计锚点见 [ADR 0013](../adr/0013-audit-hash-chain.md)；产品范围见[产品规格](../spec.md)。
 >
-> 当前已落地部分：`internal/crypto` 仅包含契约接口/常量/错误与标准构建接缝的最小骨架（不实现任何算法）；`tools/cryptocheck`、`internal/crypto` 契约测试、`mise run crypto-check`、`mise run build`/Dockerfile 的二进制检查与 CI 接入已落地。标准实现（AES-256-GCM 信封、Argon2id 接入、密钥环加载/校验与轮换）由 #41/#49 承接，配置与启动集成由 #38 承接；在对应 issue 完成前不得声称加密/轮换已实现或通过验收。
+> 当前已落地部分：#37 契约常量/错误/检查门禁（`tools/cryptocheck`、`mise run crypto-check`、`mise run build`/Dockerfile 与 CI 接入）保持；#41 已落地标准 provider（AES-256-GCM、HMAC-SHA256、SHA-256、HKDF-SHA256；Go 1.27 标准库 `crypto/hkdf`，无新增外部依赖）、v1 信封严格解析/加解密/AAD/上下文/上限与错误语义、`SignMAC/VerifyMAC`、密钥环严格加载校验与只读状态迁移辅助（`FileKeyringLoader`、`ValidateKeyring`、`GenerateKeyringKey`/`ActivateKeyringKey`/`RetireKeyringKey`，不写文件）、`NewCryptoSuite`/`NewDefaultSuite`、重加密引擎 `EnvelopeRotator`（`RotationBackend`）与 `internal/store` 双方言适配（`NewRotator`/`StoreRotationBackend`），以及在 `internal/config` 复用同一密钥环 loader 与 `internal/app` 启动构造标准套件/日志摘要。Argon2id 口令哈希仍由 #49 接入（#41 不引入 `golang.org/x/crypto`，`PasswordHasher("argon2id")` 当前返回 `ErrCapabilityUnsupported`）；`ed25519` 保留未启用；私有 provider/私有构建流水线、业务 `*_encrypted` 服务层接入（#51/#66/#76/#77/#107/#118/#125/#126/#132/#133/#136/#137）、审计锚点不重签与轮换运维入口（#133/#155）尚未落地。未完成项不得声称已验收。
 
 ## 1. 范围与术语
 
@@ -89,6 +89,7 @@ type Rotator interface {
 - `SignMAC(purpose, message)` 使用 `purpose` 用途主用密钥返回 `key_id` 与 HMAC；HMAC 输入必须包含 `key_id`（按 ADR 0013），标准规范编码为 `key_id || 0x00 || message`（`key_id` 为 ASCII 字节），验证方按同一编码验证主用/次用密钥；`VerifyMAC` 对未知、退役、用途不匹配或 MAC 不等返回错误。
 - 上下文与信封格式处理在共享的 CryptoSuite 实现中完成，私有 provider 只提供 AEAD 原语，避免私有构建偏离 v1 信封/AAD/限制。
 - `Rotate` 的批次大小默认 100、上限 1000；`DryRun` 只统计不写；`FailFast` 为 true 时遇到首个错误停止，否则逐行记录失败并继续；返回 `Failed>0` 时 `Rotate` 返回错误；报告只含计数与 `key_id`。
+- 实现与扩展接缝（#41）：`NewDefaultProvider`/`NewStandardProvider` 提供标准 provider；`NewCryptoSuite(provider, keyring)` 与 `NewDefaultSuite(path)` 装配套件；`FileKeyringLoader` 实现 `KeyringLoader`；`GenerateKeyringKey`/`ActivateKeyringKey`/`RetireKeyringKey` 只返回修改后的密钥环副本（不覆盖或写文件，运维负责两阶段分发与重启）；`EnvelopeRotator`/`NewEnvelopeRotator` 实现 `Rotator`，`EncryptedColumns`/`WritableEncryptedColumns` 固定 §3.2 列映射（默认跳过只读 `stacks.git_auth`）；`internal/store.NewRotator` 与 `StoreRotationBackend` 在 `store.DB` 上提供单行事务读取+CAS 更新。`Rotate` 默认重试 3 次（首次尝试外最多 3 次重试）；`RemainingByKey` 统计实际（DryRun 时估算）仍引用非主用 key_id 的行数，成功行可显式归零，无法解析的信封不虚构 key_id；`Failed>0` 返回 `*RotationError`（`Failures` 含表/列/主键/错误分类，不含明文/密文/密钥；`Unwrap() []error` 支持 `errors.Is`）；致命密钥环错误（缺失/退役/不支持算法/过期等）立即返回。审计锚点不重签、游标不重写，交由 #66/#133 与运维入口处理。
 
 ### 3.2 信封格式与上下文绑定（v1）
 
@@ -193,10 +194,10 @@ type Rotator interface {
 
 ## 4. 默认构建与标准密码 profile
 
-- 公开仓库默认构建（`go build ./...`、`mise run build`、CI `go` job、公开 release 镜像）只依赖标准 provider；标准算法注册：`aes-256-gcm`（AES-256-GCM，`crypto/aes.NewCipher(32 bytes)` + `crypto/cipher.NewGCM`，12 字节随机 nonce、16 字节标签，参考 NIST SP 800-38D）；`hmac-sha256`（`crypto/hmac` + `crypto/sha256`，32 字节密钥）；`sha256`；`hkdf-sha256`（Go 1.27 `crypto/hkdf` 或 #41 确认的标准库 API）；`argon2id`（#49 引入 `golang.org/x/crypto/argon2`，参数锁定安全基线）；`ed25519` 仅为保留能力（未实现时返回 `ErrCapabilityUnsupported`）。
+- 公开仓库默认构建（`go build ./...`、`mise run build`、CI `go` job、公开 release 镜像）只依赖标准 provider；标准算法注册：`aes-256-gcm`（AES-256-GCM，`crypto/aes.NewCipher(32 bytes)` + `crypto/cipher.NewGCM`，12 字节随机 nonce、16 字节标签，参考 NIST SP 800-38D）；`hmac-sha256`（`crypto/hmac` + `crypto/sha256`，32 字节密钥）；`sha256`；`hkdf-sha256`（Go 1.27 标准库 `crypto/hkdf`，#41 已核对）；`argon2id`（#49 引入 `golang.org/x/crypto/argon2`，参数锁定安全基线）；`ed25519` 仅为保留能力（未实现时返回 `ErrCapabilityUnsupported`）。
 - AES-256-GCM 使用随机 96 位 nonce 时同一密钥全生命周期最多 2^32 次加密（NIST SP 800-38D §8.3；OWASP 密钥管理指南同限）；运维必须按使用量/时间（`not_after`）轮换并在达到上限前切换主用密钥。应用不持久化跨副本使用计数，故必须通过保守轮换周期（建议默认不超过 90 天及任何高写入量阈值提前轮换；具体 cryptoperiod 由部署/评审确认）和 `not_after` 控制；不得重复使用 nonce。
 - 信封/密钥环契约、限制、错误与检查工具属于公开仓库；**公开仓库不得包含 SM2/SM3/SM4/SM9/ZUC 实现、国密库依赖、国密汇编或私有模块路径**。`CGO_ENABLED=0` 与 `unsafe` 禁用规则继续适用。
-- 标准实现待 #41 完成；当前 `NewDefaultProvider` 返回 `ErrProviderUnavailable`，在 #41 实现前不得宣称加密可用。
+- 标准实现已由 #41 落地（Go 1.27 标准库，无新增外部依赖）：`NewDefaultProvider` 返回 `standard` provider，注册 `aes-256-gcm`/`hmac-sha256`/`sha256`/`hkdf-sha256` 四项能力；`argon2id` 仍待 #49 引入 `golang.org/x/crypto/argon2` 并以 PHC 参数锁定，`ed25519` 保留返回 `ErrCapabilityUnsupported`。
 
 ## 5. 私有实现装配
 
@@ -206,7 +207,7 @@ type Rotator interface {
 
 1. **公开仓库**：
    - `internal/crypto` 定义契约、信封/密钥环格式、错误、常量与共享信封实现（#41）；
-   - `internal/crypto/provider_standard.go` 使用 `//go:build !containix_private_crypto` 提供 `NewDefaultProvider()` 的标准实现（#41；当前为骨架）；
+   - `internal/crypto/provider_standard.go` 使用 `//go:build !containix_private_crypto` 定义标准 `NewDefaultProvider()`（实现已由 #41 落地并委托共享的 `NewStandardProvider`，供私有叠加层显式组合标准算法）；
    - `internal/crypto/default_provider_wire.go` 无构建标签引用 `NewDefaultProvider`，使公开仓库在传入 `containix_private_crypto` 标签时因缺少该函数而**编译失败**；
    - 公开 `go.mod`/`go.sum` 不包含私有模块或任何国密库；公开仓库不包含正向 `containix_private_crypto` 文件。
 2. **私有仓库/私有模块**（独立私有版本控制与发布流程，仅在内部流水线组合）：
@@ -254,7 +255,7 @@ type Rotator interface {
 - **事务/批处理**：每行在单事务内完成读取-条件更新（SQLite 单进程锁；PostgreSQL 行条件更新），不在长事务中持有明文/密钥；`BatchSize` 限制每次扫描行数（默认 100，上限 1000），无全局锁；可由 `tasks` 租约/leader（#15）保证单实例执行，CAS 条件更新保证即使并发多实例也安全且幂等。
 - **失败与回滚**：任何行失败不删除/破坏旧信封（原子条件更新未命中即保持原样），报告 `Failed` 与错误分类/表列/主键（不含明文/密文/密钥）；`FailFast` 停止后再次运行可续；`DryRun` 不写。已用新主用写入的数据不会因回滚密钥环而不可读：回滚主用只能把旧密钥重新设 `primary`、新密钥保留 `secondary`（不能移除曾写入的新密钥），必要时再次重加密；若旧密钥已泄露或退役不可回滚，必须继续完成新密钥流程。
 - **指标/审计**：重加密任务不记录明文；可为每表/列/key_id 记录计数指标；重加密本身不写业务审计（除非产生配置变更审计由运维入口负责），密钥轮换/配置变更由部署层记录时间、操作者与审计引用（OWASP Key Management 建议）。
-- **接口**：`Rotator.Rotate(ctx, opts)`（见 §3.1），报告 `Scanned/Rotated/Skipped/Failed/RemainingByKey`；`RemainingByKey` 只含 key_id→行数；遇到 `ErrKeyRingMissing`/`ErrKeyRetired`/`ErrUnsupportedAlgorithm` 不得继续静默跳过，返回错误。
+- **接口与实现（#41 已落地）**：`Rotator.Rotate(ctx, opts)`（见 §3.1）按 `WritableEncryptedColumns()`（8 个可写 `*_encrypted` 列，排除只读 `stacks.git_auth`）或调用方传入目标执行，报告 `Scanned/Rotated/Skipped/Failed/RemainingByKey`；`RemainingByKey` 只含 key_id→行数。keyset 分页（`pk > afterPK`）加每行独立事务内读取与 CAS 条件更新，冲突默认最多重试 3 次后计失败/跳过，重复执行幂等并可从上次中断处续跑；`DryRun` 不写但统计 `Rotated`（将重加密行）与 `RemainingByKey`（仍留在库中的非主用 key_id 行）；`Failed>0` 返回 `*RotationError`（`Failures` 仅含表/列/主键/错误分类，`Unwrap() []error` 支持 `errors.Is`）；遇到 `ErrKeyringMissing`/`ErrKeyRetired`/`ErrUnsupportedAlgorithm`（以及主用过期等致命错误）立即返回且不静默跳过；审计锚点不重签、游标不重写（交 #66/#133 与运维入口）。
 
 ### 6.3 与业务秘密字段及凭据的衔接
 
@@ -318,8 +319,8 @@ type Rotator interface {
 
 ### 7.6 当前测试状态与下游
 
-- 已落地：`internal/crypto/spec_test.go` 校验信封/密钥环 JSON 字段、常量上限、算法/用途/状态与错误哨兵；`tools/cryptocheck/main_test.go` 覆盖干净仓库、真实仓库通过、禁用 import（含 `unsafe`/`plugin`/`C`）/模块/replace、go.sum 与 go.mod 大写转义（`!z!z!marquis`）与超长 go.sum 行、构建约束正例/混合/析取/嵌套取反反例与 BOM/超长首行/块注释含 `package`/块注释内标签反例、构建配置规则（含 `GOFLAGS=-tags=`、注释反例、注释不能充当必需命令、Dockerfile `-binary-only` 要求）、`go.work`/`vendor`、默认扫描 `crypto-gm/`/`dist/`/`bin/`/`.tmp/`、`-local-dev` Git 忽略/未跟踪/强制跟踪条件、`-forbid-module` 可配置前缀、build info 规则、二进制 raw string 与符号实测（真实构建）、无符号表跳过与 `go tool nm` 执行错误报告、内部临时模块的 Docker build stage 等价模拟（仅 COPY 文件 + `-binary-only`）与真实 Dockerfile 断言；`mise run crypto-check` 与 `mise run build` 的二进制检查接入 verify/CI/Dockerfile；`-forbid-module` 末尾 `/` 规范化有测试覆盖。
-- 未落地（下游）：#41 的标准 provider/信封实现/密钥环加载/重加密与对应单元/双方言/集成测试；#38 配置/启动校验矩阵；#49 口令哈希；#51 TOTP 信封；#66/#132/#133 审计锚点；#76/#77/#81 Agent 凭据/入网 secret；#107/#118/#125/#126/#136/#137 各秘密字段；#153 镜像最终化（保留 binary check）；#156 发布 SBOM/签名（公开 SBOM 无私密模块）；#157 许可/脱敏。未完成前不得视为密码实现/轮换/私有构建验收通过。
+- 已落地：`internal/crypto/spec_test.go` 校验信封/密钥环 JSON 字段、常量上限、算法/用途/状态与错误哨兵；#41 新增 `provider_standard_test.go`/`envelope_test.go`/`keyring_test.go`/`mac_test.go`/`rotation_test.go` 覆盖标准 provider 能力与失败语义、v1 信封规范/AAD/严格解析/篡改/上下文/上限/过期与退役/随机失效/并发往返、密钥环严格校验与只读状态迁移/脱敏输出、`SignMAC/VerifyMAC` 与双读验签、重加密引擎的 DryRun/FailFast/续跑/CAS 冲突重试/并发/致命错误；`internal/store/rotator_test.go` 在 SQLite 临时文件库与 `CONTAINIX_TEST_POSTGRES_DSN` PostgreSQL 上覆盖全部可写加密列、只读 `stacks.git_auth`、NULL 跳过、幂等/DryRun/FailFast/并发 Rotator 与后端 CAS/只读保护；`internal/app/crypto_test.go` 覆盖启动构造/日志摘要脱敏/非法密钥环 fail-closed；`tools/cryptocheck/main_test.go` 覆盖干净仓库、真实仓库通过、禁用 import（含 `unsafe`/`plugin`/`C`）/模块/replace、go.sum 与 go.mod 大写转义（`!z!z!marquis`）与超长 go.sum 行、构建约束正例/混合/析取/嵌套取反反例与 BOM/超长首行/块注释含 `package`/块注释内标签反例、构建配置规则（含 `GOFLAGS=-tags=`、注释反例、注释不能充当必需命令、Dockerfile `-binary-only` 要求）、`go.work`/`vendor`、默认扫描 `crypto-gm/`/`dist/`/`bin/`/`.tmp/`、`-local-dev` Git 忽略/未跟踪/强制跟踪条件、`-forbid-module` 可配置前缀、build info 规则、二进制 raw string 与符号实测（真实构建）、无符号表跳过与 `go tool nm` 执行错误报告、内部临时模块的 Docker build stage 等价模拟（仅 COPY 文件 + `-binary-only`）与真实 Dockerfile 断言；`mise run crypto-check` 与 `mise run build` 的二进制检查接入 verify/CI/Dockerfile；`-forbid-module` 末尾 `/` 规范化有测试覆盖。
+- 未落地（下游）：#49 口令哈希（Argon2id 与 `golang.org/x/crypto/argon2`）；#51 TOTP 信封；#66/#132/#133 审计锚点与游标业务衔接；#76/#77/#81 Agent 凭据/入网 secret；#107/#118/#125/#126/#136/#137 各秘密字段服务层接入；#153 镜像最终化（保留 binary check）；#156 发布 SBOM/签名（公开 SBOM 无私密模块）；#157 许可/脱敏；私有 provider 叠加层与私有构建流水线；重加密运维入口/调度（#155）。未完成前不得视为全部业务字段或私有构建验收通过。
 
 ## 8. 配置、运维与备份衔接
 
@@ -333,7 +334,7 @@ type Rotator interface {
 | 承接 | 最低必测断言/落点 |
 | --- | --- |
 | #38 配置与组合根 | 读取 `CONTAINIX_KEYRING_FILE`（空/缺失/不可读/非法/超限 fail-closed）；HA/多进程要求 keyring+cursor 主用；错误不回显材料；无热加载/两阶段重启语义；启动 provider 校验；`mise run crypto-check` 仍通过。 |
-| #41 标准实现与轮换 | 标准 provider 注册/能力表；信封字段/严格解析/AAD/上下文/限制/篡改/跨行替换/算法与密钥不匹配/未知版本；nonce 随机且不复用；keyring 严格解析/重复/主用唯一/退役材料/算法校验/不支持算法启动失败；双读单写、CAS 重加密/并发/断点续跑/回滚/失败报告；所有 `*_encrypted` 列表与明文仅一次返回；错误不含秘密；双方言 SQLite 临时文件库/PG 测试。 |
+| #41 标准实现与轮换 | **已落地**：标准 provider 注册/能力表；信封字段/严格解析/AAD/上下文/限制/篡改/跨行替换/算法与密钥不匹配/未知版本；nonce 随机且不复用；keyring 严格解析/重复/主用唯一/退役材料/算法校验/不支持算法启动失败；双读单写、CAS 重加密/并发/断点续跑/回滚/失败报告；错误不含秘密；双方言 SQLite 临时文件库/PG 测试；`*_encrypted` 列表与明文仅一次返回仍由下游业务 service（#51/#107/#118/#125/#126/#132/#136/#137）验收。 |
 | #49/#51 认证与 TOTP | Argon2id PHC 参数/重哈希/dummy 校验接入 `PasswordHasher`；TOTP secret 经信封+context `user_totp.secret_encrypted:<user_id>` 存储、仅 setup 响应一次；随机源失败 fail-closed。 |
 | #54/#57/#64 令牌/会话/API Key | 令牌格式与 `crypto/rand`/随机源能力一致；SHA-256 哈希格式不被 provider 静默改变；生成失败不降级。 |
 | #66/#132/#133 审计 | 锚点 `SignMAC("audit_anchor", ...)` 含 key_id；主用签名/次用验签/未知/退役失败；锚点轮换保留旧 key_id 可验；`prune` 标记；不重签历史锚点；密钥材料不落库/日志。 |
@@ -344,16 +345,16 @@ type Rotator interface {
 
 ## 10. 未决项、风险与评审点
 
-- **状态**：本文与 ADR 0025 均为草案（待评审）；评审通过前不得标注已采纳或声称已实现/验收通过。
+- **状态**：本文与 ADR 0025 均为草案（待评审）；评审通过前不得标注已采纳。功能落地进度以 §7.6 为准；未完成的下游项不得声称验收通过。
 - **待评审确认**：
   1. 密钥环字段细节：`created_at`/`not_after` 是否必需/可选、状态名 `primary/secondary/retired`、`retired` 禁止材料、密钥材料长度与密钥环文件上限（256 KiB/64 条）是否合适；是否需要对密钥环文件再加完整性校验/签名。
   2. 私有 provider 是否强制包含标准算法以实现零停机混合轮换（本文要求包含历史算法直到退役）；私有算法 ID/模式（如 SM4-GCM vs SM4-CTR+SM3）由私有规格定稿，公开侧只固定注册/自描述 envelope 语义。
   3. 游标签名与 ADR 0010 游标编码的最终衔接（`cursor` 用途 HMAC 值如何附加到不透明游标）；HA 是否要求 envelope 主用密钥也必填（本文要求 cursor 必填、envelope 缺失时写入 fail-closed）。
-  4. 重加密触发方式与入口（后台任务/运维子命令/管理端点）及默认批次/调度（#41/#155 定稿）；是否允许按需惰性重加密（当前只允许显式轮换任务，不在读路径写库）。
+  4. 重加密触发方式与入口（后台任务/运维子命令/管理端点）及默认批次/调度（#155 定稿；#41 已提供库 API/`Rotator` 与 store 适配，未落地 CLI/后台/管理入口）；是否允许按需惰性重加密（当前只允许显式轮换任务，不在读路径写库）。
   5. 密钥轮换周期与用量监控（NIST SP 800-57 / SP 800-38D 2^32 限制下应用无法跨副本计数；是否接受仅靠保守周期/`not_after` 与运维监控）；未来 KMS/HSM 接入另立 ADR。
   6. 口令哈希是否允许私有 profile 注册额外 PHC 算法及其参数/合规评估；审计锚点 HMAC 私有算法字段的兼容评测（ADR 0013 现有 HMAC-SHA256 默认）。
   7. 禁用清单与 `tools/cryptocheck` 规则的演进治理（新增库/构建配置形态变更需同 PR 更新规格/工具/测试）。
-- **已知风险**：非热加载导致轮换需要两次滚动重启与运维协调；错误密钥环可在重启时导致 fail-closed 不可用；主用密钥/密钥环丢失不可恢复；跨副本无法精确强制 2^32 次加密次数上限（依赖保守轮换与监控）；兼容只读 `stacks.git_auth` 旧密文仍需 `envelope` 解密能力且不能新写；私有构建的供应链/许可/SBOM 独立治理，公开检查不能替代私有验收；当前标准实现/轮换/私有构建尚未实现（#38/#41 等），仅有契约骨架与检查门禁。no-SM 检查器的残余风险（不分析 `.s`/`.syso`/编译器或链接器注入/本地手写 SM 实现；禁用 import 无法替代代码语义审查）必须由 CODEOWNERS/人工安全评审覆盖；公开仓库只使用 `.invalid` 占位私有前缀，真实私有前缀由私有流水线 `-forbid-module` 配置。`-local-dev` 跳过 `crypto-gm/` 依赖 Git 可验证忽略且未被跟踪，非 Git/强制跟踪/未忽略环境不会跳过。
+- **已知风险**：非热加载导致轮换需要两次滚动重启与运维协调；错误密钥环可在重启时导致 fail-closed 不可用；主用密钥/密钥环丢失不可恢复；跨副本无法精确强制 2^32 次加密次数上限（依赖保守轮换与监控）；兼容只读 `stacks.git_auth` 旧密文仍需 `envelope` 解密能力且不能新写；私有构建的供应链/许可/SBOM 独立治理，公开检查不能替代私有验收；#41 已落地标准 provider/信封/密钥环加载/重加密引擎与测试（见 §7.6），#49 口令哈希、私有 provider/私有构建流水线、业务字段与审计锚点/游标衔接、轮换运维入口（#155）仍待下游落地。no-SM 检查器的残余风险（不分析 `.s`/`.syso`/编译器或链接器注入/本地手写 SM 实现；禁用 import 无法替代代码语义审查）必须由 CODEOWNERS/人工安全评审覆盖；公开仓库只使用 `.invalid` 占位私有前缀，真实私有前缀由私有流水线 `-forbid-module` 配置。`-local-dev` 跳过 `crypto-gm/` 依赖 Git 可验证忽略且未被跟踪，非 Git/强制跟踪/未忽略环境不会跳过。
 
 ## 11. 来源
 

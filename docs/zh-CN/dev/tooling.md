@@ -31,7 +31,7 @@
 | Go 标准库密码 API（GCM/AES/HMAC/SHA-256/HKDF/rand/subtle） | https://pkg.go.dev/crypto/cipher · https://pkg.go.dev/crypto/aes · https://pkg.go.dev/crypto/hmac · https://pkg.go.dev/crypto/sha256 · https://pkg.go.dev/crypto/hkdf · https://pkg.go.dev/crypto/rand · https://pkg.go.dev/crypto/subtle | Go 1.27.5；2026-12-25 本机 `go doc` 核对 |
 | AES-GCM 与密钥管理 | https://csrc.nist.gov/pubs/sp/800/38/d/final · https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final · https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html · https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html · https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html | NIST SP 800-38D（2007）；SP 800-57 Part 1 Rev. 5（2020）；OWASP Cheat Sheets；2026-12-25 查阅 |
 | 国密算法公开标准（仅标准编号/范围引用） | GM/T 0002-2012 SM4、GM/T 0003-2012 SM2（第 1–5 部分）、GM/T 0004-2012 SM3、GM/T 0009-2012 SM2 使用规范；GB/T 32907-2016、GB/T 32918.1–5、GB/T 32905-2016、GB/T 35276-2017；https://www.oscca.gov.cn · http://www.gmbz.org.cn · https://niccs.org.cn/niccs/Notice/pc/content/content_1937429502295019520.html | 2026-12-25 查阅；不实现算法 |
-| CryptoSuite/密钥环契约 | [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) · [密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md) | 草案，待评审（#37） |
+| CryptoSuite/密钥环契约与标准实现 | [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) · [密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md) | 草案，#37 契约待评审；#41 标准实现（Go 1.27 标准库，无新增外部依赖；Argon2id/`golang.org/x/crypto/argon2` 仍由 #49 引入） |
 
 ## GitHub Actions 锁定版本
 

@@ -8,25 +8,36 @@ import (
 	"sync"
 
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/server"
 )
 
 // App 持有组合根装配的依赖与生命周期。
 type App struct {
-	cfg       config.Config
-	log       *slog.Logger
-	srv       *server.Server
-	closeOnce sync.Once
+	cfg         config.Config
+	log         *slog.Logger
+	srv         *server.Server
+	cryptoSuite *crypto.Suite
+	closeOnce   sync.Once
 }
 
 // New 构造组合根；不产生任何 IO 副作用或监听。
+// 标准 provider 与只读密钥环在此按配置构造：密钥环缺失时允许无密钥单进程启动
+// （加密等写操作 fail-closed 返回 ErrKeyringMissing）；密钥环非法/不受支持时失败。
 func New(cfg config.Config, log *slog.Logger) (*App, error) {
+	cryptoSuite, err := crypto.NewDefaultSuite(cfg.KeyringFile)
+	if err != nil {
+		return nil, err
+	}
 	srv, err := server.New(cfg, log)
 	if err != nil {
 		return nil, err
 	}
-	return &App{cfg: cfg, log: log, srv: srv}, nil
+	return &App{cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite}, nil
 }
+
+// CryptoSuite 返回组合根构造的密码门面（已含 provider 与只读密钥环）。
+func (a *App) CryptoSuite() crypto.CryptoSuite { return a.cryptoSuite }
 
 // Start 绑定监听并启动角色对应的 HTTP 服务（worker 仅绑定运维监听）。
 func (a *App) Start() error {
@@ -36,6 +47,17 @@ func (a *App) Start() error {
 	if a.cfg.Role.RunsWorker() {
 		a.log.Info("worker lifecycle started", "event", "worker.start")
 	}
+	algorithms := make([]string, 0, 8)
+	for _, alg := range a.cryptoSuite.Algorithms() {
+		algorithms = append(algorithms, alg.ID)
+	}
+	// 仅输出 provider id、算法列表与密钥状态摘要（key_id/用途/状态），绝不输出材料。
+	a.log.Info("crypto initialized",
+		"event", "crypto.initialized",
+		"provider", a.cryptoSuite.ProviderID(),
+		"algorithms", algorithms,
+		"keys", a.cryptoSuite.KeyStatus(),
+	)
 	fields := []any{
 		"event", "server.started",
 		"addr", a.srv.Addr(),

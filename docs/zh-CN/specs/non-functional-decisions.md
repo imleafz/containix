@@ -191,7 +191,7 @@
 - 未决项（由下游定稿，本文给出约束）：
   - schema 执行级初始化、Store 双方言驱动、SQLite 临时文件库与结构指纹已由 #40 落地（[ADR 0026](../adr/0026-store-dual-dialect-drivers-and-schema-fingerprint.md)，草案待评审）；v1.0.0 前迁移框架与升级测试由 #160–#162 承接；服务层跨表环境一致性与最后 owner 校验由下游 service 测试承接（#99/#100/#101/#140/#125/#129）。
   - 错误外壳、错误码全集与分页/并发/幂等约定已由 #33 文档化为草案（待评审）：见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，实现由 #39/#43/#62 承接；配置项命名汇总与 `.env.example`（#36/#38）。（认证、授权与安全基线由 #32 形成草案（待评审）：见[安全基线](./security-baseline.md)与 ADR 0016–0018。）
-  - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝已由 #37 形成草案（[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) 与[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)，待评审），标准实现/加载/轮换由 #41 承接；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
+  - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝已由 #37 形成草案（[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) 与[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)，待评审），标准实现/加载/轮换引擎已由 #41 落地（Go 1.27 标准库，无新增外部依赖；业务字段/锚点/游标衔接仍由下游承接）；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
   - 内部转发令牌头名已由 #33 定为 `X-Containix-Internal-Token`；内部转发路由清单/流式细节与 Agent 隧道承载协议已由 #35 形成草案（见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 10 节与 ADR 0021/0022，待评审），实现由 #75/#76/#78 承接。
   - SSE HTML 片段流格式、`reset` 的前端呈现与测试夹具已由 #34 形成草案（[Web UI 工程规范](./web-ui-conventions.md) 3.6、ADR 0020，待评审），实现与测试由 #45/#47/#151 落地。
 - 风险：

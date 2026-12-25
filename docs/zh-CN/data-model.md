@@ -2,7 +2,7 @@
 
 [English](../en/data-model.md)
 
-> 状态：**#31 定稿；#40 运行期初始化已落地**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go)（共享 `internal/schemashape`）执行。#40 已落地 `internal/store` 双方言驱动、DDL 执行、SQLite 临时文件库约束、`schema_meta` 初始化与结构指纹；#41 加密实现与 #44 outbox/worker 尚未实现，Store 不包含业务表 CRUD 或跨表 service 校验。ADR 0006–0026 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
+> 状态：**#31 定稿；#40 运行期初始化已落地**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go)（共享 `internal/schemashape`）执行。#40 已落地 `internal/store` 双方言驱动、DDL 执行、SQLite 临时文件库约束、`schema_meta` 初始化与结构指纹；#41 CryptoSuite/信封/密钥环/重加密引擎与 store 双方言适配已落地，业务字段 service 接入仍由下游承接；#44 outbox/worker 尚未实现，Store 不包含业务表 CRUD 或跨表 service 校验。ADR 0006–0026 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
 
 ## 1. 范围与状态
 
@@ -13,7 +13,7 @@
   - #38 配置与组合根：SQLite 本地数据目录/锁文件、WAL/PRAGMA、HA fail-closed；不新增表。
   - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型与字段错误；映射本文字段约定，API 响应外壳/错误码/分页/并发/幂等约定见 [API 契约规格](./specs/api-contract.md) 与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）。
   - #40 Store 双方言与单初始 schema 初始化：**已落地** `internal/store` 的纯 Go `modernc.org/sqlite` 与 `pgx/v5` 驱动、SQLite 临时文件库（拒绝 `:memory:`）与 WAL/PRAGMA/单连接/锁交接、PostgreSQL 连接池/超时、嵌入 DDL 的 `Initialize`/`VerifySchema`、`schema_meta` 单行初始化与结构指纹（ADR 0026，草案待评审）。#40 显式测试项已在 `internal/store`/`internal/schemashape` 落地：SQLite 临时文件库与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN` 独立 schema）执行两份 DDL/初始化，覆盖重复初始化、未知对象、`schema_meta` 缺失/篡改、指纹不一致、SQLite PRAGMA/单写约束、错误映射，以及第 6 节可由 schema 验证的唯一/外键/CHECK/级联；**服务层跨表环境一致性与最后 owner 校验仍未实现**，按第 6 节交接下游 service 测试。
-  - #41 CryptoSuite：`*_encrypted` 列的信封加解密、密钥轮换；不改变表形状。
+  - #41 CryptoSuite：**已落地**标准 provider、`*_encrypted` 列 v1 信封加解密、密钥环严格加载/状态迁移、双读单写 CAS 重加密引擎（`internal/crypto`）与 `internal/store` 双方言适配；不改变表形状，业务列/审计锚点/游标服务层接入由下游承接。
   - #44 outbox、事件总线与 worker：`event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期。
 
 ## 2. 全局约定
@@ -208,7 +208,7 @@
 | #38 配置、组合根与角色启动 | 不新增表；实现 SQLite 本地目录/锁、WAL/PRAGMA、HA fail-closed、`ROLE`。 | 读取 DSN/数据目录/存储目录；不改变 DDL。 |
 | #39 领域基础类型 | 不新增表；UUIDv7、UTC 毫秒、Secret 类型、错误模型。 | 对应全局约定与 `*_encrypted` 信封；不生成替代主键格式。 |
 | #40 Store 双方言与单初始 schema 初始化 | **已落地**：`internal/store` 接入 `modernc.org/sqlite` 与 `pgx/v5` 纯 Go 驱动、双方言 `DB`/`Tx` 抽象、SQLite 单连接/PRAGMA/进程锁与 #38 配置锁交接、PG 连接池/超时；嵌入两份单初始 DDL 执行 `Initialize`/`VerifySchema`、校验 `schema_meta` 单行与规范化结构指纹；`db-reset` 同时清理默认 SQLite 开发库。 | **已实现**：执行 DDL 并写入 `schema_meta` 单行（`schema_name='containix-initial'`），保持 #31 形状；SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL 独立 schema 实际执行 DDL/初始化测试（`CONTAINIX_TEST_POSTGRES_DSN`）；覆盖重复初始化、未知表/视图、`schema_meta` 缺失/篡改/版本不符、指纹不一致（删索引/加列）、不完整 schema、事务/错误映射，以及下方可由 schema 验证的唯一/外键/CHECK/级联约束；不引入迁移链。**未实现部分**：下方跨表环境一致性与最后 owner 的服务层拒绝逻辑及对应 service 测试仍由下游承接（见下）。 |
-| #41 CryptoSuite 与密钥轮换 | 不新增表；按 ADR 0025/规格实现标准 provider、AES-256-GCM v1 信封、alg/key_id/context、密钥环加载与轮换/重加密接口。 | 读写全部 `*_encrypted` 列（含 `oidc_auth_states.code_verifier_encrypted`）；`audit_anchors.key_id`/`mac` 校验；密钥只来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役）。 |
+| #41 CryptoSuite 与密钥轮换 | **已落地**：不新增表；标准 provider、AES-256-GCM v1 信封、alg/key_id/context、密钥环加载/状态迁移、`SignMAC/VerifyMAC`、双读单写 CAS 重加密引擎与 `internal/store` 双方言适配（`NewRotator`/`StoreRotationBackend`）；`stacks.git_auth` 保持只读不轮换。 | 列映射/信封轮换测试覆盖全部可写 `*_encrypted` 列（含 `oidc_auth_states.code_verifier_encrypted`）与只读 `stacks.git_auth`；业务 service 读写、`audit_anchors.key_id`/`mac` 校验与游标接入仍由 #51/#66/#76/#77/#107/#118/#125/#126/#132/#133/#136/#137 落地；密钥只来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役）。 |
 | #44 Outbox、事件总线与 worker | 实现 outbox/ LISTEN/NOTIFY/进程内广播、选主、任务生命周期与排空。 | 使用 `event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks`；PG 用 `FOR UPDATE SKIP LOCKED` 认领并以 `(id, lease_owner, lease_id)` 围栏更新；SQLite 用 `BEGIN IMMEDIATE` 与单进程事务。 |
 | 下游领域（#54–#146） | 按矩阵实现各 service/页面/worker；不新增跨入口授权缓存或重复事实源。 | 使用对应领域表；任何 schema 变更仍须走 #31 同规则（双方 DDL、形状校验、文档同步）并重建开发数据。 |
 
