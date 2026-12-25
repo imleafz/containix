@@ -21,6 +21,8 @@ JSON API 的版本化、响应外壳、错误码、分页/过滤、幂等/并发
 
 Web 页面由 templ 组件库（primitive/layout/feature/page）渲染，页面与 htmx 片段共用 service/授权与错误翻译；HTML/片段响应遵循显式属性继承、`HX-Request-Type`、`hx-status:422` 错误片段、`<hx-partial>`/`HX-Trigger` 与 SSE 片段流约定，JS 仅用于封闭清单的交互岛，静态资源由 esbuild/Tailwind 构建为内容哈希并经 `go:embed` 内嵌（无 CDN）；主题/白标 token、locale、文案与无障碍/浏览器矩阵见[Web UI 工程规范](./specs/web-ui-conventions.md)与 [ADR 0020](./adr/0020-web-ui-engineering-conventions.md)（草案，待评审）。
 
+Agent 仅出站并经服务端单端口的 `GET /api/v1/agent/tunnel`（WebSocket 子协议 `containix.tunnel.v1` + yamux）接入；控制流承载注册/心跳/能力/排空/吊销，数据面带 `CNXS` 流前导并路由到固定虚拟目标（Docker daemon/apiserver 反向代理、节点文件 TLV 通道、受控 TCP 中继）；用户终端 WS 统一 `containix.exec.binary.v1`（保留旧文本兼容）。协议细节、yamux 配置、关闭码、策略过滤与内部转发契约见[Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md)与 [ADR 0021](./adr/0021-agent-tunnel-protocol-v1.md)、[ADR 0022](./adr/0022-agent-runtime-policy-and-version-compatibility.md)（草案，待评审）。
+
 ## 状态与 HA
 
 多副本行为按[非功能能力决策表](./specs/non-functional-decisions.md)与 ADR 0006–0015 决定：

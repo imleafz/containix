@@ -16,6 +16,7 @@
 
 - 副本收到 SIGINT/SIGTERM 后进入排空：停止新连接与新转发、释放 leader/Agent 租约、关闭长连接、在 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）内等待在途请求与 worker 任务，到期强制退出。
 - 异常退出后依赖心跳与租约 TTL 自动接管：leader 约 30s、Agent 归属约 30s、任务约 60s；SSE 客户端按游标重连续传，收到 `reset` 时刷新快照。
+- Agent 隧道断开/重连、节点凭据轮换/吊销与内部转发错误语义见 [Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md)（草案，待评审）；排空通过 `drain` 控制消息通知 Agent 并以 `1001` 关闭，释放租约后 Agent 以抖动退避重连健康副本。
 - 需要后台任务与单例维护时至少运行一个 `worker` 或 `all` 副本。
 
 ## 限流

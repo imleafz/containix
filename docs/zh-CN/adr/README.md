@@ -22,5 +22,7 @@
 - [0018 传输、内容与安全响应头基线](./0018-transport-content-and-security-headers.md)（草案，待评审）
 - [0019 API 契约、错误模型与路由约定](./0019-api-contract-and-route-conventions.md)（草案，待评审）
 - [0020 Web UI 工程规范与交互岛边界](./0020-web-ui-engineering-conventions.md)（草案，待评审）
+- [0021 Agent 隧道协议 v1 与数据面](./0021-agent-tunnel-protocol-v1.md)（草案，待评审）
+- [0022 Agent 运行时、代理策略与版本兼容](./0022-agent-runtime-policy-and-version-compatibility.md)（草案，待评审）
 
 新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。状态使用“草案（待评审）”或“已采纳（待负责人确认）”；未评审通过的记录不得标注为已采纳。

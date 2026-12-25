@@ -111,7 +111,7 @@
 - Agent 隧道只在持有租约的 `api`/`all` 副本上建立与保持；租约在连接期间持续续约。新连接遇到未过期租约时不得抢占，返回稳定冲突响应（`409 AGENT_OWNERSHIP_CONFLICT` 或 `503 AGENT_UNAVAILABLE` + `Retry-After`，由 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md) 定稿），Agent 退避重试；持有副本标记 `draining`/`left` 或租约过期后可被接管。
 - 续约失败、围栏不匹配或副本失去数据库连接时，持有者必须立即自围栏：停止新转发、取消在途代理操作并关闭隧道；不得继续以旧租约提供服务。
 - 副本登记（`replicas`）记录实例 ID、角色、`internal_url` 与心跳状态；每个副本每 5s 心跳，15s 未更新视为失联。归属路由只选择存活且 `state=active` 的持有者。
-- 内部转发：入口副本完成原始请求的认证、授权与审计记录；若 Agent 隧道在另一存活副本，则通过该副本的 `internal_url` 调用 `/internal/*` 转发并在请求上下文/请求 ID 中透传身份与分析信息；转发跳只信任内部令牌并执行传输，不重复用户授权或重复写用户审计。
+- 内部转发：入口副本完成原始请求的认证、授权与审计记录；若 Agent 隧道在另一存活副本，则通过该副本的 `internal_url` 调用 `/internal/*` 转发并在请求上下文/请求 ID 中透传身份与分析信息；转发跳只信任内部令牌并执行传输，不重复用户授权或重复写用户审计。内部转发路由清单、流帧（DATA/FIN/RESET）与流式/半关闭细节见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 10 节（草案，待评审）。
 - 内部令牌：`/internal/*` 使用 `CONTAINIX_INTERNAL_TOKEN` 校验（常量时间比较、不得记日志），请求头为 `X-Containix-Internal-Token`（[ADR 0019](../adr/0019-api-contract-and-route-conventions.md)）；未启用内部转发时 `/internal/*` 返回 404；HA 启用或配置了内部转发却缺少/过短令牌启动 fail-closed；非法/缺失令牌返回 `401 UNAUTHENTICATED`。
 - 归属变更重试：持有者发现自身不再持有租约时，在执行副作用前返回 `409 AGENT_OWNERSHIP_CONFLICT`；入口副本从数据库刷新归属后至多重试一次，且仅限尚未发送请求体/尚未产生副作用、或明确连接前失败的情形。已开始流式传输或结果不确定时不得重试，返回 503 `INTERNAL_FORWARD_UNAVAILABLE`（或 `AGENT_UNAVAILABLE`）+ `Retry-After` 稳定错误码由客户端决定重试。
 - 无存活归属、Agent 离线或内部转发不可达：fail-closed 返回 `503 AGENT_UNAVAILABLE` 或 `503 INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`（由 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md) 定稿），禁止绕过租约直连 Agent 或回退旧归属。
@@ -167,7 +167,7 @@
 
 | 代码 | 含义 | mise 任务 | 计划测试位置（下游 issue 落地） |
 | --- | --- | --- | --- |
-| `U` | 单元/规格测试：配置矩阵、状态机、令牌桶、哈希链、游标判定、围栏逻辑 | `mise run test` | `internal/config`、`internal/ha`、`internal/events`、`internal/worker`、`internal/tunnel`、`internal/audit`、`internal/httpx`、`internal/storage` |
+| `U` | 单元/规格测试：配置矩阵、状态机、令牌桶、哈希链、游标判定、围栏逻辑 | `mise run test` | `internal/config`、`internal/ha`、`internal/events`、`internal/worker`、`internal/tunnel`（含 `internal/tunnel/protocol` 协议常量/帧编解码规格测试）、`internal/audit`、`internal/httpx`、`internal/storage` |
 | `DB` | 双方言存储测试：SQLite 临时文件库 + PostgreSQL；租约 CAS、SKIP LOCKED、outbox 轮询与水位、审计链 | `mise run test`（PostgreSQL 用例按 `mise run db-up` 启动，由 #40/#47 提供隔离） | `internal/store` 双方言测试 |
 | `IT` | 集成测试：双副本 Server + 真实 Agent、LISTEN 断线与重连、排空/故障转移、共享存储写探测 | `mise run test-integration`（#47/#81 落地） | `internal/ha`、`internal/tunnel`、`internal/events`、`internal/worker` 集成测试 |
 | `E2E` | 关键浏览器流程：活动中心 SSE 断线恢复、`reset` 后刷新、终端/日志流断连提示 | `mise run test-e2e`（依赖 #47/#151） | `e2e/` |
@@ -192,7 +192,7 @@
   - schema 执行级初始化、Store 双方言驱动、SQLite 临时文件库与结构指纹（#40）；v1.0.0 前迁移框架与升级测试（#160–#162）。
   - 错误外壳、错误码全集与分页/并发/幂等约定已由 #33 文档化为草案（待评审）：见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，实现由 #39/#43/#62 承接；配置项命名汇总与 `.env.example`（#36/#38）。（认证、授权与安全基线由 #32 形成草案（待评审）：见[安全基线](./security-baseline.md)与 ADR 0016–0018。）
   - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝（#37/#41）；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
-  - 内部转发令牌头名已由 #33 定为 `X-Containix-Internal-Token`；内部转发路由清单与流式代理细节（#35/#78）；Agent 隧道承载协议细节（#35）。
+  - 内部转发令牌头名已由 #33 定为 `X-Containix-Internal-Token`；内部转发路由清单/流式细节与 Agent 隧道承载协议已由 #35 形成草案（见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 10 节与 ADR 0021/0022，待评审），实现由 #75/#76/#78 承接。
   - SSE HTML 片段流格式、`reset` 的前端呈现与测试夹具已由 #34 形成草案（[Web UI 工程规范](./web-ui-conventions.md) 3.6、ADR 0020，待评审），实现与测试由 #45/#47/#151 落地。
 - 风险：
   - 多副本限流非全局精确，存在副本数倍额度与时间窗偏差。
