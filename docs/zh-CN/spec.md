@@ -30,7 +30,7 @@ Web UI 工程规范（草案，待评审）固定页面/片段路由与无 local
 
 Agent 与隧道协议 v1（草案，待评审）固定仅出站 Agent 单端口 WebSocket + yamux 隧道、关闭码/保活/重连退避、控制面 JSON 消息、数据面流前导与虚拟 host dialer、Docker/K8s 反向代理、节点文件通道、TCP 中继、用户 exec 统一帧协议、Agent 代理策略过滤、内部转发契约与安全/脱敏边界，见[Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md)与 [ADR 0021](./adr/0021-agent-tunnel-protocol-v1.md)、[ADR 0022](./adr/0022-agent-runtime-policy-and-version-compatibility.md)，可执行常量/帧测试位于 `internal/tunnel/protocol`。
 
-部署、可观测性与外挂工具基线（草案，待评审；ADR 0023/0024）固定角色/端口/探针、`CONTAINIX_*` 配置与启动 fail-closed、日志/指标/pprof 保护、TLS/可信代理与客户端 IP 链、Helm `4.3.3`/Trivy `0.77.0`/kubectl 边界与离线策略、备份恢复/密钥环、镜像静态/非 root/只读根/SBOM/签名约束，见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)，可执行常量/端点表位于 `internal/opsbaseline`；当前运行时代码与镜像尚未按该基线实现（#38/#42/#103/#117/#153/#156 等承接）。
+部署、可观测性与外挂工具基线（草案，待评审；ADR 0023/0024）固定角色/端口/探针、`CONTAINIX_*` 配置与启动 fail-closed、日志/指标/pprof 保护、TLS/可信代理与客户端 IP 链、Helm `4.3.3`/Trivy `0.77.0`/kubectl 边界与离线策略、备份恢复/密钥环、镜像静态/非 root/只读根/SBOM/签名约束，见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)，可执行常量/端点表位于 `internal/opsbaseline`；#38/#40/#41/#42 已落地配置/Store/密码/可观测性与基础 HTTP 中间件核心，其余运行时代码与镜像（#43/#103/#117/#122/#153/#154/#156/#157/#155 等）仍在补齐，尚未全部按该基线实现。
 
 CryptoSuite 契约、私有实现装配、密钥环与轮换及默认构建 no-SM 检查（草案，待评审）见[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)与 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md)；默认公开构建只使用标准密码（AES-256-GCM、HMAC-SHA256、SHA-256、Argon2id 等），公开仓库与二进制不得包含国密/私有实现，私有构建通过 `containix_private_crypto` 构建标签私有叠加层注入 provider，`mise run crypto-check` 与二进制检查纳入 verify/CI/镜像门禁。
 

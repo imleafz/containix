@@ -24,22 +24,30 @@ const (
 	DefaultShutdownTimeout = 30 * time.Second
 	DefaultEventRetention  = 24 * time.Hour
 
-	DefaultLogLevel             = "info"
-	DefaultAccessLogSampleRate  = 1.0
-	DefaultMetricsEnabled       = true
-	DefaultPprofEnabled         = false
-	DefaultTLSEnabled           = false
-	DefaultTLSMinVersion        = "1.2"
-	DefaultScanBackend          = "none"
-	DefaultHelmBin              = "helm"
-	DefaultTrivyBin             = "trivy"
-	DefaultHelmTimeout          = 5 * time.Minute
-	DefaultTrivyTimeout         = 5 * time.Minute
-	HelmPinnedVersion           = "4.3.3"
-	TrivyPinnedVersion          = "0.77.0"
-	DefaultTrustedProxyMaxItems = 64
-	DefaultStorageSubdir        = "storage"
-	DefaultTrivyCacheSubdir     = "trivy-cache"
+	DefaultLogLevel                     = "info"
+	DefaultAccessLogSampleRate          = 1.0
+	DefaultMetricsEnabled               = true
+	DefaultPprofEnabled                 = false
+	DefaultTLSEnabled                   = false
+	DefaultTLSMinVersion                = "1.2"
+	DefaultScanBackend                  = "none"
+	DefaultHelmBin                      = "helm"
+	DefaultTrivyBin                     = "trivy"
+	DefaultHelmTimeout                  = 5 * time.Minute
+	DefaultTrivyTimeout                 = 5 * time.Minute
+	HelmPinnedVersion                   = "4.3.3"
+	TrivyPinnedVersion                  = "0.77.0"
+	DefaultTrustedProxyMaxItems         = 64
+	DefaultStorageSubdir                = "storage"
+	DefaultTrivyCacheSubdir             = "trivy-cache"
+	DefaultReadyProbeTimeout            = 2 * time.Second
+	DefaultReadyCacheTTL                = 5 * time.Second
+	DefaultMaxBodyBytes           int64 = 1 << 20
+	DefaultReadHeaderTimeout            = 5 * time.Second
+	DefaultReadTimeout                  = 60 * time.Second
+	DefaultIdleTimeout                  = 120 * time.Second
+	DefaultMaxHeaderBytes               = 64 << 10
+	DefaultAccessLogSlowThreshold       = 2 * time.Second
 )
 
 const (

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/version"
 )
 
@@ -25,7 +26,7 @@ func NewLogger(w io.Writer, level slog.Level, role config.Role) *slog.Logger {
 			return a
 		},
 	})
-	return slog.New(handler).With(
+	return slog.New(httpx.NewRedactingHandler(handler)).With(
 		"service", serviceName,
 		"version", version.Version,
 		"role", string(role),
