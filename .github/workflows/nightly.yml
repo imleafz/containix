@@ -13,17 +13,112 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  audit:
+  security:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
+      - name: 缓存 mise 下载
+        uses: actions/cache@v6.1.0
         with:
-          go-version-file: go.mod
-          cache: true
+          path: ~/.cache/mise/downloads-cas
+          key: mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+      - name: 安装 mise 工具
+        uses: jdx/mise-action@v5.7.0
+        with:
+          cache: false
+      - name: 缓存 Go 模块与构建
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+      - name: 依赖审计
+        run: mise run audit-deps
       - name: 漏洞检查
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-      - name: 全量测试
-        run: go test -race ./...
-      - name: 关键 E2E
+        run: mise run vulncheck
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: containix
+          POSTGRES_PASSWORD: containix
+          POSTGRES_DB: containix_test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U containix -d containix_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CONTAINIX_TEST_POSTGRES_DSN: postgres://containix:containix@localhost:55432/containix_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: 缓存 mise 下载
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/mise/downloads-cas
+          key: mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+      - name: 安装 mise 工具
+        uses: jdx/mise-action@v5.7.0
+        with:
+          cache: false
+      - name: 缓存 Go 模块与构建
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+      - name: 全量测试（race）
+        run: mise run test-race
+
+  e2e:
+    runs-on: ubuntu-latest
+    env:
+      CONTAINIX_E2E_NO_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: 缓存 mise 下载
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/mise/downloads-cas
+          key: mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+      - name: 安装 mise 工具
+        uses: jdx/mise-action@v5.7.0
+        with:
+          cache: false
+      - name: 缓存 Go 模块与构建
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+      - name: 检查 Chrome
+        shell: bash
+        run: |
+          chrome=""
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              chrome=$(command -v "$candidate")
+              break
+            fi
+          done
+          if [ -z "$chrome" ]; then
+            echo "::error::Chrome/Chromium not found; chromedp requires a browser"
+            exit 1
+          fi
+          "$chrome" --version
+      - name: 运行关键 E2E
         run: mise run test-e2e

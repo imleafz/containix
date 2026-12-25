@@ -13,7 +13,25 @@
 | Tailwind CSS | https://tailwindcss.com/docs | 4.3.5 |
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
-| GitHub Actions | https://docs.github.com/actions | 见 `renovate.json` |
+| GitHub Actions | https://docs.github.com/actions | 见下文锁定版本 |
+| govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.1.4 |
+
+## GitHub Actions 锁定版本
+
+版本于 2026-12-25 通过各 Action 官方仓库的最新稳定 release 与 `action.yml` 核对：
+
+| Action | 版本 | 来源 |
+| --- | --- | --- |
+| `actions/checkout` | `v7.0.1` | https://github.com/actions/checkout/releases/tag/v7.0.1 |
+| `actions/cache` | `v6.1.0` | https://github.com/actions/cache/releases/tag/v6.1.0 |
+| `actions/upload-artifact` | `v7.0.2` | https://github.com/actions/upload-artifact/releases/tag/v7.0.2 |
+| `actions/download-artifact` | `v8.0.2` | https://github.com/actions/download-artifact/releases/tag/v8.0.2 |
+| `jdx/mise-action` | `v5.7.0` | https://github.com/jdx/mise-action/releases/tag/v5.7.0 |
+| `docker/setup-buildx-action` | `v4.4.1` | https://github.com/docker/setup-buildx-action/releases/tag/v4.4.1 |
+| `docker/login-action` | `v4.8.0` | https://github.com/docker/login-action/releases/tag/v4.8.0 |
+| `docker/build-push-action` | `v7.4.0` | https://github.com/docker/build-push-action/releases/tag/v7.4.0 |
+
+mise 在 GitHub Actions 的官方用法（`jdx/mise-action` 与按 `mise.lock` 键控下载缓存）见 https://mise.jdx.dev/continuous-integration.html。govulncheck 版本见 https://github.com/golang/vuln/releases/tag/v1.1.4。
 
 本机若存在个人全局 mise 配置并引入额外工具，可在 `mise install --locked` 前设置 `MISE_IGNORED_CONFIG_PATHS="$HOME/.config/mise"`；CI runner 没有该配置。
 

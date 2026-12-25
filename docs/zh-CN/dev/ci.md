@@ -2,11 +2,42 @@
 
 [English](../../en/dev/ci.md)
 
-工作流位于 `.github/workflows/`。所有 job 调用与本地相同的 `mise run` 任务。
+工作流位于 `.github/workflows/`。所有检查 job 调用与本地相同的 `mise run` 任务；mise 与工具版本只来自 `mise.toml` 与 `mise.lock`。
 
-- `ci.yml`：变更检测、Go 检查、Web 资源构建、文档检查、`ci-ok` 聚合 job。
-- `release.yml`：tag 触发，多架构镜像、校验和与发布说明。
-- `nightly.yml`：全量测试、依赖审计与漏洞检查。
+- `ci.yml`：变更检测、Web 资源构建（`web`）、Go 检查（`go`）、文档检查（`docs`）、工作流校验（`actionlint`）、关键 E2E（`e2e`）与 `ci-ok` 聚合 job。
+- `release.yml`：tag 触发，发布前执行 `mise run verify`、迁移门禁、多架构镜像与发布说明。
+- `nightly.yml`：`mise run audit-deps`（Go 模块校验与 pnpm 审计）、`mise run vulncheck`（govulncheck 1.1.4）、`mise run test-race` 与 `mise run test-e2e`。
 - Renovate 分组更新 Go 模块、npm 包、mise 工具、Actions 与基础镜像。
 
-缓存键基于 `mise.lock`、`go.sum`、`pnpm-lock.yaml` 与 Chrome 版本；构建产物通过 artifact 在 job 间传递，避免重复编译。
+## 路径矩阵
+
+`changes` job 按变更文件输出 `go`、`web`、`docs`、`actions`、`e2e`；未命中的 job 跳过：
+
+| 输出 | 匹配路径 | 触发 job |
+| --- | --- | --- |
+| `go` | `cmd/`、`internal/`、`tools/`、`e2e/`、`schema/`、`deploy/`、`Dockerfile`、`go.mod`、`go.sum`、`mise.toml`、`mise.lock`、`.github/workflows/` | `go`（`web` 变更时下载复用 Web 资源，构建后上传二进制） |
+| `web` | `web/`、`mise.toml`、`mise.lock`、`.github/workflows/` | `web` |
+| `e2e` | `cmd/`、`internal/`、`e2e/`、`schema/`、`web/`、`go.mod`、`go.sum`、`mise.toml`、`mise.lock`、`.github/workflows/` | `e2e` |
+| `docs` | `docs/`、`README*`、`AGENTS.md`、`tools/docscheck/` | `docs` |
+| `actions` | `.github/workflows/`、`.github/actions/`、`renovate.json`、`.github/dependabot.yml`、`mise.toml`、`mise.lock` | `actionlint` |
+
+`tools/docscheck/` 变更同时命中 `go`（`tools/`）与 `docs`，不触发 `e2e`；`mise.toml`/`mise.lock` 与 `.github/workflows/` 变更会命中 `go`、`web`、`e2e` 与 `actions`。
+
+## 缓存与 artifact
+
+- mise 下载缓存：`~/.cache/mise/downloads-cas`，键为 `mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}`。`jdx/mise-action@v5.7.0` 以 `cache: false` 运行 `mise install --locked`，恢复的下载按 `mise.lock` 校验。
+- Go 模块与构建缓存：`~/go/pkg/mod`、`~/.cache/go-build`，键含 `hashFiles('go.sum')`。
+- pnpm store 缓存：由 `pnpm store path` 解析目录，键含 `hashFiles('web/pnpm-lock.yaml')`。
+- `web` 上传 `web-assets`（`internal/ui/static/app.js`、`app.css`）；`go` 在 `web/` 变更时下载复用，构建后上传 `containix-binaries`（`dist/`）。
+
+## PostgreSQL 与 Chrome
+
+`go`（CI）与 `nightly` 的 `test` job 启动 `postgres:18-alpine` service，健康检查为 `pg_isready -U containix -d containix_test`，并通过 `CONTAINIX_TEST_POSTGRES_DSN=postgres://containix:containix@localhost:55432/containix_test?sslmode=disable` 暴露给测试；尚未使用 PostgreSQL 的测试忽略该变量。
+
+`e2e`（CI 与 nightly）在运行 `mise run test-e2e` 前检查 `google-chrome`/`google-chrome-stable`/`chromium`/`chromium-browser` 可执行文件并输出版本；`ubuntu-latest` 预装 Chrome，缺失时 job 明确失败而不是静默跳过。Ubuntu 24.04+ 的 AppArmor 限制要求测试浏览器关闭 sandbox，因此 CI 设置 `CONTAINIX_E2E_NO_SANDBOX=1`，测试据此给 chromedp 追加 `--no-sandbox`。
+
+## `ci-ok` 语义
+
+分支保护只要求 `ci-ok`。它要求 `changes` 成功；每个 job 在路径矩阵中标记为必需时必须为 `success`，只有路径未命中时可以 `skipped`；任何 `failure`、`cancelled` 或“必需 job 被跳过”（例如条件错误或依赖失败）都会使 `ci-ok` 失败。
+
+工作流使用的 Actions 版本与官方来源记录在[工具链与官方来源](./tooling.md)。
