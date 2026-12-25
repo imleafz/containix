@@ -20,6 +20,6 @@ Containix 通过单一控制面统一管理 Docker Standalone、Docker Swarm 与
 
 ## 非功能决策
 
-多副本/HA、选主、outbox、限流范围与审计防篡改等能力在 Phase 1 按实际需求逐项决定并落 ADR，不做隐式继承。
+多副本/HA、选主、SQLite fail-closed、outbox/LISTEN、SSE 游标、Agent 租约与内部转发、限流范围、审计哈希链、共享存储与任务队列的默认值、失败语义和验收方式见[非功能能力决策表](./specs/non-functional-decisions.md)（草案，待评审）与 [ADR 0006–0015](./adr/README.md)，不做隐式继承。
 
 v1.0.0 之前不承诺数据库迁移；发布文档会明确说明。

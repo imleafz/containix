@@ -20,6 +20,6 @@ Feature parity with the previous implementation, rebuilt from scratch. Major are
 
 ## Non-functional decisions
 
-Multi-replica/HA, leader election, outbox semantics, rate-limit scope and audit tamper evidence are decided per feature in Phase 1 and recorded as ADRs. Nothing is carried over implicitly.
+Defaults, failure semantics and acceptance methods for multi-replica/HA, leader election, SQLite fail-closed, outbox/LISTEN, SSE cursor, Agent leases/internal forwarding, rate-limit scope, audit hash chain, shared storage and task queue are in the [Non-Functional Capability Decision Table](./specs/non-functional-decisions.md) (draft, pending review) and [ADR 0006–0015](./adr/README.md); nothing is inherited implicitly.
 
 Before v1.0.0 there is no database migration guarantee; the release docs state this explicitly.

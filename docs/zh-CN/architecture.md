@@ -19,4 +19,9 @@
 
 ## 状态与 HA
 
-多副本行为由 Phase 1 ADR 逐项决定。当前倾向：SQLite 用于单进程，PostgreSQL 用于多副本；选主、outbox 与归属租约落在数据库层；需要跨进程原语的 SQLite 模式 fail-closed。
+多副本行为按[非功能能力决策表](./specs/non-functional-decisions.md)与 ADR 0006–0015 决定：
+
+- 默认 SQLite 单进程 `ROLE=all`；存在 HA/多进程信号时 SQLite 启动 fail-closed（ADR 0006/0008）。多副本使用 PostgreSQL、共享 `STORAGE_DIR` 与内部转发令牌；`api` 副本无粘性会话。
+- PostgreSQL 选主使用数据库租约表与递增围栏（ADR 0007）；Agent 隧道按节点归属租约固定在持有副本，其他副本经 `/internal/*` 转发，排空释放租约（ADR 0011）；后台任务经数据库任务表与租约分配（ADR 0015）。
+- 领域状态与 outbox 行同事务提交；PostgreSQL `LISTEN/NOTIFY` 仅作唤醒提示并有轮询兜底，SQLite 使用进程内广播（ADR 0009）。SSE 事件流以单调游标续传，截断先发 `reset`（ADR 0010）。
+- 持久文件放共享 `STORAGE_DIR`，多副本必须显式非默认路径并依赖共享卷与 `/ready` 写探测（ADR 0014）；限流为按副本本地令牌桶（ADR 0012）；审计采用按副本哈希链 + HMAC-SHA256 锚点（ADR 0013）。

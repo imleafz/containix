@@ -10,6 +10,12 @@
 
 ## 形态
 
-SQLite 是单进程形态，使用本地卷；PostgreSQL 支持多副本。TLS 与反向代理由外部承担；依赖客户端 IP 或安全 Cookie 前需配置可信代理头。
+- 单进程默认形态：`CONTAINIX_ROLE=all` + SQLite + 本地数据卷（含 `DATA_DIR` 与默认 `STORAGE_DIR=<DATA_DIR>/storage`），不支持 HA。
+- 多副本形态：PostgreSQL + `CONTAINIX_HA_ENABLED=true` + 至少两个服务端进程（例如两个 `api` 副本与一个 `worker` 副本，或两个 `all` 副本）+ 所有副本可见的共享 `STORAGE_DIR`（显式绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径）+ 内部转发令牌 `CONTAINIX_INTERNAL_TOKEN` 与各 `api`/`all` 副本的 `CONTAINIX_INTERNAL_URL`。`api` 副本无需粘性会话。
+- 存在 HA/多进程信号时使用 SQLite、或在多副本下保留默认/相对 `STORAGE_DIR` 会启动 fail-closed。`STORAGE_DIR` 不得与默认 `<DATA_DIR>/storage` 同路径；`DATA_DIR` 使用本地卷。`STORAGE_DIR` 应挂载共享卷（如 NFS/PVC RWX）。
+- 后台任务与 leader 单例维护由 `worker`/`all` 角色承担；仅部署 `api` 时任务不会执行。
+- 多副本精确全局限流需在入口反向代理/网关配置；应用层限流为按副本本地令牌桶（见[非功能能力决策表](./specs/non-functional-decisions.md)与 [ADR 0012](./adr/0012-rate-limit-scope.md)）。
+
+TLS 与反向代理由外部承担；依赖客户端 IP 或安全 Cookie 前需配置可信代理头。SSE/WS 代理需关闭响应缓冲并支持长连接。
 
 服务端单端口提供页面、API、SSE 与 WebSocket。健康检查、存储与备份见[运维文档](./operations.md)。
