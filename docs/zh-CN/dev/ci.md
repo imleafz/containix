@@ -36,6 +36,8 @@
 
 `e2e`（CI 与 nightly）在运行 `mise run test-e2e` 前检查 `google-chrome`/`google-chrome-stable`/`chromium`/`chromium-browser` 可执行文件并输出版本；`ubuntu-latest` 预装 Chrome，缺失时 job 明确失败而不是静默跳过。Ubuntu 24.04+ 的 AppArmor 限制要求测试浏览器关闭 sandbox，因此 CI 设置 `CONTAINIX_E2E_NO_SANDBOX=1`，测试据此给 chromedp 追加 `--no-sandbox`。
 
+测试基础设施（#47）无需新增 CI job 或服务：`go` job 的 `mise run test` 自动运行 `internal/testutil/...`（假 Docker/K8s/Helm、测试密钥与 SQLite 临时文件库隔离）并使用该 job 的 PostgreSQL service 执行 `testdb` 并行 schema 隔离/清理断言；`mise run test-testutil` 仅用于本地单独运行。`e2e`/nightly 继续通过 `mise run test-e2e` 使用 runner 的 Chrome 与 `CONTAINIX_E2E_NO_SANDBOX=1`，统一 harness 的失败产物只写 `.tmp/`（不进入 artifact/仓库）。真实 Helm/Trivy 二进制、真实 Kubernetes 与真实 Docker daemon 的测试仍由下游 issue 以显式门控开关接入，默认 CI 不安装这些外部工具。
+
 ## `ci-ok` 语义
 
 分支保护只要求 `ci-ok`。它要求 `changes` 成功；每个 job 在路径矩阵中标记为必需时必须为 `success`，只有路径未命中时可以 `skipped`；任何 `failure`、`cancelled` 或“必需 job 被跳过”（例如条件错误或依赖失败）都会使 `ci-ok` 失败。

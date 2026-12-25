@@ -30,5 +30,6 @@
 - [0026 Store dual-dialect drivers and single-initial-schema structural fingerprinting](./0026-store-dual-dialect-drivers-and-schema-fingerprint.md) (draft, pending review)
 - [0027 Outbox, event bus and worker runtime implementation conventions](./0027-outbox-events-and-worker-runtime.md) (draft, pending review)
 - [0028 Embedded asset manifest, JS island runtime and xterm strict-CSP deferral](./0028-embedded-web-assets-island-runtime-and-xterm-deferral.md) (draft, pending review)
+- [0029 Test infrastructure, fake services and chromedp harness](./0029-test-infrastructure-fakes-and-chromedp-harness.md) (draft, pending review)
 
 Use [template.md](./template.md) for new records. An ADR is effective only after being listed here. Status uses "Draft (pending review)" or "Adopted (pending owner confirmation)"; records not yet reviewed must not be marked adopted.

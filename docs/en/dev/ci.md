@@ -36,6 +36,8 @@ The `go` job in CI and the `test` job in nightly start a `postgres:18-alpine` se
 
 `e2e` (CI and nightly) checks for `google-chrome`/`google-chrome-stable`/`chromium`/`chromium-browser` and prints its version before running `mise run test-e2e`; `ubuntu-latest` ships Chrome preinstalled, and a missing browser fails the job explicitly instead of silently skipping tests. AppArmor restrictions on Ubuntu 24.04+ require disabling the test browser sandbox, so CI sets `CONTAINIX_E2E_NO_SANDBOX=1` and the test appends `--no-sandbox` to chromedp accordingly.
 
+Test infrastructure (#47) needs no new CI job or service: the `go` job's `mise run test` automatically runs `internal/testutil/...` (fake Docker/K8s/Helm, test keys and SQLite temp-file DB isolation) and uses that job's PostgreSQL service for `testdb` parallel schema isolation/cleanup assertions; `mise run test-testutil` is only a local convenience. `e2e`/nightly keep using the runner's Chrome and `CONTAINIX_E2E_NO_SANDBOX=1` through `mise run test-e2e`; unified harness failure artifacts write only under `.tmp/` (never uploaded or committed). Real Helm/Trivy binaries, real Kubernetes and real Docker daemon tests remain downstream with explicit gated switches; default CI does not install these external tools.
+
 ## `ci-ok` semantics
 
 Branch protection only requires `ci-ok`. It requires `changes` to succeed; a job marked required by the path matrix must be `success`; `skipped` is only allowed when its paths did not match. Any `failure`, `cancelled` or a skipped required job (for example from a wrong condition or a failed dependency) fails `ci-ok`.
