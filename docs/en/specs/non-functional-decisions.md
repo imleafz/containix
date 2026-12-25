@@ -4,7 +4,7 @@
 
 > Status: **draft, pending review** (issue #30). This document records executable decisions in the target mode; it does not mean any capability has been implemented or reviewed.
 >
-> Relationship: product scope is in the [product specification](../spec.md); capability surfaces and compatibility dispositions are in the [Feature–Page–API Alignment Matrix](./feature-page-api-matrix.md); the architecture overview is in [Architecture](../architecture.md); data invariants are in [Data Model](../data-model.md); deployment and operations are in [Deployment](../deployment.md)/[Operations](../operations.md). Rationale and alternatives are recorded in [ADR 0006–0015](../adr/README.md); schema table/column/index shapes are finalized by #31 (see [Data Model](../data-model.md)), the error envelope/error-code set by #33, authentication and rate-limit bucket values by #32, and config aggregation by #36/#38.
+> Relationship: product scope is in the [product specification](../spec.md); capability surfaces and compatibility dispositions are in the [Feature–Page–API Alignment Matrix](./feature-page-api-matrix.md); the architecture overview is in [Architecture](../architecture.md); data invariants are in [Data Model](../data-model.md); deployment and operations are in [Deployment](../deployment.md)/[Operations](../operations.md). Rationale and alternatives are recorded in [ADR 0006–0015](../adr/README.md); schema table/column/index shapes are finalized by #31 (see [Data Model](../data-model.md)), the error envelope/error-code set by #33, authentication and rate-limit bucket values drafted by #32 (see the [Security Baseline](./security-baseline.md) and [ADR 0016–0018](../adr/README.md)), and config aggregation by #36/#38.
 
 ## 1. Decision Summary
 
@@ -48,7 +48,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 | Outbox polling fallback | `2s` (PG); SQLite in-process immediate broadcast | LISTEN reconnect backoff `1s..30s` |
 | Event payload cap | `64 KiB` | Oversized writes rejected; reference large objects by ID |
 | Audit sealing | Every `5 minutes` or `100 rows` per chain, whichever first | Seal before stepping down on shutdown; signing key at least 32 bytes; disabled when unset |
-| Default rate-limit tiers | Auth IP `20/min` burst `20`; auth account `10/min` burst `10`; API default `300/min` burst `60`; `POST /api/v1/utils/git-test` `10/min` | #32 may tune values and add tiers, but must not change scope, exemptions, local scope or failure semantics; changes must update this document and ADR 0012 |
+| Default rate-limit tiers | Auth IP `20/min` burst `20`; auth account `10/min` burst `10`; API default `300/min` burst `60`; `POST /api/v1/utils/git-test` `10/min` burst `10` | #32 reviewed and kept these values, adding the auth endpoint set and key dimensions (see [Security Baseline](./security-baseline.md) Section 9); scope, exemptions, local scope and failure semantics must not change; changes must update the Security Baseline, this document and ADR 0012 |
 
 **HA / multi-process signal** definition: `CONTAINIX_HA_ENABLED=true`, or non-empty `CONTAINIX_INTERNAL_URL`, or non-empty `CONTAINIX_INTERNAL_TOKEN`, or `CONTAINIX_ROLE` being `api`/`worker` (split processes). Any true condition triggers the fail-closed checks in ADR 0006/0008/0014.
 
@@ -129,7 +129,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 - Keys and memory: use principal ID/hashes or trusted-proxy-resolved client IP; plaintext API keys/tokens must never be keys; idle buckets expire after 10 minutes, max 100k buckets per replica, overflow evicts by LRU and records a metric.
 - Response: over limit returns `429`, stable error code `RATE_LIMIT_EXCEEDED`, and an integer-seconds `Retry-After` (≥1); limiter rejections do not write audit logs (avoid audit flooding), only structured logs and metrics; authentication failures are still audited per AUD-01.
 - Failure semantics: the limiter is DoS mitigation, not an authorization boundary; its internal failures (state errors/eviction failures, etc.) fail open with warning/metrics and the request proceeds through authentication/authorization (still fail-closed); over-limit requests themselves are rejected (fail-closed 429).
-- #32 may tune values and add tiers (for example credential-failure tiers), but must not change scope, exemptions, local scope or failure semantics; changes must update this document and ADR 0012.
+- #32 reviewed and kept the default tiers (auth IP 20/min burst 20, account 10/min burst 10, API 300/min burst 60, tool endpoint 10/min burst 10) and added the auth endpoint set and account-dimension key; scope, exemptions, local scope and failure semantics must not change; changes must update the [Security Baseline](./security-baseline.md), this document and ADR 0012.
 
 ### 3.8 NF-08 Audit Hash Chain and Tamper-Evidence Anchors
 
@@ -190,7 +190,7 @@ Minimum acceptance assertions per NF:
 - Consistent with the #29 matrix: SQLite single-process `ROLE=all` only, shared-storage default-path fail-closed, per-replica local rate limiting, audit tamper-evidence boundaries, Agent proxy defense in depth and other items in matrix section 5.3 are implemented as specified, turning "per-replica local rate limiting (candidate)" into a decision.
 - Open items (finalized downstream; this document sets constraints):
   - Runtime schema initialization, dual-dialect Store drivers, SQLite temporary-file databases and structural fingerprinting (#40); migration framework and upgrade tests before v1.0.0 (#160–#162).
-  - Exact rate-limit tier values, additional tiers and auth-specific policy (#32); error envelope, error-code set and range parameters (#33); config naming consolidation and `.env.example` (#36/#38).
+  - Error envelope, error-code set and range parameters (#33); config naming consolidation and `.env.example` (#36/#38). (Authentication, authorization and security baseline drafted by #32: see the [Security Baseline](./security-baseline.md) and ADR 0016–0018, still pending review.)
   - Audit signing-key configuration, keyring/rotation interface and CryptoSuite seam (#37/#41); audit verification range parameters and implementation (#33/#66).
   - Internal forwarding route list, token header name and streaming proxy details (#33/#35/#78); Agent tunnel transport protocol details (#35).
   - SSE fragment stream format, front-end presentation of `reset` and test fixtures (#34/#45/#47/#151).

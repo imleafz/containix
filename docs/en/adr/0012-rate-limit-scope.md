@@ -19,7 +19,7 @@ Matrix AUTH-11 requires separate buckets for authentication/credential endpoints
 - Keys and memory: principal ID/hash or trusted-proxy-resolved client IP; plaintext tokens must never be keys; idle buckets expire after 10 minutes, max 100k buckets per replica, overflow evicts by LRU and records a metric.
 - Response and audit: over limit returns 429, `RATE_LIMIT_EXCEEDED`, integer-seconds `Retry-After` (≥1); limiter rejections do not write audit logs (avoid audit flooding), only structured logs/metrics; authentication failures remain audited per AUD-01.
 - Failure semantics: the limiter is DoS mitigation, not an authorization boundary; internal errors fail open (warning/metrics) and proceed to authentication/authorization (still fail-closed); over-limit requests themselves are rejected with 429; limiter failures never bypass authentication.
-- Default numeric tiers may be tuned and extended by #32 (for example a credential-failure tier), but scope, exemptions, local scope and failure semantics must not change; changes must update the decision table and this ADR.
+- #32 reviewed the default numeric tiers and confirmed them unchanged: auth IP `20/min` burst `20`, auth account `10/min` burst `10`, API default `300/min` burst `60`, `POST /api/v1/utils/git-test` fixed `10/min` burst `10`; the auth endpoint set and account-dimension key are in the [Security Baseline](../specs/security-baseline.md) Section 9. Scope, exemptions, local scope and failure semantics must not change; future changes must update the Security Baseline, decision table and this ADR.
 
 ## Alternatives
 

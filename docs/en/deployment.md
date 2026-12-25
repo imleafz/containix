@@ -16,6 +16,6 @@
 - Background tasks and leader singleton maintenance are owned by `worker`/`all` roles; deploying only `api` means tasks never run.
 - Exact global rate limiting across replicas must be configured at the ingress reverse proxy/gateway; application rate limiting is a per-replica local token bucket (see the [Non-Functional Capability Decision Table](./specs/non-functional-decisions.md) and [ADR 0012](./adr/0012-rate-limit-scope.md)).
 
-TLS and reverse proxying are external; configure trusted-proxy headers before relying on client IP or secure cookies. SSE/WS proxies must disable response buffering and allow long-lived connections.
+TLS and reverse proxying are external; the application defaults to `__Host-` Secure cookies (localhost development exception) and assumes external HTTPS. Configure trusted-proxy CIDRs before relying on client IP, Origin or forwarded-proto headers (variable names aggregated by #36/#38; direct `RemoteAddr` only by default), otherwise Origin/CSRF, HSTS and IP-dimension rate limiting are unreliable. HSTS is sent only on trusted HTTPS requests. SSE/WS proxies must disable response buffering and allow long-lived connections. SSRF, upload/path, CSP/security headers/CORS and log redaction policy are in the [Security Baseline](./specs/security-baseline.md) and [ADR 0016–0018](./adr/README.md).
 
 The server listens on one port and serves pages, API, SSE and WebSockets. See [operations](./operations.md) for health checks, storage and backup notes.

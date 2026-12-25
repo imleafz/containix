@@ -16,6 +16,6 @@
 - 后台任务与 leader 单例维护由 `worker`/`all` 角色承担；仅部署 `api` 时任务不会执行。
 - 多副本精确全局限流需在入口反向代理/网关配置；应用层限流为按副本本地令牌桶（见[非功能能力决策表](./specs/non-functional-decisions.md)与 [ADR 0012](./adr/0012-rate-limit-scope.md)）。
 
-TLS 与反向代理由外部承担；依赖客户端 IP 或安全 Cookie 前需配置可信代理头。SSE/WS 代理需关闭响应缓冲并支持长连接。
+TLS 与反向代理由外部承担；应用默认设置 `__Host-` Secure Cookie（本地开发 `localhost` 例外）并假设外部 HTTPS；依赖客户端 IP、Origin 或转发协议头前必须配置可信代理 CIDR（变量名由 #36/#38 汇总，默认只信任直连 `RemoteAddr`），否则 Origin/CSRF、HSTS 与限流 IP 维度不可靠。HSTS 仅在可信 HTTPS 请求下发送。SSE/WS 代理需关闭响应缓冲并支持长连接。SSRF、上传/路径、CSP/安全头/CORS 与日志脱敏策略见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)。
 
 服务端单端口提供页面、API、SSE 与 WebSocket。健康检查、存储与备份见[运维文档](./operations.md)。

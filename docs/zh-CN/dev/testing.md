@@ -21,4 +21,6 @@
 
 **#40 显式阻塞项**：需要实际执行 DDL 的测试必须落地且通过——SQLite 使用**临时文件库（禁止 `:memory:`）**，PostgreSQL 使用 CI/nightly 提供的 `CONTAINIX_TEST_POSTGRES_DSN`，分别执行两份单初始 DDL/初始化并校验 `schema_meta`；同时覆盖跨表环境一致性（`nodes`/`node_credentials`/`agent_registrations`、`agent_upgrade_batches`/`agent_upgrade_nodes`、`stacks`/`deployment_sagas`/`port_claims`）与身份源删除级联只回收同步成员且不得移除最后团队 owner 的约束测试（详见[数据模型](../data-model.md)第 6 节）。未通过上述测试不得视为 Store 初始化完成。
 
+安全基线（[ADR 0016–0018](../adr/README.md) 与[认证、授权与安全基线](../specs/security-baseline.md)，草案待评审）尚未由 #32 落地运行时代码或测试；下游实现 issue 必须按其第 11 节把令牌/口令/TOTP、会话/CSRF/Origin、API Key、授权黄金矩阵与 403/404、break-glass、SSRF/上传/路径、CSP/安全头/CORS/脱敏及限流断言转成单元/规格/集成/E2E 测试并纳入 `mise run verify`（详见对应实现 issue 与覆盖矩阵）。
+
 chromedp 使用本机已安装的 Chrome/Chromium；未设置 `CONTAINIX_E2E=1` 时跳过。CI 的 `e2e`（以及 nightly）会先检查 runner 上是否存在 Chrome/Chromium 并输出版本，再通过 `mise run test-e2e` 设置 `CONTAINIX_E2E=1` 运行；在 Ubuntu 24.04+ 等限制非特权 user namespace 的环境设置 `CONTAINIX_E2E_NO_SANDBOX=1` 以关闭测试浏览器 sandbox。CI 的 `go` job 与 nightly 的 `test` job 提供 PostgreSQL service，连接串通过 `CONTAINIX_TEST_POSTGRES_DSN` 传递。可选界面检查刻意不进入 CI。

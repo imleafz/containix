@@ -13,9 +13,9 @@
 
 ## 请求链
 
-认证 → 运营门控 → 授权 → handler/service → 审计 → 响应。授权每请求按数据库事实求值，token 不携带授权信息。
+请求 ID/恢复/安全响应头 → 路由匹配与元数据 → 模块门控（关闭或设置不可读时认证前 404，防枚举）→ 限流 → 认证 → CSRF/Origin（Cookie 与公开表单非安全方法）→ 授权 → handler/service → 审计 → 响应。授权每请求按数据库事实求值，token 与 API Key 不携带授权信息，不跨请求缓存授权结果。
 
-页面与 API 调用同一 service 层；HTML 路由必须在路由表中声明认证、权限、CSRF 与审计元数据。
+页面与 API 调用同一 service 层；HTML/片段/API/机器路由必须在路由表中声明认证、权限、CSRF、模块门控与审计元数据；`/access-surface` 与菜单/路由守卫/后端拒绝同源。安全基线（Cookie 会话、API Key、权限目录与访问面、SSRF/上传/路径、CSP/安全头/CORS/脱敏）见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)。
 
 ## 状态与 HA
 

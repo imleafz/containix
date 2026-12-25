@@ -22,4 +22,6 @@ Containix 通过单一控制面统一管理 Docker Standalone、Docker Swarm 与
 
 多副本/HA、选主、SQLite fail-closed、outbox/LISTEN、SSE 游标、Agent 租约与内部转发、限流范围、审计哈希链、共享存储与任务队列的默认值、失败语义和验收方式见[非功能能力决策表](./specs/non-functional-decisions.md)（草案，待评审）与 [ADR 0006–0015](./adr/README.md)，不做隐式继承。
 
+认证、会话与 API Key、授权判定链与权限目录、密码/TOTP/SSO 边界、break-glass、SSRF/上传/路径安全、CSP/安全头/缓存/CORS 与脱敏见[安全基线](./specs/security-baseline.md)（草案，待评审）与 [ADR 0016–0018](./adr/README.md)；限流档位与该基线一致。
+
 v1.0.0 之前不承诺数据库迁移；发布文档会明确说明。

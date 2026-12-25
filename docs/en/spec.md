@@ -22,4 +22,6 @@ Feature parity with the previous implementation, rebuilt from scratch. Major are
 
 Defaults, failure semantics and acceptance methods for multi-replica/HA, leader election, SQLite fail-closed, outbox/LISTEN, SSE cursor, Agent leases/internal forwarding, rate-limit scope, audit hash chain, shared storage and task queue are in the [Non-Functional Capability Decision Table](./specs/non-functional-decisions.md) (draft, pending review) and [ADR 0006–0015](./adr/README.md); nothing is inherited implicitly.
 
+Authentication, sessions and API keys, the authorization chain and permission catalog, password/TOTP/SSO boundaries, break-glass, SSRF/upload/path safety, CSP/security headers/cache/CORS and redaction are in the [Security Baseline](./specs/security-baseline.md) (draft, pending review) and [ADR 0016–0018](./adr/README.md); rate-limit tiers align with that baseline.
+
 Before v1.0.0 there is no database migration guarantee; the release docs state this explicitly.
