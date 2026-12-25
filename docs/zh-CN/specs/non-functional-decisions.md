@@ -15,11 +15,11 @@
 | NF-03 | SQLite 单进程与 fail-closed | 仅允许 `DB_DRIVER=sqlite` + `ROLE=all` + 无 HA 信号；`DATA_DIR` 必须本地文件系统；独占锁文件阻止同目录第二进程；WAL + `busy_timeout=5000` + `synchronous=FULL` | 角色拆分、HA 信号、内部转发配置或第二进程启动 fail-closed（非零退出，不监听端口）；运行期不支持跨进程原语，不伪装成多副本 | `U`：`internal/config` 配置矩阵与锁冲突测试；`DB`：SQLite 临时文件库；`mise run test` | [0008](../adr/0008-sqlite-fail-closed.md) |
 | NF-04 | 事务 Outbox 与 LISTEN/NOTIFY | 领域状态与 outbox 行同事务提交；全局单调 `seq`；PG `LISTEN/NOTIFY` 仅作提交后唤醒提示，轮询兜底（默认 2s）；SQLite 进程内广播；默认保留 24h | 写事务失败连带回滚事件；`NOTIFY` 失败不影响已提交业务，由轮询补齐；事件体超限（默认 64 KiB）拒绝；数据库不可用时不产生内存伪事件 | `U` `DB` `IT`：`internal/events` 事务原子性、LISTEN 断线重连、轮询兜底与保留水位；`mise run test`、`mise run test-integration` | [0009](../adr/0009-outbox-and-listen-notify.md) |
 | NF-05 | SSE 游标与断线续传 | `/api/v1/events/stream` 的 `id:` 为不透明单调游标（当前编码为十进制 `seq`）；优先 `Last-Event-ID`，其次 `?cursor=`，否则从当前头开始；截断先发 `reset` | 未认证/越权 401/403 关闭；游标被保留策略截断或超前发 `reset` 并以当前头为新基线；数据库中断结束流由客户端重连；慢消费者（缓冲 256）断开重连 | `U` `DB` `IT` `E2E`：`internal/events` 游标/过滤/心跳/重连、浏览器活动中心断线恢复；`mise run test`、`mise run test-integration`、`mise run test-e2e` | [0010](../adr/0010-sse-cursor-and-reconnect.md) |
-| NF-06 | Agent 归属租约、内部转发与排空 | `agent_ownership` 单节点单持有者；租约 TTL 30s / 续约 10s；内部端点 `/internal/*` 使用共享服务令牌；归属变更 409 时刷新后至多重试一次；排空先停新操作、释放租约并关闭在途长连接 | 租约丢失/续约失败立即停止转发并关闭隧道；无有效归属或令牌缺失/非法 fail-closed（401/403/503）；已开始传输或副作用不确定时不重试；不直接回退直连 Agent | `U` `DB` `IT`：`internal/tunnel` 归属 CAS/单次重试/内部令牌、真实双副本+Agent 排空与故障转移（#78/#81）；`mise run test`、`mise run test-integration` | [0011](../adr/0011-agent-ownership-forwarding-drain.md) |
+| NF-06 | Agent 归属租约、内部转发与排空 | `agent_ownership` 单节点单持有者；租约 TTL 30s / 续约 10s；内部端点 `/internal/*` 使用共享服务令牌；归属变更 409 时刷新后至多重试一次；排空先停新操作、释放租约并关闭在途长连接 | 租约丢失/续约失败立即停止转发并关闭隧道；无有效归属或令牌缺失/非法 fail-closed（401/403/503）；未启用内部转发时 `/internal/*` 返回 404；已开始传输或副作用不确定时不重试；不直接回退直连 Agent | `U` `DB` `IT`：`internal/tunnel` 归属 CAS/单次重试/内部令牌、真实双副本+Agent 排空与故障转移（#78/#81）；`mise run test`、`mise run test-integration` | [0011](../adr/0011-agent-ownership-forwarding-drain.md) |
 | NF-07 | 限流范围与失败语义 | 按副本本地内存令牌桶，不落库；认证/凭据类独立档位（默认 IP 20/min 突发 20、账号 10/min 突发 10），API 默认 300/min 突发 60，`utils/git-test` 固定 10/min；探针、SSE/WS/日志流、`/internal/*` 豁免 | 超限 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`；限流器自身错误 fail-open 并记日志/指标；授权/认证仍 fail-closed；多副本不保证全局精确配额 | `U` `IT` `C`：`internal/httpx`/`internal/ratelimit` 桶算法、键组成、豁免与 429 测试；`mise run test`、`mise run test-integration` | [0012](../adr/0012-rate-limit-scope.md) |
 | NF-08 | 审计哈希链与防篡改锚点 | 每副本启动生成独立链；行哈希 SHA-256 串联；锚点 HMAC-SHA256 + `key_id` 密钥轮换；leader 每 5 分钟或每 100 行封锚；保留清理先写签名 `prune` 标记再删行 | 强制审计写入失败则业务事务回滚（fail-closed）；未配置签名密钥 `enabled=false` 且校验 403 `FEATURE_DISABLED`；未知 `key_id` 校验失败；尾部整段删除与 HMAC 对称性为已知边界 | `U` `DB` `IT`：`internal/audit` 链/锚/裁剪/轮换测试、篡改检测集成；`mise run test`、`mise run test-integration` | [0013](../adr/0013-audit-hash-chain.md) |
-| NF-09 | 共享存储与就绪写探测 | 默认 `STORAGE_DIR=<DATA_DIR>/storage`；HA 信号下必须显式配置绝对路径且不得等于默认路径；持久文件写临时文件+原子重命名后提交数据库引用；`/ready` 写探测缓存 5s | 可检测错配（HA/多进程 + 默认/相对路径）启动 fail-closed；目录不可写启动失败；运行期写探测失败 `/ready` 503；共享性无法进程内验证，依赖共享卷与运维配置 | `U` `IT`：`internal/storage` 路径判定/原子写/探测、`internal/config` fail-closed 组合；`mise run test`、`mise run test-integration` | [0014](../adr/0014-shared-storage.md) |
-| NF-10 | 任务队列与 worker 生命周期 | 数据库任务表；状态 `queued/running/succeeded/failed/canceled`；PG `FOR UPDATE SKIP LOCKED` 认领，租约 60s / 心跳 20s；默认最多 3 次尝试、指数退避 2s 起封顶 5m；SQLite 单进程事务认领；仅 `worker`/`all` 消费任务 | 认领失败/数据库不可用不入本地队列；租约丢失围栏后旧 worker 不得写结果；关停先停认领，宽限 30s 内完成或回队，超时取消；至少一次交付，处理器必须幂等 | `U` `DB` `IT`：`internal/worker` 状态机/退避/围栏/排空、PG 并发认领与 SQLite 启动恢复；`mise run test`、`mise run test-integration` | [0015](../adr/0015-task-queue-worker-lifecycle.md) |
+| NF-09 | 共享存储与就绪写探测 | 默认 `STORAGE_DIR=<DATA_DIR>/storage`；HA 信号下必须显式配置绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径；持久文件写临时文件+原子重命名后提交数据库引用；`/ready` 写探测缓存 5s | 可检测错配（HA/多进程 + 默认/相对路径）启动 fail-closed；目录不可写启动失败；运行期写探测失败 `/ready` 503；共享性无法进程内验证，依赖共享卷与运维配置 | `U` `IT`：`internal/storage` 路径判定/原子写/探测、`internal/config` fail-closed 组合；`mise run test`、`mise run test-integration` | [0014](../adr/0014-shared-storage.md) |
+| NF-10 | 任务队列与 worker 生命周期 | 数据库任务表；状态 `queued/running/succeeded/failed/canceled`；PG `FOR UPDATE SKIP LOCKED` 认领，租约 60s / 心跳 20s；默认最多 3 次尝试、指数退避 2s 起封顶 5m；SQLite 单进程事务认领；仅 `worker`/`all` 消费任务 | 认领失败/数据库不可用不入本地队列；租约丢失围栏后旧 worker 不得写结果；关停先停认领，宽限 30s 内完成或回队；到期取消执行并在未达尝试上限时回队；至少一次交付，处理器必须幂等 | `U` `DB` `IT`：`internal/worker` 状态机/退避/围栏/排空、PG 并发认领与 SQLite 启动恢复；`mise run test`、`mise run test-integration` | [0015](../adr/0015-task-queue-worker-lifecycle.md) |
 
 ## 2. 公共配置与默认值
 
@@ -31,9 +31,9 @@
 | `CONTAINIX_DB_DRIVER` | `sqlite` | 取值 `sqlite`、`postgres`；不自动降级/回退 |
 | `CONTAINIX_DATABASE_URL` | 空 | `postgres` 必填；`sqlite` 时非空启动 fail-closed（避免歧义） |
 | `CONTAINIX_DATA_DIR` | `.tmp/data`（生产建议 `/data`） | 本地数据目录：SQLite 数据库/WAL/锁文件与本地临时文件；SQLite 模式禁止网络文件系统 |
-| `CONTAINIX_STORAGE_DIR` | `<DATA_DIR>/storage` | 共享文件根；HA 信号下必须显式设置为绝对路径且不等于默认路径 |
+| `CONTAINIX_STORAGE_DIR` | `<DATA_DIR>/storage` | 共享文件根；HA 信号下必须显式设置为绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径 |
 | `CONTAINIX_HA_ENABLED` | `false` | 显式多进程/多副本声明；与 SQLite 组合启动 fail-closed |
-| `CONTAINIX_INTERNAL_URL` | 空 | 本副本对等可达基址（`http(s)://host:port`）；非空视为 HA 信号；`HA_ENABLED=true` 且角色含 `api` 时必填 |
+| `CONTAINIX_INTERNAL_URL` | 空 | 本副本对等可达基址（`http(s)://host:port`）；非空视为 HA 信号；`HA_ENABLED=true` 且角色为 `api`/`all` 时必填 |
 | `CONTAINIX_INTERNAL_TOKEN` | 空 | 内部服务令牌（至少 32 字节随机值）；非空视为 HA 信号；HA 启用或存在内部转发时必填；为空时 `/internal/*` 返回 404 |
 | `CONTAINIX_SHUTDOWN_TIMEOUT` | `30s` | HTTP 请求、worker 任务与流式连接的优雅排空上限 |
 | `CONTAINIX_EVENT_RETENTION` | `24h` | 事件 outbox 保留窗口；允许范围 1h..7d；非法值启动 fail-closed |
@@ -112,7 +112,7 @@
 - 续约失败、围栏不匹配或副本失去数据库连接时，持有者必须立即自围栏：停止新转发、取消在途代理操作并关闭隧道；不得继续以旧租约提供服务。
 - 副本登记（`replicas`）记录实例 ID、角色、`internal_url` 与心跳状态；每个副本每 5s 心跳，15s 未更新视为失联。归属路由只选择存活且 `state=active` 的持有者。
 - 内部转发：入口副本完成原始请求的认证、授权与审计记录；若 Agent 隧道在另一存活副本，则通过该副本的 `internal_url` 调用 `/internal/*` 转发并在请求上下文/请求 ID 中透传身份与分析信息；转发跳只信任内部令牌并执行传输，不重复用户授权或重复写用户审计。
-- 内部令牌：`/internal/*` 使用 `CONTAINIX_INTERNAL_TOKEN` 校验（常量时间比较、不得记日志）；令牌缺失时未启用内部转发则 `/internal/*` 404；HA 启用或配置了内部转发却缺少/过短令牌启动 fail-closed；非法/缺失令牌返回 401/403。
+- 内部令牌：`/internal/*` 使用 `CONTAINIX_INTERNAL_TOKEN` 校验（常量时间比较、不得记日志）；未启用内部转发时 `/internal/*` 返回 404；HA 启用或配置了内部转发却缺少/过短令牌启动 fail-closed；非法/缺失令牌返回 401/403。
 - 归属变更重试：持有者发现自身不再持有租约时，在执行副作用前返回 409 归属冲突；入口副本从数据库刷新归属后至多重试一次，且仅限尚未发送请求体/尚未产生副作用、或明确连接前失败的情形。已开始流式传输或结果不确定时不得重试，返回 502/503 稳定错误码由客户端决定重试。
 - 无存活归属、Agent 离线或内部转发不可达：fail-closed 返回 503（错误码由 #33 定稿），禁止绕过租约直连 Agent 或回退旧归属。
 - 排空（SIGINT/SIGTERM）：1s 内将副本标记 `draining` 并停止接受新用户连接/新内部转发；释放 leader 租约（若持有）；停止认领新任务；关闭 SSE/WS/日志等长连接；停止新隧道操作并关闭本副本 Agent 隧道、在关闭后释放归属租约（Agent 尽快重连健康副本）；等待非隧道在途请求与 worker 任务至 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s），到期强制取消并退出；数据库不可用时本地关闭并依赖租约 TTL 过期。
@@ -144,7 +144,7 @@
 ### 3.9 NF-09 共享存储
 
 - 存放在 `STORAGE_DIR` 的对象是需被任一副本读取的持久文件产物（品牌 Logo/登录背景、头像、审计导出产物及跨副本任务附件等）；数据库元数据保存相对对象键，不保存宿主绝对路径。
-- 默认值 `<DATA_DIR>/storage` 仅单进程形态可用。存在 HA/多进程信号时：`STORAGE_DIR` 必须显式配置为绝对路径且不等于默认路径（按绝对化/清理后比较）；未配置、相对路径或等于默认路径均启动 fail-closed。显式配置其他路径时，共享性无法进程内验证，依赖运维提供共享卷（如 NFS/PVC RWX）与 `/ready` 写探测。
+- 默认值 `<DATA_DIR>/storage` 仅单进程形态可用。存在 HA/多进程信号时：`STORAGE_DIR` 必须显式配置为绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径（按绝对化/清理后比较）；未配置、相对路径或与默认同路径均启动 fail-closed。显式配置其他路径时，共享性无法进程内验证，依赖运维提供共享卷（如 NFS/PVC RWX）与 `/ready` 写探测。
 - 启动时验证存储目录可创建且可写，失败 fail-closed 退出（不监听）；`DATA_DIR` 保持本地文件系统，SQLite 数据库/WAL/lock 不得放在共享/网络文件系统上。
 - 写入顺序：唯一对象键写入同目录临时文件 → fsync → 原子 `rename` → 数据库事务提交引用；数据库提交失败时尽力删除孤儿文件；读取按数据库引用定位，缺失文件返回稳定 404/错误并记录日志（公开品牌读取不得泄露路径）。并发上传使用唯一键，避免互相覆盖。
 - `/ready` 写探测：在 `STORAGE_DIR` 写入唯一探测文件、fsync、读回校验并删除；超时 2s，结果缓存 5s；失败返回 503 且响应不泄露内部路径；`/health` 保持仅存活检查（200）。
@@ -153,13 +153,13 @@
 
 ### 3.10 NF-10 任务队列与 worker 生命周期
 
-- 任务持久化在数据库任务表（以 #31 定稿命名/列为准）；状态 `queued → running → succeeded | failed | canceled`；终态不可逆；失败可重试时回到 `queued` 并累计尝试次数；默认最多 3 次尝试（含首次），退避基数 2s、指数 ×2、封顶 5m、±20% 抖动；永久错误直接 `failed`。
+- 任务持久化在数据库任务表（以 #31 定稿命名/列为准）；状态 `queued → running → succeeded | failed | canceled`，未认领的 `queued` 可直接转为 `canceled`；终态不可逆；失败可重试时回到 `queued` 并累计尝试次数；默认最多 3 次尝试（含首次），退避基数 2s、指数 ×2、封顶 5m、±20% 抖动；永久错误直接 `failed`。
 - 入队：任务创建与触发它的领域状态变更同事务提交；失败则整体回滚（fail-closed）；支持可选唯一幂等键，重复入队返回已有任务快照（语义由 #33 定稿）；不落本地内存队列。
 - 认领与围栏：PostgreSQL 在短事务内 `SELECT ... FOR UPDATE SKIP LOCKED` 认领就绪任务，写入持有者、`lease_id`（围栏）、`lease_expires_at=now+60s` 并 `attempts=attempts+1`；运行期间每 20s 心跳续约；所有进度/结果/状态更新必须带 `(id, lease_owner, lease_id)` 条件，旧持有者更新影响 0 行即失败并停止。worker 到达本地租约期限未续约必须自取消上下文。
 - SQLite 单进程：`BEGIN IMMEDIATE` + 进程内互斥认领，无 `SKIP LOCKED`；启动时回收本数据目录上一实例遗留的 `running` 行（尝试次数已计，未达上限回队，否则 `failed`，错误码如 `worker_crash`）；单进程锁保证无并发所有者。
 - 恢复与回收：leader 每 10s（及启动时）回收租约过期的 `running` 任务：未达最大尝试次数回队、否则 `failed`（如 `lease_expired`）；回收使用条件更新避免并发重复。
-- 取消：用户取消写入取消请求标记，worker 在心跳/检查点观察并协作取消，最终 `canceled`；不响应取消的操作在下一个检查点停止；关停导致的取消不是用户取消，应回队（未达上限时）。
-- Worker 生命周期：仅 `worker`/`all` 认领任务；启动注册副本心跳；收到 SIGINT/SIGTERM 立即停止认领新任务并标记 `draining`，保持运行中心跳直至完成或 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）；宽限期到期取消上下文、将未完成任务回队（未达尝试上限）并释放租约；进程强制退出由租约过期兜底。Leader/单例维护职责按 ADR 0007 执行，`api` 不执行任务。
+- 取消：未认领的 `queued` 任务可由用户取消直接置为 `canceled`；运行中任务由用户取消写入取消请求标记，worker 在心跳/检查点观察并协作取消，最终 `canceled`；不响应取消的操作在下一个检查点停止；关停导致的取消不是用户取消，应回队（未达上限时）。
+- Worker 生命周期：仅 `worker`/`all` 认领任务；启动注册副本心跳；收到 SIGINT/SIGTERM 立即停止认领新任务并标记 `draining`，保持运行中心跳直至完成或 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）；宽限期到期取消执行，并在未达尝试上限时回队、释放租约；进程强制退出由租约过期兜底。Leader/单例维护职责按 ADR 0007 执行，`api` 不执行任务。
 - 交付语义：至少一次；处理器必须幂等或可检查点续作；进度与终态事件通过 outbox 同事务写入（活动中心）；终态任务默认保留 7 天后清理（保留规则可由领域覆盖）。
 - 失败语义：数据库不可用时不认领、不入本地队列，按退避重连；入队失败向调用方返回错误；租约丢失后旧 worker 不得写入状态/结果；取消/失败不得伪造成功终态。
 

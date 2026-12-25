@@ -10,13 +10,13 @@
 
 ## 决策
 
-- 任务持久化在数据库任务表（列名由 #31 定稿）；状态 `queued → running → succeeded | failed | canceled`，终态不可逆；可重试失败回到 `queued` 并累计尝试次数。默认最多 3 次尝试（含首次），退避基数 2s、指数 ×2、封顶 5m、±20% 抖动；永久错误直接 `failed`。
+- 任务持久化在数据库任务表（列名由 #31 定稿）；状态 `queued → running → succeeded | failed | canceled`，未认领的 `queued` 可直接转为 `canceled`，终态不可逆；可重试失败回到 `queued` 并累计尝试次数。默认最多 3 次尝试（含首次），退避基数 2s、指数 ×2、封顶 5m、±20% 抖动；永久错误直接 `failed`。
 - 入队与触发领域状态变更同事务提交，失败整体回滚（fail-closed）；支持可选唯一幂等键，重复入队返回已有任务快照（语义 #33 定稿）；不使用本地内存队列。
 - PostgreSQL 认领：短事务内 `SELECT ... FROM tasks WHERE state='queued' AND available_at <= now ORDER BY ... LIMIT 1 FOR UPDATE SKIP LOCKED`，写入 `lease_owner`、`lease_id`（围栏）、`lease_expires_at=now+60s` 并 `attempts=attempts+1`；运行期间每 20s 心跳续约；所有进度/结果/状态更新带 `(id, lease_owner, lease_id)` 条件，旧持有者影响 0 行即失败并停止。worker 到达本地租约期限未续约必须自取消上下文。
 - SQLite 单进程认领：`BEGIN IMMEDIATE` + 进程内互斥，无 `SKIP LOCKED`；启动时回收本数据目录上一实例遗留的 `running` 行（尝试次数已计，未达上限回队，否则 `failed`，如 `worker_crash`）；单进程锁保证无并发所有者。
 - 回收：leader 每 10s（及启动时）以条件更新回收租约过期的 `running` 任务；未达最大尝试次数回队，否则 `failed`（如 `lease_expired`）。
-- 取消：用户取消写入取消请求标记，worker 在心跳/检查点观察并协作取消，最终 `canceled`；不响应取消的操作在下一检查点停止；关停导致的取消不是用户取消，未达上限时回队。
-- Worker 生命周期：仅 `worker`/`all` 认领任务；启动注册副本心跳；收到 SIGINT/SIGTERM 立即停止认领新任务并标记 `draining`，保持运行中心跳至完成或 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）；到期取消上下文、将未完成任务回队（未达尝试上限）并释放租约；强制退出由租约过期兜底。`api` 不执行任务。
+- 取消：未认领的 `queued` 任务可由用户取消直接置为 `canceled`；运行中任务由用户取消写入取消请求标记，worker 在心跳/检查点观察并协作取消，最终 `canceled`；不响应取消的操作在下一检查点停止；关停导致的取消不是用户取消，未达上限时回队。
+- Worker 生命周期：仅 `worker`/`all` 认领任务；启动注册副本心跳；收到 SIGINT/SIGTERM 立即停止认领新任务并标记 `draining`，保持运行中心跳至完成或 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）；到期取消执行并在未达尝试上限时回队、释放租约；强制退出由租约过期兜底。`api` 不执行任务。
 - 交付语义：至少一次；处理器必须幂等或可检查点续作；进度与终态事件通过 outbox 同事务写入（活动中心）；终态任务默认保留 7 天后清理（领域可覆盖）。
 - 失败语义：数据库不可用时不认领、不入本地队列，按退避重连；入队失败向调用方报错；租约丢失后旧 worker 不得写入状态/结果；取消/失败不得伪造成功终态。
 
