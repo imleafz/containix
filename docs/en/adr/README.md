@@ -22,5 +22,7 @@
 - [0018 Transport, content and security header baseline](./0018-transport-content-and-security-headers.md) (draft, pending review)
 - [0019 API contract, error model and route conventions](./0019-api-contract-and-route-conventions.md) (draft, pending review)
 - [0020 Web UI engineering conventions and interaction-island boundaries](./0020-web-ui-engineering-conventions.md) (draft, pending review)
+- [0021 Agent Tunnel Protocol v1 and data plane](./0021-agent-tunnel-protocol-v1.md) (draft, pending review)
+- [0022 Agent runtime, proxy policy and version compatibility](./0022-agent-runtime-policy-and-version-compatibility.md) (draft, pending review)
 
 Use [template.md](./template.md) for new records. An ADR is effective only after being listed here. Status uses "Draft (pending review)" or "Adopted (pending owner confirmation)"; records not yet reviewed must not be marked adopted.

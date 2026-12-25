@@ -16,6 +16,7 @@
 
 - On SIGINT/SIGTERM a replica drains: stop new connections/forwarding, release leader/Agent leases, close long-lived connections, and wait for in-flight requests and worker tasks up to `CONTAINIX_SHUTDOWN_TIMEOUT` (default 30s), then force exit.
 - After abnormal exit, heartbeat and lease TTLs drive takeover: leader ~30s, Agent ownership ~30s, tasks ~60s; SSE clients reconnect by cursor and refresh snapshots on `reset`.
+- Agent tunnel disconnect/reconnect, node credential rotation/revocation and internal forwarding error semantics are in [Agent and Tunnel Protocol v1](./specs/agent-tunnel-protocol-v1.md) (draft, pending review); drain notifies Agent via `drain` control message and closes with `1001`, and after lease release Agent reconnects to a healthy replica with jittered backoff.
 - At least one `worker` or `all` replica must run for background tasks and singleton maintenance.
 
 ## Rate limiting

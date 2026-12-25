@@ -9,6 +9,7 @@
 - 公开代码不使用 `unsafe`；错误显式传递；秘密类型需要打码输出。
 - service 层承载业务逻辑；HTTP handler 只负责绑定输入、调用 service 和渲染响应。
 - 结构化日志使用 `slog` JSON 并带请求 ID；Prometheus 指标端点受保护。
+- Agent 与隧道协议常量/帧编解码由 `internal/tunnel/protocol` 固定并随 `mise run test` 验证；协议与策略默认值见 [Agent 与隧道协议 v1](../specs/agent-tunnel-protocol-v1.md) 与 [ADR 0021](../adr/0021-agent-tunnel-protocol-v1.md)、[ADR 0022](../adr/0022-agent-runtime-policy-and-version-compatibility.md)（草案，待评审）；禁止对隧道输入做 shell 拼接。
 
 ## Web
 

@@ -188,7 +188,7 @@
 
 v0.1.0 只允许以下 JS 岛；新增岛必须先更新本文/ADR 并评审：
 
-1. **终端岛**：@xterm/xterm 6.0.0，二进制帧协议由 #35/#148 定义，仅用于容器/Swarm/K8s Pod exec 等必要交互；默认非实时日志/只读输出用服务器渲染或 SSE HTML 片段，不引入 xterm 实例。
+1. **终端岛**：@xterm/xterm 6.0.0，帧协议由 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节（`containix.exec.binary.v1` + 旧文本兼容）与 #148 定义，仅用于容器/Swarm/K8s Pod exec 等必要交互；默认非实时日志/只读输出用服务器渲染或 SSE HTML 片段，不引入 xterm 实例。
 2. **CodeMirror YAML 岛**：codemirror 6.0.2（YAML 语言与主题按需打包），用于 Stack/Helm values 等 YAML 编辑；必须设置 `EditorView.cspNonce`（见 §5.4）。
 3. **图表岛**：优先服务端渲染 SVG/HTML 或原生 `<progress>`；确需交互（tooltip/缩放/时间范围）时用 Canvas/SVG 绘制，不改写 `style` 属性、不注入无 nonce `<style>`，数据经 `data-*`/同源 fetch 获取，图表不得引入前端数据仓库。
 4. **上传/下载增强岛**：拖拽上传（必须同时提供原生 `<input type=file>`/按钮键盘操作）、上传进度（原生 `<progress>` 或 `aria-valuenow` 文本）、断点/取消；通过 fetch/XHR 提交同源 multipart，带 CSRF 头；下载走服务端 `Content-Disposition: attachment` 链接，不用 JS 拼接 blob 作为唯一途径。
@@ -371,7 +371,7 @@ v0.1.0 只允许以下 JS 岛；新增岛必须先更新本文/ADR 并评审：
 - **CodeMirror/图表依赖注入样式**：CodeMirror 必须使用 `cspNonce`；未来选型图表库或 YAML 语法扩展若注入无 nonce 样式/`setAttribute("style")` 需在引入前评审/替换；依赖升级需重跑 CSP 探针。
 - **无障碍与白标风险**：白标品牌色仅写路径校验文本 4.5:1，动态主题组合（如主色上的状态色、hover/disabled）仍需前端对比度测试；白标登录背景/Logo 上传由 #121 校验，页面坏图/外部 URL/存储不可用回退需 #123 测试；屏幕阅读器人工验收范围与浏览器矩阵由 #152 记录，CI chromedp 不能替代真实读屏验证。
 - **i18n 与 schema**：v0.1.0 仅 `en`/`zh-CN`，其他语言/按语言登录文案/完整 CLDR 复数与 RTL 延期；`user_preferences.locale` 为既有列，不新增 schema；默认 locale 的配置校验与公开设置失败策略需 #121/#123/#149 对齐。
-- **跨文档协调**：若 #35 定义 exec 二进制帧/WebSocket close code、#62 定义 `StreamEvent` schema、#66 定义审计事件名，需要回写本文相关引用与测试；本文不重复其定义。
+- **跨文档协调**：exec 二进制帧/旧文本兼容与 WebSocket 关闭码已由 #35 固定在 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 2.4/8 节与 ADR 0021/0022（草案，待评审），终端岛实现与浏览器测试按该规范对齐；若 #62 定义 `StreamEvent` schema 或 #66 定义审计事件名，需要回写本文相关引用与测试；本文不重复其定义。
 
 ## 13. 来源
 

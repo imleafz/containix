@@ -67,7 +67,7 @@
 - **混合凭据拒绝**：同一请求同时携带会话 Cookie 与 `Authorization: Bearer`（或其他凭据载体）时一律拒绝为 `401`（不设优先级），CSRF/Origin 只在 Cookie 为生效认证方式时需要；不得出现“按 Authorization 通过认证却按 Cookie 推导 CSRF”或反之的混用。路由元数据声明允许的凭据种类，实际生效认证方式唯一确定。
 - Bearer API Key 请求不使用 Cookie、不做 CSRF token 校验，但必须通过 `Authorization` 头携带；若路由元数据允许 Cookie 会话访问 JSON API 的非安全方法，同样执行本节 CSRF/Origin 校验。`/api/v1/auth/*` 中的公开非安全方法（登录、注册、MFA 校验、登出）同样受 CSRF/Origin 与认证档限流保护。
 - `return_to`（登录跳转、OIDC/SAML 事务保存的 `return_to`）统一校验：URL 解码一次后必须是单前导 `/` 的同源相对路径，拒绝 `//host`、`/\`、反斜杠、任意 scheme/绝对 URI、`\x00`–`\x1f` 控制字符与 `\r\n`；校验失败丢弃并回退 `/`。同一校验函数同时用于 `oidc_auth_states.return_to` 与 `saml_auth_requests.return_to` 的写入与消费。
-- WebSocket 握手必须校验同源 `Origin`（缺失或非期望源拒绝）并使用 Cookie 会话；不接受 URL 查询参数或子协议传递 API Key。SSE 仅同源 Cookie 会话；不发送任何 CORS 允许头。
+- WebSocket 握手必须校验同源 `Origin`（缺失或非期望源拒绝）并使用 Cookie 会话；不接受 URL 查询参数或子协议传递 API Key。用户终端 WS 帧协议、关闭序列与统一关闭码以 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节为准（`containix.exec.binary.v1` 可选协商、旧文本兼容）。SSE 仅同源 Cookie 会话；不发送任何 CORS 允许头。
 - 反向代理必须传递准确客户端 IP 与转发协议头；应用只信任显式配置的可信代理 CIDR，默认仅信任直连 `RemoteAddr`（变量名由 #36/#38 汇总，语义见 ADR 0018）。
 
 ### 2.4 登录、MFA 与登出流程
@@ -222,7 +222,7 @@
 | 模块功能不可用/依赖故障 | 503 等 | 既有矩阵语义（如 `SCAN_UNAVAILABLE`）；不泄露内部路径/堆栈 |
 
 - 越权写与拒绝按路由 `audit` 元数据写审计（`outcome=denied`，含内部原因但响应不泄露）；平台只读通道/break-glass 的集合访问与 SSE/WS 订阅每条订阅写一条 allow 审计，不逐事件写。限流拒绝不写审计（ADR 0012）。404 对象拒绝同样写内部审计但响应统一。
-- SSE/WS 重新校验：建连前完成认证/授权；事件逐条按当前数据库事实过滤；连接存活期间每 15s 心跳时、最迟不超过 30s 重新校验会话/权限/环境可见性，失效先发 SSE `reset`（`reason=auth_changed`）并关闭，或 WebSocket 以私有关闭码 `4401`（未认证/失效）、`4403`（权限撤销）、`4408`（过期/空闲超时）关闭（若 #35 统一帧/关闭码则以其为准，但最长 30s 复核不得放宽）。容器/Pod 日志、exec、Docker 事件流按矩阵为实时流，不补发；订阅时按资源类型做可见性快照/当前权限检查，平台只读通道/break-glass 订阅按上文留痕。
+- SSE/WS 重新校验：建连前完成认证/授权；事件逐条按当前数据库事实过滤；连接存活期间每 15s 心跳时、最迟不超过 30s 重新校验会话/权限/环境可见性，失效先发 SSE `reset`（`reason=auth_changed`）并关闭，或 WebSocket 以统一私有关闭码 `4401`（未认证/失效）、`4403`（权限撤销）、`4408`（过期/空闲超时）关闭（关闭码与用户终端帧协议以 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 2.4/8 节为准，最长 30s 复核不得放宽）。容器/Pod 日志、exec、Docker 事件流按矩阵为实时流，不补发；订阅时按资源类型做可见性快照/当前权限检查，平台只读通道/break-glass 订阅按上文留痕。
 
 ## 6. break-glass Elevation 与多租户隔离
 
@@ -247,6 +247,7 @@
 | 环境端点 / kubeconfig | 管理员配置；`socket` 仅本地 socket；`tcp` 管理员显式；kubeconfig 仅内联 `*-data`，拒绝 `exec`/`auth-provider`/`tokenFile`/路径证书 | 允许（Docker TCP/K8s 常在内网/本地） | **无论如何拒绝**元数据/链路本地 | 平台/环境权限约束；超时与响应上限；错误不泄露凭据 |
 | Agent 隧道/内部转发 | Agent 仅出站；服务端不拨号 Agent；内部转发只使用登记 `replicas.internal_url` 与内部令牌 | 按部署内网 | 不适用 | 启动校验 `internal_url`；禁止重定向；不把用户输入作为转发目标 |
 
+- **Agent 隧道安全边界（草案，待评审，#35）**：生产必须 WSS（TLS 1.2+、校验证书与主机名，禁止 `InsecureSkipVerify`；明文仅回环开发）；TLS 可在应用或受信反代终止（反代须支持 WebSocket Upgrade、不缓冲长连接、空闲超时 ≥60s）；v1 不要求 mTLS。节点凭据 `cnxn_` 仅经 TLS 后的 `Authorization: Bearer` 头传输，服务端只存前缀与 SHA-256 哈希并常量时间比较；Agent 凭据文件权限 0600 并支持轮换/吊销重载；内部令牌头 `X-Containix-Internal-Token` 常量时间比较、永不记日志。服务端/Agent 禁止对隧道输入做 shell 拼接；Agent 本地代理策略（ENV-10）为纵深防御而非安全边界；细节见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 与 ADR 0021/0022。
 - **`allow_private_target` 严格边界**：仅解锁 RFC1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、IPv4 回环（`127.0.0.0/8`）、IPv6 回环（`::1/128`）与 IPv6 ULA（`fc00::/7`，但元数据 `fd00:ec2::254` 除外）；**元数据、链路本地、组播、未指定、文档/保留、CGNAT、过渡机制（6to4/Teredo/NAT64/IPv4-mapped/IPv4-compatible）地址任何配置下都拒绝**。开关的创建/变更（置为放行）与测试发送是审计触发点（强制审计）；实际投递按投递表/结构化日志记录，不逐条写审计行（避免洪泛）。
 - 禁止/拒绝的地址族（默认全球单播白名单之外的显式最小集合）：`0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.0.0.0/24`、`192.0.2.0/24`、`192.88.99.0/24`、`192.168.0.0/16`、`198.18.0.0/15`、`198.51.100.0/24`、`203.0.113.0/24`、`224.0.0.0/4`、`240.0.0.0/4`、`255.255.255.255/32`；IPv6 `::/128`、`::1/128`、`::/96`、`::ffff:0:0/96`、`64:ff9b::/96`、`64:ff9b:1::/48`、`100::/64`、`2001::/32`、`2001:db8::/32`、`2002::/16`、`fc00::/7`、`fe80::/10`、`ff00::/8` 及 metadata 主机名/IP（`169.254.169.254`、`fd00:ec2::254`、`metadata.google.internal`）。IPv4-mapped/NAT64/IPv4-compatible 与 6to4/Teredo 地址必须先规范化/解映射并拒绝，或直接拒绝。测试必须覆盖 `allow_private_target=1` 下元数据/链路本地/保留地址仍被拒绝。
 

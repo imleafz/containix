@@ -9,6 +9,7 @@
 - No `unsafe` in public code; errors are explicit; secrets are types with redacted `String` output.
 - Services own business logic; HTTP handlers only bind input, call services and render responses.
 - Structured logs use `slog` JSON with request IDs; Prometheus metrics use a protected endpoint.
+- Agent and tunnel protocol constants/frame codecs are fixed in `internal/tunnel/protocol` and verified by `mise run test`; protocol and policy defaults are in [Agent and Tunnel Protocol v1](../specs/agent-tunnel-protocol-v1.md) and [ADR 0021](../adr/0021-agent-tunnel-protocol-v1.md), [ADR 0022](../adr/0022-agent-runtime-policy-and-version-compatibility.md) (draft, pending review); shell concatenation of tunnel input is forbidden.
 
 ## Web
 

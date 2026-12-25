@@ -21,7 +21,7 @@
 | --- | --- | --- | --- |
 | JSON API | `/api/v1/environments/{envId}` | 是 | `api` |
 | SSE 事件流 | `/api/v1/events/stream` | 是，使用 `text/event-stream` + `itemSchema` | `sse` |
-| WebSocket 握手 | exec 端点握手 | 是（`101` 响应；帧协议见 #35） | `ws` |
+| WebSocket 握手 | exec 端点握手 | 是（`101` 响应；帧协议见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节） | `ws` |
 | 机器端点 | `/api/v1/agent/*`、`/api/v1/scim/v2/*` | 是（SCIM 成功/错误体按 RFC 7644 例外，见 3.6） | `machine` |
 | 页面 / htmx 片段 | 各 Web 页面与表单提交 | 否（由路由注册表约束；规范见第 7 节） | `page` / `fragment` |
 | 内部端点 | `/internal/*` | 否 | `internal` |
@@ -172,7 +172,7 @@
 | 503 | `HELM_AGENT_MODE_UNSUPPORTED` | Agent 模式缺少 `tcp` 能力 | `data.reason=agent_capability_missing` |
 | 507 | `INSUFFICIENT_STORAGE` | 存储配额/空间不足（SCAN-02） | — |
 
-- **403 与 404 的边界**：环境范围/角色动作/团队密钥平台通道不足 → `403 FORBIDDEN`；对象层缺少对象权限、对象不存在、模块关闭、跨租户隐藏 → `404 NOT_FOUND` 且响应体与不存在一致；批量任一对象对象层失败整批 `404 NOT_FOUND` 且不执行。
+- **403 与 404 的边界**：环境范围/角色动作/团队密钥平台通道不足 → `403 FORBIDDEN`；对象层缺少对象权限、对象不存在、模块关闭、跨租户隐藏 → `404 NOT_FOUND` 且响应体与不存在一致；批量任一对象对象层失败整批 `404 NOT_FOUND` 且不执行。Agent 隧道与内部转发线级细节、Agent 合成 Docker 兼容错误（如代理策略拒绝 `403 {"message":...}`）及平台映射见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 5/9/10/11 节：代理策略拒绝对外复用 `403 FORBIDDEN`，上游不可达/超时复用 `503 SERVICE_UNAVAILABLE` + `Retry-After`（如需专用领域码须经本文契约评审新增，不得改既有码语义）。
 - **401 与 403 的边界**：凭据缺失/无效/过期/吊销/owner 失效/混合凭据 → `401 UNAUTHENTICATED`；有效凭据权限/channel 不足 → `403 FORBIDDEN`。登录失败统一 `401 UNAUTHENTICATED`，不区分账户不存在/停用/口令错误。
 - **429**：必须带整数秒 `Retry-After`（≥1，向上取整）；响应仍为对应访问面的格式（JSON 外壳或 HTML 429 片段/页面），限流拒绝不写审计。
 - **401 响应头**：仅接受 Bearer 认证的 API/机器端点（API Key、SCIM、Agent 节点凭据）在 `401` 带 `WWW-Authenticate: Bearer realm="containix"`；SSE（安全基线 2.3 规定仅同源 Cookie 会话）、Cookie 页面与 htmx 片段的 `401` 不输出 Bearer 挑战（见第 6 节）。
@@ -304,7 +304,7 @@
 - **生成产物**：`docs/openapi/openapi-v1.json`（提交入库的只读生成物，禁止手改）。生成器必须输出确定性 JSON（字段顺序固定、schema 名称稳定排序、两空格缩进 + 末尾换行、UTF-8、无时间戳），便于 diff 审查。
 - 顶层字段：`openapi: "3.2.1"`、`info: {title: "Containix API", version: "1.0.0"}`、`jsonSchemaDialect: "https://spec.openapis.org/oas/3.2/dialect/2026-02-26"`、`servers: [{url: "/"}]`、`paths` 使用完整路径（含 `/api/v1` 前缀）。Schema 使用 JSON Schema Draft 2020-12（OpenAPI 3.2 Schema Object 基线）：可空用 `type: ["string","null"]`，不使用 OAS 3.0 的 `nullable`；`$ref` 仅使用文档内 `#/components/...`（不依赖外部文件/网络）。
 - 组件：`components.schemas` 至少包含 `SuccessEnvelope`、`ErrorEnvelope`、`FieldError`、`ValidationErrorData`、`OffsetPagination`、`CursorPagination`、`BatchItemResult`、`BatchResult`、SCIM RFC 7644 Error schema 与各资源 DTO；`components.responses` 包含通用错误响应（400/401/403/404/405/409/412/413/415/422/428/429/500/502/503/507）；`components.headers` 包含 `X-Request-Id`、`Retry-After`、`ETag`、`Location`、`Idempotent-Replayed`；`components.securitySchemes` 包含 `cookieSession`（`apiKey` in `cookie`，`__Host-containix_session`）、`bearerApiKey`（`http` bearer）、`bearerMachine`（Agent 节点凭据）、`bearerScim`（SCIM token）；`security` 按路由元数据 `auth` 映射：`public` → `[]`、`session` → `cookieSession`、`api_key` → `bearerApiKey`、`session_or_api_key` → 两者可选、`machine_token` → `bearerMachine`（SCIM 为 `bearerScim`）、`internal_token` 不进公开契约。
-- SSE 端点 `GET /api/v1/events/stream` 使用 OpenAPI 3.2 顺序媒体类型：`content: {"text/event-stream": {itemSchema: {$ref: "#/components/schemas/StreamEvent"}}}`（`itemSchema` 描述每个解析后的 SSE 事件）；WebSocket 握手端点以 `101` 响应描述并注明帧协议由 #35 定义；SCIM 使用 `application/scim+json` 与 RFC 7644 schema（成功资源/ListResponse 与 Error 均按 RFC 7644，错误响应引用 SCIM Error schema 而非 `ErrorEnvelope`）。
+- SSE 端点 `GET /api/v1/events/stream` 使用 OpenAPI 3.2 顺序媒体类型：`content: {"text/event-stream": {itemSchema: {$ref: "#/components/schemas/StreamEvent"}}}`（`itemSchema` 描述每个解析后的 SSE 事件）；WebSocket 握手端点以 `101` 响应描述并注明帧协议由 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节定义（子协议 `containix.exec.binary.v1` 与旧文本兼容）；SCIM 使用 `application/scim+json` 与 RFC 7644 schema（成功资源/ListResponse 与 Error 均按 RFC 7644，错误响应引用 SCIM Error schema 而非 `ErrorEnvelope`）。
 - 路由元数据无法表达的约束通过 Operation/Object 级规范扩展记录（`x-` 扩展，OpenAPI 3.2 允许）：`x-containix-route-id`、`x-containix-operation-id`、`x-containix-surface`、`x-containix-module`、`x-containix-permission`、`x-containix-scope`、`x-containix-csrf`、`x-containix-elevation`、`x-containix-audit`（数组）、`x-containix-rate-limit`、`x-containix-concurrency`、`x-containix-idempotency`、`x-containix-pagination`（`none`/`offset`/`cursor`/`scim`；SCIM 列表必须声明 `scim`）、`x-containix-batch`（`none`/`atomic`/`best_effort`）、`x-containix-max-body-bytes`。检查器要求这些扩展与 Go 路由元数据/契约描述符逐字段一致。
 
 ### 7.2 生成器、检查器与命令（#62 落地，当前为规范）
