@@ -43,9 +43,11 @@ const (
 )
 
 const (
-	PathHealth       = "/health"
-	PathReady        = "/ready"
-	PathMetrics      = "/metrics"
+	PathHealth  = "/health"
+	PathReady   = "/ready"
+	PathMetrics = "/metrics"
+	// pprof 固定子路径（PathPprofCmdline/Profile/Symbol/Trace）由单一
+	// /debug/pprof/ 前缀 RouteMeta 下的 handler 分发，不单独注册 RouteMeta。
 	PathPprofPrefix  = "/debug/pprof/"
 	PathPprofIndex   = "/debug/pprof/"
 	PathPprofNamed   = "/debug/pprof/{profile}"
@@ -55,7 +57,8 @@ const (
 	PathPprofTrace   = "/debug/pprof/trace"
 )
 
-// PprofNamedProfiles 是 /debug/pprof/{profile} 允许的固定单段命名 profile 集合。
+// PprofNamedProfiles 是单一 /debug/pprof/ 固定前缀 RouteMeta 下由 handler 校验的
+// 固定单段命名 profile 白名单；它不是路由模板的一部分，未登记 profile 由 handler 返回 404。
 var PprofNamedProfiles = []string{"heap", "goroutine", "allocs", "block", "mutex", "threadcreate"}
 
 // ServerConfigEnv 是服务端基线配置变量名（#38 实现加载与校验）。
@@ -177,15 +180,13 @@ const (
 // OpsEndpoints 列出 #36 固定的探针与运维端点及其 RouteMeta 映射。
 // /metrics 的 DisabledByDefault 为 false，但未配置 CONTAINIX_METRICS_TOKEN
 // 时端点必须返回 404（RequiresConfiguredToken=true）；启用后要求 Bearer 认证。
-// /debug/pprof/ 是唯一允许以 `/` 结尾的前缀路径例外（PathPrefix=true），
-// 其参数化命名 profile（/debug/pprof/{profile}）限定固定 profile 集合。
+// pprof 仅注册单一 GET /debug/pprof/ 固定前缀 RouteMeta（PathPrefix=true），
+// 覆盖索引、固定子路径（cmdline/profile/symbol/trace）与 /debug/pprof/{profile}；
+// 命名 profile 白名单由 handler 校验，未知 profile 返回 404；RouteMeta.Validate()
+// 只放行该固定前缀模板，拒绝其他尾斜杠/catch-all 模板。
 var OpsEndpoints = []Endpoint{
 	{Path: PathHealth, Method: http.MethodGet, ID: "probe.health.get", OperationID: "getHealth", Surface: SurfaceProbe, Auth: AuthPublic, RateLimitExempt: true},
 	{Path: PathReady, Method: http.MethodGet, ID: "probe.ready.get", OperationID: "getReady", Surface: SurfaceProbe, Auth: AuthPublic, RateLimitExempt: true},
 	{Path: PathMetrics, Method: http.MethodGet, ID: "probe.metrics.get", OperationID: "getMetrics", Surface: SurfaceProbe, Auth: AuthOpsToken, RequiresConfiguredToken: true, TokenEnv: EnvMetricsToken, RateLimitExempt: true},
 	{Path: PathPprofIndex, Method: http.MethodGet, ID: "probe.pprof.index.get", OperationID: "getPprofIndex", Surface: SurfaceProbe, Auth: AuthOpsToken, DisabledByDefault: true, RequiresConfiguredToken: true, TokenEnv: EnvPprofToken, PathPrefix: true, RateLimitExempt: true},
-	{Path: PathPprofCmdline, Method: http.MethodGet, ID: "probe.pprof.cmdline.get", OperationID: "getPprofCmdline", Surface: SurfaceProbe, Auth: AuthOpsToken, DisabledByDefault: true, RequiresConfiguredToken: true, TokenEnv: EnvPprofToken, RateLimitExempt: true},
-	{Path: PathPprofProfile, Method: http.MethodGet, ID: "probe.pprof.profile.get", OperationID: "getPprofProfile", Surface: SurfaceProbe, Auth: AuthOpsToken, DisabledByDefault: true, RequiresConfiguredToken: true, TokenEnv: EnvPprofToken, RateLimitExempt: true},
-	{Path: PathPprofSymbol, Method: http.MethodGet, ID: "probe.pprof.symbol.get", OperationID: "getPprofSymbol", Surface: SurfaceProbe, Auth: AuthOpsToken, DisabledByDefault: true, RequiresConfiguredToken: true, TokenEnv: EnvPprofToken, RateLimitExempt: true},
-	{Path: PathPprofTrace, Method: http.MethodGet, ID: "probe.pprof.trace.get", OperationID: "getPprofTrace", Surface: SurfaceProbe, Auth: AuthOpsToken, DisabledByDefault: true, RequiresConfiguredToken: true, TokenEnv: EnvPprofToken, RateLimitExempt: true},
 }

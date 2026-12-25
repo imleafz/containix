@@ -28,7 +28,7 @@
 | 形态 | 角色与副本 | 数据库/存储 | 入口与探针 | 说明 |
 | --- | --- | --- | --- | --- |
 | 单进程默认 | `CONTAINIX_ROLE=all`（1 个进程） | SQLite；`DATA_DIR` 本地卷；默认 `STORAGE_DIR=<DATA_DIR>/storage` | 主端口 `:8090` 提供页面、API、SSE/WS、Agent 隧道、探针、指标与 pprof（默认关闭） | 不承诺 HA；`/internal/*` 404；存在任何 HA/多进程信号时使用 SQLite 启动 fail-closed（ADR 0006/0008/0014）。 |
-| 多副本 HA | PostgreSQL；至少两个服务端进程：`api` + `worker`、多个 `api` + `worker`，或两个及以上 `all` | PostgreSQL；`STORAGE_DIR` 必须显式绝对路径、不得等于默认 `<DATA_DIR>/storage`、所有副本可见的共享卷（如 NFS/PVC RWX） | `api`/`all` 主端口 `:8090` 提供用户/机器入口与探针；`worker` 仅绑定运维端口 `:8091` 提供探针/指标/pprof，不提供用户入口 | 必须 `CONTAINIX_HA_ENABLED=true`、内部令牌、`api`/`all` 的 `CONTAINIX_INTERNAL_URL`；`api` 无需粘性会话；后台任务与 leader 单例维护仅由 `worker`/`all` 承担（ADR 0006/0007/0011/0015）。 |
+| 多副本 HA | PostgreSQL；至少两个服务端进程：`api` + `worker`、多个 `api` + `worker`，或两个及以上 `all` | PostgreSQL；`STORAGE_DIR` 必须显式绝对路径、不得等于默认 `<DATA_DIR>/storage`、所有副本可见的共享卷（如 NFS/PVC RWX） | `api`/`all` 主端口 `:8090` 提供用户/机器入口与探针；`worker` 仅绑定运维端口 `:8091` 提供探针/指标/pprof，不提供用户入口 | 必须 `CONTAINIX_HA_ENABLED=true`、内部令牌、`api`/`all` 的 `CONTAINIX_INTERNAL_URL`；`api` 无需粘性会话；后台任务与 leader 单例维护仅由 `worker`/`all` 承担（ADR 0006/0007/0011/0015）。单副本 `1 api + 1 worker` 例外（`HA_ENABLED=false` 且 `INTERNAL_URL`/`INTERNAL_TOKEN` 为空）见下方角色拆分说明。 |
 | 单进程 PostgreSQL（开发/迁移期） | `all`，`HA_ENABLED=false` | PostgreSQL；可用默认/显式 `STORAGE_DIR`（非 HA 信号时允许默认） | 同单进程默认主端口 | 仍不允许 SQLite 与该形态混用；是否用于生产由部署方决定；推荐多副本统一使用 HA 形态。 |
 
 角色职责固定：
@@ -78,15 +78,11 @@
 | `GET /health` | `probe.health.get` / `getHealth` | `probe` | `public` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 匿名；200 纯文本 `ok\n`；不套 JSON 外壳。 |
 | `GET /ready` | `probe.ready.get` / `getReady` | `probe` | `public` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 匿名；200 `ready\n` / 503 `not ready\n` 纯文本，不泄露内部细节。 |
 | `GET /metrics` | `probe.metrics.get` / `getMetrics` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 需配置 `CONTAINIX_METRICS_TOKEN`（`RequiresConfiguredToken`）；未配置/禁用 404；缺失/错误令牌纯文本 401 + `WWW-Authenticate: Bearer realm="containix"`（API 外壳例外）。 |
-| `GET /debug/pprof/`（固定前缀例外，覆盖索引与固定命名 profile） | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 默认关闭 404；启用需配置 `CONTAINIX_PPROF_TOKEN`；命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate`（`/debug/pprof/{profile}` 单段）；路径末尾 `/` 为唯一前缀例外。 |
-| `GET /debug/pprof/cmdline` | `probe.pprof.cmdline.get` / `getPprofCmdline` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上认证/404/纯文本 401 例外。 |
-| `GET /debug/pprof/profile` | `probe.pprof.profile.get` / `getPprofProfile` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上；CPU profile 参数遵循 Go 标准库。 |
-| `GET /debug/pprof/symbol` | `probe.pprof.symbol.get` / `getPprofSymbol` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上。 |
-| `GET /debug/pprof/trace` | `probe.pprof.trace.get` / `getPprofTrace` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上；execution trace 参数遵循 Go 标准库。 |
+| `GET /debug/pprof/`（唯一固定前缀 RouteMeta，覆盖索引、固定子路径与命名 profile） | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 默认关闭 404；启用需配置 `CONTAINIX_PPROF_TOKEN`；索引与固定子路径 `cmdline`/`profile`/`symbol`/`trace` 由 handler 分发到显式 `net/http/pprof` handler，命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate`（`/debug/pprof/{profile}` 单段）由 handler 校验，未知 profile 返回 404；路径末尾 `/` 为唯一前缀模板例外。 |
 
-- 全部 `surface=probe`、`concurrency=none`、`idempotency=none`，不出现于 `/access-surface` 页面菜单或公开 OpenAPI；`operation_id` 对 `probe` 必填，稳定用于日志/测试定位（探针无 `operationId` 进入 OpenAPI 的要求，但保留稳定值）。
+- 全部 `surface=probe`、`concurrency=none`、`idempotency=none`，不出现于 `/access-surface` 页面菜单或公开 OpenAPI；`operation_id` 对 `probe` 必填，稳定用于日志/测试定位（探针无 `operationId` 进入 OpenAPI 的要求，但保留稳定值）；pprof 仅此一条固定前缀 `RouteMeta`。
 - `auth=ops_token` 是 API 契约新增的枚举，仅允许用于上述 `/metrics` 与 `/debug/pprof/*` 固定探针路由（不得用于 `/api/v1` 或页面路由）；`/metrics` 与 pprof 的 Bearer 令牌分别来自 `CONTAINIX_METRICS_TOKEN`/`CONTAINIX_PPROF_TOKEN`（≥32 字节，常量时间比较，永不记日志）。
-- `RouteMeta.path` 规则继续要求“以 `/` 开头、不以 `/` 结尾、参数单段”，唯一白名单例外为 `surface=probe` 且 `auth=ops_token` 的 `/debug/pprof/` 固定前缀（覆盖 `/debug/pprof/` 与固定命名 profile 的 `/debug/pprof/{profile}` 单段参数化路径）；其他末尾 `/`、catch-all 或未登记命名 profile 必须由 `RouteMeta.Validate()` 拒绝（未知 profile 路径返回 404）。
+- `RouteMeta.path` 规则继续要求“以 `/` 开头、不以 `/` 结尾、参数单段”；`RouteMeta.Validate()` 唯一白名单例外是 `surface=probe` 且 `auth=ops_token` 的固定前缀模板 `path="/debug/pprof/"`，并拒绝其他末尾 `/` 或 catch-all 路由模板。`RouteMeta.Validate()` 不解析具体 profile 名称；固定子路径分发与命名 profile 白名单（`/debug/pprof/{profile}` 单段）由 handler 校验，未登记命名 profile 返回 404。
 - 认证失败（缺失/格式非法/错误令牌）返回纯文本 `401` + `WWW-Authenticate: Bearer realm="containix"`，不套 `ErrorEnvelope`、无 JSON `code`/`request_id` 字段，但仍带 `X-Request-Id`、安全头与 `Cache-Control: no-store`（API 契约 §3.7 显式例外）；未配置令牌/功能禁用/pprof 默认关闭返回与未注册路由一致的 `404`。
 
 ### 2.4 多副本入口与反向代理要求
@@ -357,10 +353,10 @@ CONTAINIX_PPROF_ENABLED=false
 
 ### 4.5 pprof
 
-- `/debug/pprof/*` 默认关闭（`CONTAINIX_PPROF_ENABLED=false`），返回与未注册路由一致的 404（防枚举）；启用需 `CONTAINIX_PPROF_TOKEN`（≥32 字节）并在启动校验，否则 fail-closed。`RouteMeta` 固定为 `surface=probe`、`auth=ops_token`、`rate_limit=exempt`、`audit=["none"]` 及固定 `probe.pprof.*` id/operation_id（见 §2.3.1、API 契约 §3.7/§8.1）。
+- `/debug/pprof/*` 默认关闭（`CONTAINIX_PPROF_ENABLED=false`），返回与未注册路由一致的 404（防枚举）；启用需 `CONTAINIX_PPROF_TOKEN`（≥32 字节）并在启动校验，否则 fail-closed。`RouteMeta` 固定为 `surface=probe`、`auth=ops_token`、`rate_limit=exempt`、`audit=["none"]` 及单一固定前缀 `probe.pprof.index.get`/`getPprofIndex`（见 §2.3.1、API 契约 §3.7/§8.1）。
 - 启用后仅在运维面暴露（`api`/`all` 主端口的运维路由与 `worker` 运维监听），要求 `Authorization: Bearer <token>`（常量时间比较，缺失/非法 401 纯文本 + `WWW-Authenticate: Bearer realm="containix"`，无 API JSON 外壳），只允许 `GET`；不记令牌，不记 profile 内容；建议通过 NetworkPolicy/内网访问限制并在排障后关闭。
-- 路径规则：`/debug/pprof/` 是唯一允许以 `/` 结尾的固定前缀路径（前缀例外），覆盖索引与固定命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate` 的单段参数化路径 `/debug/pprof/{profile}`；`cmdline`/`profile`/`symbol`/`trace` 为精确路径；其他末尾 `/`、catch-all 或未登记命名 profile 一律拒绝/404，`RouteMeta.Validate()` 只放行 `surface=probe` + `auth=ops_token` 的该固定例外。
-- 实现必须显式注册 `net/http/pprof` 的处理函数（`Index`、`Handler`、`Cmdline`、`Profile`、`Symbol`、`Trace`）到带认证与安全头的路由，**禁止**空导入并把 pprof 挂到 `DefaultServeMux` 暴露；Go 1.27.5 的 pprof 路径均要求 `GET`（CPU/trace `seconds` 参数默认/行为遵循标准库）。pprof 请求限流豁免但不写审计；错误日志带 `request_id` 但不含 profile 数据。
+- 路径与路由模型：仅注册单一 `GET /debug/pprof/` 固定前缀路由模板（单条 `RouteMeta` 覆盖索引、固定子路径 `cmdline`/`profile`/`symbol`/`trace` 与命名 profile `/debug/pprof/{profile}` 请求）；handler 将固定子路径分发到显式 `net/http/pprof` handler，并校验命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate`（单段），未知 profile 返回 404。`RouteMeta.Validate()` 只放行 `surface=probe` + `auth=ops_token` 的该固定前缀模板，拒绝其他末尾 `/` 或 catch-all 路由模板；不解析具体 profile 名称。
+- 实现必须显式注册 `net/http/pprof` 的处理函数（`Index`、`Handler`、`Cmdline`、`Profile`、`Symbol`、`Trace`），在单一 `/debug/pprof/` 前缀 RouteMeta 下由 handler 分发固定子路径并校验白名单，**禁止**空导入并把 pprof 挂到 `DefaultServeMux` 暴露；Go 1.27.5 的 pprof 路径均要求 `GET`（CPU/trace `seconds` 参数默认/行为遵循标准库）。pprof 请求限流豁免但不写审计；错误日志带 `request_id` 但不含 profile 数据。
 
 ### 4.6 审计与运维事件边界
 
@@ -610,14 +606,15 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 
 ## 9. 可执行基线与下游验收落点
 
-- 本 issue 提供 `internal/opsbaseline`（纯 Go 标准库，无外部依赖），测试随 `mise run test`/`mise run verify` 运行，固定：默认监听地址/端口、运行与日志/指标/TLS 默认值（`DefaultTLSEnabled=false`）、默认路径（`.tmp/data`、`<DATA_DIR>/storage`、`<DATA_DIR>/trivy-cache`）、健康/就绪/指标/pprof 端点表及固定 `probe.*` `id`/`operation_id`、`/metrics` 的 `RequiresConfiguredToken`/令牌变量语义、pprof 默认关闭与 `/debug/pprof/` 唯一前缀例外、服务端配置变量名集合（含四个 `_FILE` 秘密变体）与 `CONTAINIX_` 前缀/唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定版本与默认工具超时/`SCAN_BACKEND=none`。该包不实现配置加载、路由、指标采集、CLI 调用或镜像构建，不替代 #38/#42/#43/#153 等实现。
+- 本 issue 提供 `internal/opsbaseline`（纯 Go 标准库，无外部依赖），测试随 `mise run test`/`mise run verify` 运行，固定：默认监听地址/端口、运行与日志/指标/TLS 默认值（`DefaultTLSEnabled=false`）、默认路径（`.tmp/data`、`<DATA_DIR>/storage`、`<DATA_DIR>/trivy-cache`）、健康/就绪/指标/pprof 端点表（pprof 仅单一 `GET /debug/pprof/` 固定前缀 `probe.pprof.index.get`/`getPprofIndex`）及固定 `id`/`operation_id`、`/metrics` 的 `RequiresConfiguredToken`/令牌变量语义、pprof 默认关闭、`/debug/pprof/` 唯一前缀模板例外、`PprofNamedProfiles` 与唯一前缀路由/`PathPprofNamed` 关系断言、服务端配置变量名集合（含四个 `_FILE` 秘密变体）与 `CONTAINIX_` 前缀/唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定版本与默认工具超时/`SCAN_BACKEND=none`。该包不实现配置加载、路由、指标采集、CLI 调用或镜像构建，不替代 #38/#42/#43/#153 等实现。
 - 下游验收映射（必须分别转化为对应测试并纳入 `mise run verify`/CI，不得以本文档存在视为通过）：
 
 | 承接 | 最低必测断言/落点 |
 | --- | --- |
 | #38 配置与组合根 | 环境变量/四个 `_FILE` 变体互斥与裁剪、类型/枚举/时长/URL/CIDR 校验（`INTERNAL_URL` 单末尾 `/` 归一化）、SQLite×角色/HA/内部变量 fail-closed、`ROLE=api/worker` + `HA_ENABLED=false` 单 api+单 worker 语义与多副本 `HA_ENABLED=true` 缺失令牌/`INTERNAL_URL` fail-closed、HA 共享路径/密钥环校验、非法配置非零退出不监听、秘密不出错、`ROLE` 启动行为；`internal/config` 表驱动测试。 |
-| #42 可观测性与中间件 | 请求 ID 生成/覆盖/透传、slog JSON 字段与脱敏字段表、采样仅限成功访问、`/metrics` `ops_token`/文本格式/令牌保护/未配置 404/纯文本 401 例外/限流豁免/低基数标签、`/health` 无依赖、`/ready` 依赖+5s 缓存+503 不泄露、pprof 默认 404/令牌保护/显式注册非 `DefaultServeMux`/`/debug/pprof/` 前缀与固定命名 profile、探针固定 `RouteMeta` 注册与安全头/CSP/HSTS；`internal/httpx`、`internal/observability` 等测试。 |
-| #43 路由注册表 | `RouteMeta` 新增 `ops_token` 枚举、`operation_id` 对 probe 必填、固定 `probe.*` id/operation_id、`/debug/pprof/` 唯一前缀例外与命名 profile 单段校验、非法/未登记路径拒绝、探针不进入公开 OpenAPI 与 `/access-surface`；`internal/httpx` 测试。 |
+| #42 可观测性与中间件 | 请求 ID 生成/覆盖/透传、slog JSON 字段与脱敏字段表、采样仅限成功访问、`/metrics` `ops_token`/文本格式/令牌保护/未配置 404/纯文本 401 例外/限流豁免/低基数标签、`/health` 无依赖、`/ready` 依赖+5s 缓存+503 不泄露、pprof 默认 404/令牌保护/单一 `/debug/pprof/` 前缀 RouteMeta 下 handler 分发固定子路径与校验命名 profile 白名单（未知 404）/显式注册非 `DefaultServeMux`、探针固定 `RouteMeta` 注册与安全头/CSP/HSTS；`internal/httpx`、`internal/observability` 等测试。 |
+| #43 路由注册表 | `RouteMeta` 新增 `ops_token` 枚举、`operation_id` 对 probe 必填、固定 `probe.*` id/operation_id（含 pprof 单一 `/debug/pprof/` 前缀 `probe.pprof.index.get`/`getPprofIndex`）、`/debug/pprof/` 唯一固定前缀模板放行并拒绝其他末尾 `/` 或 catch-all 路由模板、RouteMeta 不解析 profile 名称（命名 profile 白名单与未知 404 由 handler/测试校验）、探针不进入公开 OpenAPI 与 `/access-surface`；`internal/httpx` 测试。 |
+| #76/#81 Agent 运行时/凭据 | 凭据文件 `O_NOFOLLOW`/普通文件/属主/0600 校验，文件存在但非法时拒绝启动/重载且绝不回退 `CONTAINIX_AGENT_TOKEN`；与 token 同时配置且文件有效时文件优先（token 忽略）；首次入网前文件缺失仅当配置 `CONTAINIX_AGENT_ENROLLMENT_TOKEN` 时允许，否则启动失败；同目录临时文件 0600+fsync+rename 原子写；SIGHUP/文件变更重载清除旧值；`CONTAINIX_AGENT_TOKEN`/`ENROLLMENT_TOKEN` 不派生 `_FILE`、不写入日志/指标/崩溃转储；ENV-10 策略（denylist 祖先规则、`Content-Length`/有界读取/403 不转发等）；Agent 运行时/策略单测与真实反代集成。 |
 | #122 存储探测 | HA 默认/相对路径 fail-closed、`/ready` 写探测超时/失败 503/不泄露路径、共享路径判定；`internal/storage`/`internal/config`。 |
 | #103/#104 扫描适配 | `SCAN_BACKEND=none` 默认、Trivy `version -f json --config=""` 私有工作目录/净化环境/不触发 update-check 探测、版本/DB 元数据探测、`--exit-code 0` 解析与失败不产出零漏洞、JSON SchemaVersion/字段解析、离线 flags 无网络、缺失/过期 DB 标记、缓存不可共享、超时/进程组清理、假二进制测试；`internal/scan` 等。 |
 | #117/#118 Helm 后端 | 版本探测、release Secret base64 解码+gzip 解压+JSON 解析校验、固定子命令/参数数组/净化环境/临时 kubeconfig 0600、`--timeout`/进程组终止、非零退出不重试、写后重读 release secret 校验、Agent 缺 `tcp` `503 HELM_AGENT_MODE_UNSUPPORTED`、模块关闭不探测不调用；`internal/helm` + 假 Helm 二进制/假 apiserver 集成。 |

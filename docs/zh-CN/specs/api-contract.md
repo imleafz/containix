@@ -12,7 +12,7 @@
 
 - 所有 JSON API、SSE 与机器 API 使用路径前缀 `/api/v1`，不使用请求头版本协商、查询参数版本或 `Accept` 媒体类型版本；版本只由路径段决定。
 - 旧实现与当前骨架均没有根 `/version`；不新增根 `/version`。现有 `GET /api/v1/version` 保留为**匿名只读**接口，按本文外壳返回 `data: {version: string}`（`version` 为构建版本字符串），路由元数据见第 8.4 节；该变更由 #43/#62 落地。
-- 无尾斜杠规范：除静态资源前缀外，路由路径不以 `/` 结尾；`/api/v1/foo/` 返回 `404 NOT_FOUND`，不做重定向，避免改变方法语义。
+- 无尾斜杠规范：除静态资源前缀与仅限 `surface=probe` 且 `auth=ops_token` 的 `/debug/pprof/` 固定前缀例外外，路由路径不以 `/` 结尾；`/api/v1/foo/` 返回 `404 NOT_FOUND`，不做重定向，避免改变方法语义。
 - OpenAPI `info.version` 表示契约版本（`/api/v1` 为 `1.0.0`），与 `GET /api/v1/version` 的运行构建版本相互独立；`openapi` 字段固定为 `"3.2.1"`。
 
 ### 1.2 契约覆盖范围
@@ -301,7 +301,7 @@
 ### 6.4 重定向与未认证
 
 - htmx 在 `3xx` 上不处理 htmx 响应头；因此 htmx 请求的业务跳转使用 `2xx`（如 `200`）响应加 `HX-Redirect: <同源 URL>`（整页重新加载：登录完成、登出、权限变化后强制刷新）或 `HX-Location: <同源路径>`（htmx 站内导航，参数可为 JSON/HCON；默认 push）；跳转目标必须是同源相对路径并沿用 `return_to` 校验，禁止开放重定向。
-- htmx 请求遇到认证失效（401）返回 `401` HTML 片段/空体并带 `HX-Redirect: /login?return_to=<安全编码的当前相对路径>` 与（若路由同时服务整页与片段）`Vary: HX-Request, HX-Request-Type`（htmx 4.0.2 在状态码处理前解析 `HX-Redirect`；#34/#45 必须以浏览器测试确认）；非 htmx 整页 GET 使用 `303` 跳转登录页；JSON API/SSE 预连接/机器端点返回 `401 UNAUTHENTICATED` 外壳（第 3.5 节），不使用 `HX-Redirect`；SSE 与 Cookie 页面/片段不发 `WWW-Authenticate`（仅 Bearer API/机器端点发）。
+- htmx 请求遇到认证失效（401）返回 `401` HTML 片段/空体并带 `HX-Redirect: /login?return_to=<安全编码的当前相对路径>` 与（若路由同时服务整页与片段）`Vary: HX-Request, HX-Request-Type`（htmx 4.0.2 在状态码处理前解析 `HX-Redirect`；#34/#45 必须以浏览器测试确认）；非 htmx 整页 GET 使用 `303` 跳转登录页；JSON API/SSE 预连接/机器端点返回 `401 UNAUTHENTICATED` 外壳（第 3.5 节），不使用 `HX-Redirect`；SSE 与 Cookie 页面/片段不发 `WWW-Authenticate`，`/metrics` 与 `/debug/pprof/*` 的 `ops_token` 认证失败按 §3.7 返回纯文本 `401` + `WWW-Authenticate`（不套 JSON 外壳）。
 - 登出 `POST /api/v1/auth/logout`、`logout-all` 保持安全基线语义：有效会话要求 CSRF/Origin，成功 `204` 并 `Clear-Site-Data`；无有效会话幂等 `204`、清除残留 Cookie、不要求 CSRF。htmx 登出后可用 `HX-Redirect` 或 `Clear-Site-Data` 后整页跳转，由 #34/#45 选定并浏览器测试。
 
 ## 7. OpenAPI 3.2.1 契约生成与校验
@@ -360,7 +360,7 @@
 | `id` | string | 全局唯一，`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`（如 `api.users.list`、`page.environments.detail`、`api.settings.update`）；稳定用于审计/幂等命名空间/测试定位 |
 | `operation_id` | string | `api`/`sse`/`ws`/`machine`/`probe` 必填，全局唯一，`^[a-z][a-zA-Z0-9]*$`（OpenAPI `operationId`；探针不进入 OpenAPI 但保留稳定 operation_id）；页面/片段可省略但若提供须唯一 |
 | `method` | enum | `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`（v1 不含 `QUERY`/`OPTIONS` 业务路由） |
-| `path` | string | 以 `/` 开头、不以 `/` 结尾、不含查询串；参数 `{name}` 仅单段，path 方法+路径唯一；`/api/v1` 前缀用于 API/SSE/WS/machine。**唯一前缀例外**：`surface=probe` 且 `auth=ops_token` 的 pprof 索引/命名 profile 路由可声明固定前缀路径 `/debug/pprof/`（末尾 `/` 豁免；覆盖 `/debug/pprof/` 与固定命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate` 的 `/debug/pprof/{profile}` 单段参数化路径），由 `RouteMeta.Validate()` 白名单放行；其他末尾 `/` 或 catch-all 路径仍拒绝 |
+| `path` | string | 以 `/` 开头、不以 `/` 结尾、不含查询串；参数 `{name}` 仅单段，path 方法+路径唯一；`/api/v1` 前缀用于 API/SSE/WS/machine。**唯一前缀模板例外**：仅 `surface=probe` 且 `auth=ops_token` 的固定 `path="/debug/pprof/"` 前缀模板由 `RouteMeta.Validate()` 白名单放行（末尾 `/` 豁免；单一 RouteMeta 覆盖 pprof 子树，固定子路径与命名 profile 由 handler 分发/校验白名单，不注册额外 pprof 路由模板）；其他末尾 `/` 或 catch-all 路由模板仍拒绝，`RouteMeta.Validate()` 不解析具体 profile 名称 |
 | `surface` | enum | `page`、`fragment`、`api`、`sse`、`ws`、`machine`、`internal`、`probe` |
 | `auth` | enum | `public`、`session`、`api_key`、`session_or_api_key`、`machine_token`、`internal_token`、`ops_token`、`none`；`public` 允许匿名但受限流，`none` 仅保留给无认证中间件的静态/探针等场景；`machine` 路由使用 `machine_token`，`/internal/*` 使用 `internal_token`；`ops_token` 仅用于 `surface=probe` 的运维端点（`/metrics` 用 `CONTAINIX_METRICS_TOKEN`、`/debug/pprof/*` 用 `CONTAINIX_PPROF_TOKEN`，仅接受 Bearer 头，不进公开 OpenAPI）；`/health`/`/ready` 使用 `public` 匿名 |
 | `module` | string | 空或 `modules.*` 键，允许值：`modules.docker_standalone`、`modules.docker_swarm`、`modules.kubernetes`、`modules.helm`、`modules.node_files`、`modules.node_files_write`、`modules.image_scan`、`modules.notifications`；路由级门控在认证前求值，关闭或设置不可读返回 404 |
@@ -375,7 +375,7 @@
 | `openapi` | 派生 | `surface ∈ {api, sse, ws, machine}` 必须出现在公开 OpenAPI；其余 surface 必须不出现 |
 
 - `RouteMeta.Validate()` 必须拒绝未知枚举、非法 id/path、重复 `id`/`operation_id`/`(method, path)`、不满足上述组合约束的条目；注册 API 只暴露经 `Validate` 的注册入口，失败在启动/测试时 fail-closed（不得静默跳过）。
-- **运维端点（`surface=probe`）元数据固定**（可执行基线 `internal/opsbaseline.OpsEndpoints`）：`GET /health` → `probe.health.get` / `getHealth` / `auth=public`；`GET /ready` → `probe.ready.get` / `getReady` / `public`；`GET /metrics` → `probe.metrics.get` / `getMetrics` / `ops_token`（未配置令牌或禁用 404，令牌错误 401）；`GET /debug/pprof/`（固定前缀例外，覆盖索引与固定命名 profile）→ `probe.pprof.index.get` / `getPprofIndex` / `ops_token`；`GET /debug/pprof/cmdline` → `probe.pprof.cmdline.get` / `getPprofCmdline` / `ops_token`；`GET /debug/pprof/profile` → `probe.pprof.profile.get` / `getPprofProfile` / `ops_token`；`GET /debug/pprof/symbol` → `probe.pprof.symbol.get` / `getPprofSymbol` / `ops_token`；`GET /debug/pprof/trace` → `probe.pprof.trace.get` / `getPprofTrace` / `ops_token`。全部 `surface=probe`、`module` 空、`permission` 空、`scope=none`、`csrf=none`、`elevation=none`、`audit=["none"]`、`rate_limit=exempt`、`concurrency=none`、`idempotency=none`；`ops_token` 仅允许出现在这些固定探针路由且必须为 GET，未配置令牌/默认关闭/禁用返回 404，认证失败按 §3.7 纯文本 401。上述探针路由不进入公开 OpenAPI，也不出现在 `/access-surface` 的页面菜单项（机器/内部/探针不进入 UI 访问面）。
+- **运维端点（`surface=probe`）元数据固定**（可执行基线 `internal/opsbaseline.OpsEndpoints`）：`GET /health` → `probe.health.get` / `getHealth` / `auth=public`；`GET /ready` → `probe.ready.get` / `getReady` / `public`；`GET /metrics` → `probe.metrics.get` / `getMetrics` / `ops_token`（未配置令牌或禁用 404，令牌错误 401）；`GET /debug/pprof/`（唯一固定前缀 RouteMeta）→ `probe.pprof.index.get` / `getPprofIndex` / `ops_token`。pprof 不注册独立子路径或参数化路由模板：该单一前缀 RouteMeta 覆盖索引、固定子路径 `cmdline`/`profile`/`symbol`/`trace` 与命名 profile `/debug/pprof/{profile}` 请求；固定子路径由 handler 分发到显式注册的 `net/http/pprof` handler，命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate` 由 handler 校验，未知 profile 返回 404。全部 `surface=probe`、`module` 空、`permission` 空、`scope=none`、`csrf=none`、`elevation=none`、`audit=["none"]`、`rate_limit=exempt`、`concurrency=none`、`idempotency=none`；`ops_token` 仅允许出现在这些固定探针路由且必须为 GET，未配置令牌/默认关闭/禁用返回 404，认证失败按 §3.7 纯文本 401。上述探针路由不进入公开 OpenAPI，也不出现在 `/access-surface` 的页面菜单项（机器/内部/探针不进入 UI 访问面）。
 - 路由注册表同时是 `/api/v1/access-surface` 的唯一元数据来源：访问面服务读取同一注册表 + 当前 `AuthzContext` + 模块门控，返回当前作用域 `allowed`、有效权限与页面菜单项；无消费方的条目不得登记，机器/内部路由不出现在 UI 访问面。作用域参数 `team_id`/`env_id` 互斥：同时提供返回 `422 VALIDATION_ERROR`（字段 `team_id`，`code=conflict`）；无平台角色且未选择作用域返回 `422 VALIDATION_ERROR`（字段 `team_id`，`code=required`）；服务端按 `AuthzContext` 校验所选作用域，不可访问返回 `403 FORBIDDEN`，不因参数扩权。
 
 ### 8.2 中间件顺序（不可更改）
@@ -418,11 +418,7 @@
 | `GET /health` | `probe.health.get` / `getHealth` | `probe` | `public` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 | `GET /ready` | `probe.ready.get` / `getReady` | `probe` | `public` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 | `GET /metrics` | `probe.metrics.get` / `getMetrics` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
-| `GET /debug/pprof/` | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
-| `GET /debug/pprof/cmdline` | `probe.pprof.cmdline.get` / `getPprofCmdline` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
-| `GET /debug/pprof/profile` | `probe.pprof.profile.get` / `getPprofProfile` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
-| `GET /debug/pprof/symbol` | `probe.pprof.symbol.get` / `getPprofSymbol` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
-| `GET /debug/pprof/trace` | `probe.pprof.trace.get` / `getPprofTrace` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
+| `GET /debug/pprof/`（唯一固定前缀 RouteMeta，覆盖 pprof 子树） | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 
 > 表中 `csrf` 对同时允许会话与 API Key 的写路由统一登记 `required`：中间件只对实际生效认证为 Cookie 会话/公开表单的请求校验 CSRF/Origin，Bearer API Key 不做 CSRF（安全基线 2.3/5.1）。
 
@@ -432,10 +428,10 @@
 
 | 范围 | 必测断言 | 承接 |
 | --- | --- | --- |
-| 外壳/错误码 | 成功/失败外壳字段与顺序约束；`request_id`/`X-Request-Id` 一致；错误码全集与状态映射表；404 防枚举统一响应；401 不泄露凭据原因且仅 Bearer API/机器端点发送 `WWW-Authenticate: Bearer realm="containix"`（SSE/Cookie 页面/片段不发）；`data.fields` 校验格式/排序/上限；未知字段/查询参数 422；非清理端点非法 JSON 400 与 `/audit/cleanup` 422 兼容；SCIM ListResponse（`startIndex`/`count`/`filter`/`sortBy`/`sortOrder`/`attributes`）、无效 filter 的 SCIM 400 错误体与 RFC 7644 Error 例外 | #39/#62 |
+| 外壳/错误码 | 成功/失败外壳字段与顺序约束；`request_id`/`X-Request-Id` 一致；错误码全集与状态映射表；404 防枚举统一响应；401 不泄露凭据原因且仅 Bearer API/机器端点发送 `WWW-Authenticate: Bearer realm="containix"`（SSE/Cookie 页面/片段不发），`/metrics` 与 `/debug/pprof/*` 的 `ops_token` 认证失败按 §3.7 返回纯文本 `401` + `WWW-Authenticate: Bearer realm="containix"`（不套 JSON 外壳）；`data.fields` 校验格式/排序/上限；未知字段/查询参数 422；非清理端点非法 JSON 400 与 `/audit/cleanup` 422 兼容；SCIM ListResponse（`startIndex`/`count`/`filter`/`sortBy`/`sortOrder`/`attributes`）、无效 filter 的 SCIM 400 错误体与 RFC 7644 Error 例外 | #39/#62 |
 | 分页/过滤/排序/字段 | `limit` 越界 422；offset 边界 `offset+limit<=10000`；`total`/`has_more`；cursor HMAC 签名/篡改/过期/主体/授权范围/`operationId`/过滤/排序/limit 不匹配均 400 `INVALID_CURSOR`；每页重新授权；SCIM 列表豁免第 4 节并声明 `x-containix-pagination: "scim"`；排序 tiebreaker；未知过滤/排序/字段 422；`fields` 始终含 `id` | #62 |
 | 幂等/并发/批量 | `Idempotency-Key` 首次 202 + `Location`、重放 `202` + 同一 `Location` + `Idempotent-Replayed: true` 不重复任务/事件/审计；JCS 规范化指纹黄金向量（方法/路径模板/路径参数/排序查询/体；排除传输头与主体等）、`tasks.idempotency_key=idem:v1:<key_hash>`、`tasks.payload._containix_idempotency` 持久化、worker 忽略 `_containix_*` 保留键、唯一冲突后比较持久化指纹再重放或 409 `IDEMPOTENCY_KEY_REUSED`、缺失/损坏元数据 409、非法格式 422、稳定主体（`users.id`/`api_keys.id` 而非会话 ID/token）隔离；ETag 强标签、缺失 428、不匹配/弱/`*`/多值/非法 412、`version_required` 不匹配 409 `VERSION_CONFLICT` 例外；`system_settings` 缺失 428；批量预检整批 404/422/403 不执行；原子批回滚；尽力批部分失败 `BATCH_PARTIAL_FAILURE` 与逐项结果 | #39/#43/#62/#47 |
-| 路由元数据/中间件 | `RouteMeta.Validate()` 覆盖全部枚举/组合/重复/非法路径；全部注册路由元数据完整；页面/片段/API/机器/内部/探针全登记（探针含固定 `probe.*` id/operation_id、`ops_token` 与 `/debug/pprof/` 前缀唯一例外）；`ops_token` 仅允许固定探针路由且未配置令牌/禁用 404、认证失败纯文本 401 + `WWW-Authenticate`；注册表与 OpenAPI 操作双向一致（探针不进入公开 OpenAPI）；元数据扩展与注册表一致；中间件顺序（模块关闭认证前 404 同未知路由、混合凭据 401、CSRF 403、限流先于/后于认证的 429、授权 403/404）；`/access-surface` 互斥作用域 422（字段 `team_id`，`code=required`/`conflict`）与同源校验 | #43/#57/#58/#60 |
+| 路由元数据/中间件 | `RouteMeta.Validate()` 覆盖全部枚举/组合/重复/非法路径；全部注册路由元数据完整；页面/片段/API/机器/内部/探针全登记（探针含固定 `probe.*` id/operation_id、`ops_token` 与唯一 `/debug/pprof/` 固定前缀模板；RouteMeta 拒绝其他尾斜杠/catch-all 模板，pprof 单一前缀 RouteMeta 的 handler 分发固定子路径并校验命名 profile 白名单、未知 profile 404）；`ops_token` 仅允许固定探针路由且未配置令牌/禁用 404、认证失败纯文本 401 + `WWW-Authenticate`；注册表与 OpenAPI 操作双向一致（探针不进入公开 OpenAPI）；元数据扩展与注册表一致；中间件顺序（模块关闭认证前 404 同未知路由、混合凭据 401、CSRF 403、限流先于/后于认证的 429、授权 403/404）；`/access-surface` 互斥作用域 422（字段 `team_id`，`code=required`/`conflict`）与同源校验 | #43/#57/#58/#60 |
 | OpenAPI 生成/门禁 | 生成物确定性（重复生成字节一致）；`mise run openapi-check` 在漂移/非法 OpenAPI/缺路由/多余路由/安全与元数据不一致时失败；无响应体状态码（101/204/304、HEAD）豁免 content 校验；通用 400 响应组件存在；SCIM 错误响应引用 RFC 7644 Error schema 并豁免 `ErrorEnvelope`；`openapi-check` 纳入 `verify` 与 CI；响应契约测试覆盖每个错误家族与代表性端点；ENV/矩阵错误码（`GIT_SOURCE_DEFERRED`、`RBAC_DANGEROUS_RULES`、`AGENT_UPGRADE_INCOMPATIBLE`、`NODE_FILE_TOO_LARGE`、`OPERATION_NOT_ALLOWED`、`FEATURE_DISABLED`、`HELM_AGENT_MODE_UNSUPPORTED` 等）在触发路径断言 | #62/#43/#47 |
 | htmx 页面/片段 | 422 使用 `hx-status:422` 交换到错误容器且保持 422 状态、非 JSON；`<hx-partial>` 纯片段不主交换；服务端**非 2xx 响应不得携带 `HX-Trigger`**（htmx 4.0.2 实际在 finally 处理存在的 `HX-Trigger`，仅 3xx 不处理头）；`HX-Redirect`/`HX-Location` 仅 2xx（401 登录跳转例外）且目标同源相对路径；401 htmx 片段跳转登录（携带 `HX-Redirect`）；非 htmx 表单 303 PRG；整页/片段按 `HX-Request-Type: full|partial` 区分（`HX-Request` 仅判断 htmx），`full`/缺失/未知按整页；422/401 及双表示响应带 `Vary: HX-Request, HX-Request-Type`（使用 `HX-Boosted` 等时追加）；CSP/安全头与 `no-store` | #34/#45/#150/#151 |
 | 共用 service 边界 | 页面/片段/API 共用 service/授权/审计路径；handler 包无 SQL/存储驱动/授权复制；校验错误在 API 与片段一致字段集合；`/api/v1/version` 匿名外壳响应 | #43/#60/#62 |

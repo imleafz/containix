@@ -19,15 +19,13 @@ func TestOpsEndpointsBaseline(t *testing.T) {
 	seenID := make(map[string]bool, len(OpsEndpoints))
 	seenOp := make(map[string]bool, len(OpsEndpoints))
 	byPath := make(map[string]Endpoint, len(OpsEndpoints))
+	prefixRoutes := make([]Endpoint, 0, 1)
 	idPattern := regexp.MustCompile(`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`)
 	opPattern := regexp.MustCompile(`^[a-z][a-zA-Z0-9]*$`)
-
 	anonymous := map[string]bool{PathHealth: true, PathReady: true}
-	pprofPaths := map[string]bool{
-		PathPprofIndex: true, PathPprofCmdline: true,
-		PathPprofProfile: true, PathPprofSymbol: true, PathPprofTrace: true,
-	}
 	namedProfilePattern := regexp.MustCompile(`^/debug/pprof/\{[a-z][a-z0-9_]*\}$`)
+	namedProfileNamePattern := regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
 	for _, ep := range OpsEndpoints {
 		if !strings.HasPrefix(ep.Path, "/") {
 			t.Errorf("endpoint path %q must be absolute", ep.Path)
@@ -62,6 +60,7 @@ func TestOpsEndpointsBaseline(t *testing.T) {
 		}
 		seenOp[ep.OperationID] = true
 		if ep.PathPrefix {
+			prefixRoutes = append(prefixRoutes, ep)
 			if ep.Path != PathPprofPrefix {
 				t.Errorf("%s: only %s may be declared as a prefix path", ep.Path, PathPprofPrefix)
 			}
@@ -69,7 +68,7 @@ func TestOpsEndpointsBaseline(t *testing.T) {
 			t.Errorf("%s: path must not end with / unless explicitly exempted", ep.Path)
 		}
 		if strings.Contains(ep.Path, "{") {
-			t.Errorf("%s: baseline ops endpoints must use literal paths; named pprof profiles are covered by the fixed prefix exception", ep.Path)
+			t.Errorf("%s: baseline ops endpoints must use literal paths; named pprof profiles are validated by the handler under the single prefix RouteMeta", ep.Path)
 		}
 
 		if anonymous[ep.Path] {
@@ -84,41 +83,94 @@ func TestOpsEndpointsBaseline(t *testing.T) {
 		if !ep.RequiresConfiguredToken || ep.TokenEnv == "" {
 			t.Errorf("%s: ops_token endpoint must declare RequiresConfiguredToken and TokenEnv", ep.Path)
 		}
-		if pprofPaths[ep.Path] {
+		switch ep.Path {
+		case PathMetrics:
+			if ep.TokenEnv != EnvMetricsToken {
+				t.Errorf("%s: TokenEnv = %q, want %q", ep.Path, ep.TokenEnv, EnvMetricsToken)
+			}
+		case PathPprofIndex:
 			if !ep.DisabledByDefault {
 				t.Errorf("%s: pprof must be disabled by default", ep.Path)
 			}
 			if ep.TokenEnv != EnvPprofToken {
-				t.Errorf("%s: pprof TokenEnv = %q, want %q", ep.Path, ep.TokenEnv, EnvPprofToken)
+				t.Errorf("%s: TokenEnv = %q, want %q", ep.Path, ep.TokenEnv, EnvPprofToken)
 			}
+		default:
+			t.Errorf("%s: unexpected non-anonymous ops endpoint", ep.Path)
 		}
 	}
-	for _, path := range []string{PathHealth, PathReady, PathMetrics, PathPprofIndex, PathPprofCmdline, PathPprofProfile, PathPprofSymbol, PathPprofTrace} {
+	for _, path := range []string{PathHealth, PathReady, PathMetrics, PathPprofIndex} {
 		if _, ok := byPath[path]; !ok {
 			t.Errorf("required endpoint %q missing from baseline", path)
 		}
 	}
-	wantNamedProfiles := []string{"heap", "goroutine", "allocs", "block", "mutex", "threadcreate"}
-	if strings.Join(PprofNamedProfiles, ",") != strings.Join(wantNamedProfiles, ",") {
-		t.Errorf("PprofNamedProfiles = %v, want %v", PprofNamedProfiles, wantNamedProfiles)
+
+	if PathPprofPrefix != PathPprofIndex {
+		t.Errorf("PathPprofPrefix = %q, PathPprofIndex = %q; both must name the single /debug/pprof/ prefix RouteMeta", PathPprofPrefix, PathPprofIndex)
 	}
-	if !namedProfilePattern.MatchString(PathPprofNamed) {
-		t.Errorf("PathPprofNamed %q must be a single-segment parameter route", PathPprofNamed)
+	if len(prefixRoutes) != 1 {
+		t.Fatalf("expected exactly one fixed prefix RouteMeta, got %d", len(prefixRoutes))
 	}
-	if !strings.HasPrefix(PathPprofNamed, PathPprofPrefix) {
-		t.Errorf("PathPprofNamed %q must be under %q", PathPprofNamed, PathPprofPrefix)
+	pprof := prefixRoutes[0]
+	if pprof.Path != PathPprofPrefix {
+		t.Errorf("pprof prefix path = %q, want %q", pprof.Path, PathPprofPrefix)
+	}
+	if pprof.ID != "probe.pprof.index.get" || pprof.OperationID != "getPprofIndex" {
+		t.Errorf("pprof RouteMeta = %q/%q, want probe.pprof.index.get/getPprofIndex", pprof.ID, pprof.OperationID)
+	}
+	if pprof.Auth != AuthOpsToken || !pprof.DisabledByDefault || !pprof.RequiresConfiguredToken || pprof.TokenEnv != EnvPprofToken {
+		t.Errorf("pprof RouteMeta flags drifted: %+v", pprof)
+	}
+	pprofEndpointCount := 0
+	for _, ep := range OpsEndpoints {
+		if strings.HasPrefix(ep.Path, PathPprofPrefix) {
+			pprofEndpointCount++
+		}
+	}
+	if pprofEndpointCount != 1 {
+		t.Errorf("expected exactly one pprof prefix RouteMeta covering the pprof subtree, got %d", pprofEndpointCount)
 	}
 	if ep, ok := byPath[PathMetrics]; ok {
 		if !ep.RequiresConfiguredToken || ep.TokenEnv != EnvMetricsToken {
 			t.Errorf("%s: must require configured token from %s", PathMetrics, EnvMetricsToken)
 		}
 	}
-	if ep, ok := byPath[PathPprofIndex]; ok && !ep.PathPrefix {
-		t.Errorf("%s: must carry the fixed prefix-path exemption", PathPprofIndex)
+
+	if !namedProfilePattern.MatchString(PathPprofNamed) {
+		t.Errorf("PathPprofNamed %q must be a single-segment parameter route", PathPprofNamed)
 	}
-	for _, path := range []string{PathPprofIndex, PathPprofCmdline, PathPprofProfile, PathPprofSymbol, PathPprofTrace} {
-		if !strings.HasPrefix(path, PathPprofPrefix) {
-			t.Errorf("pprof path %q must be under %q", path, PathPprofPrefix)
+	if !strings.HasPrefix(PathPprofNamed, PathPprofPrefix) {
+		t.Errorf("PathPprofNamed %q must be under the unique prefix route %q", PathPprofNamed, PathPprofPrefix)
+	}
+	fixedPprofSubpaths := map[string]string{
+		"cmdline": PathPprofCmdline,
+		"profile": PathPprofProfile,
+		"symbol":  PathPprofSymbol,
+		"trace":   PathPprofTrace,
+	}
+	for name, path := range fixedPprofSubpaths {
+		if path != PathPprofPrefix+name {
+			t.Errorf("fixed pprof subpath %q = %q, want %q", name, path, PathPprofPrefix+name)
+		}
+	}
+	wantNamedProfiles := []string{"heap", "goroutine", "allocs", "block", "mutex", "threadcreate"}
+	if strings.Join(PprofNamedProfiles, ",") != strings.Join(wantNamedProfiles, ",") {
+		t.Errorf("PprofNamedProfiles = %v, want %v", PprofNamedProfiles, wantNamedProfiles)
+	}
+	seenNamedProfile := make(map[string]bool, len(PprofNamedProfiles))
+	for _, profile := range PprofNamedProfiles {
+		if !namedProfileNamePattern.MatchString(profile) {
+			t.Errorf("named profile %q must be a single path segment", profile)
+		}
+		if seenNamedProfile[profile] {
+			t.Errorf("duplicate named profile %q", profile)
+		}
+		seenNamedProfile[profile] = true
+		if _, reserved := fixedPprofSubpaths[profile]; reserved {
+			t.Errorf("named profile %q collides with a fixed pprof subpath", profile)
+		}
+		if _, exists := byPath[PathPprofPrefix+profile]; exists {
+			t.Errorf("named profile %q must be handled under the single prefix RouteMeta, not registered separately", profile)
 		}
 	}
 	if len(seenPath) != len(OpsEndpoints) || len(seenID) != len(OpsEndpoints) || len(seenOp) != len(OpsEndpoints) {
