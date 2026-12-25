@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,24 +21,15 @@ import (
 )
 
 // waitPredicate 轮询页面 JS 布尔条件，容忍表单提交导致的导航竞态。
-// ensureUIAssets 在直接执行 `CONTAINIX_E2E=1 go test ./e2e`（绕过 mise task）时，
-// 若未入库的过渡期静态资产缺失则本地构建一次，保证干净检出下 E2E 也可运行。
-func ensureUIAssets(t *testing.T) {
+// requireUIAssets 检查 //go:embed 所需的静态资产是否在编译前已生成。
+// 资产必须在 go test 编译之前存在（使用 `mise run test-e2e`，或先执行
+// `pnpm -C web install --frozen-lockfile && mise run assets`）。
+func requireUIAssets(t *testing.T) {
 	t.Helper()
-	missing := false
 	for _, name := range []string{"app.js", "app.css"} {
 		if _, err := os.Stat(filepath.Join("..", "internal", "ui", "static", name)); err != nil {
-			missing = true
+			t.Fatalf("missing embedded web asset %s; run `mise run test-e2e` (or `pnpm -C web install --frozen-lockfile && mise run assets`) before `go test`", name)
 		}
-	}
-	if !missing {
-		return
-	}
-	cmd := exec.Command("pnpm", "-C", "web", "run", "assets")
-	cmd.Dir = ".."
-	cmd.Env = os.Environ()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build web assets (run `pnpm -C web install --frozen-lockfile` first): %v: %s", err, out)
 	}
 }
 
@@ -62,7 +52,7 @@ func TestUIFlow(t *testing.T) {
 	if os.Getenv("CONTAINIX_E2E") != "1" {
 		t.Skip("set CONTAINIX_E2E=1 to run browser tests")
 	}
-	ensureUIAssets(t)
+	requireUIAssets(t)
 	cfg := config.Config{Role: config.RoleAll}
 	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
