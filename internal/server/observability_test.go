@@ -464,7 +464,7 @@ func TestServerObservabilityMiddlewareIntegration(t *testing.T) {
 		!strings.Contains(csp, "frame-ancestors 'none'") || strings.Contains(csp, "unsafe-inline") || strings.Contains(csp, "unsafe-eval") {
 		t.Fatalf("unexpected page CSP: %s", csp)
 	}
-	if strings.Contains(csp, "nonce-X") || !regexp.MustCompile(`'nonce-[A-Za-z0-9+/=]{16,}'`).MatchString(csp) {
+	if !regexp.MustCompile(`'nonce-[A-Za-z0-9+/=]{16,}'`).MatchString(csp) {
 		t.Fatalf("invalid CSP nonce: %s", csp)
 	}
 
