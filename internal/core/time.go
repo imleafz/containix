@@ -14,7 +14,8 @@ import (
 const RFC3339MillisLayout = "2006-01-02T15:04:05.000Z"
 
 // Millis 是 UTC 毫秒时间戳，与 schema 中 INTEGER/BIGINT 的 *_at 列一致。
-// 零值 0 表示"未设置"：JSON 输出为 null，String 为空字符串。
+// 零值 0 表示"未设置/NULL"：JSON 输出为 null，String 为空字符串，
+// SQL Value() 返回 nil 以与 Scan(nil) 往返一致（写入 NOT NULL 列会被数据库拒绝）。
 type Millis int64
 
 const ZeroMillis Millis = 0
@@ -134,8 +135,14 @@ func (m *Millis) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Value 实现 driver.Valuer，向 SQLite INTEGER / PostgreSQL BIGINT 写入毫秒整数。
-func (m Millis) Value() (driver.Value, error) { return int64(m), nil }
+// Value 实现 driver.Valuer：零值返回 nil（未设置/NULL），非零写入毫秒整数
+// （SQLite INTEGER / PostgreSQL BIGINT），与 Scan(nil) 形成对称往返。
+func (m Millis) Value() (driver.Value, error) {
+	if m.IsZero() {
+		return nil, nil
+	}
+	return int64(m), nil
+}
 
 // Scan 实现 sql.Scanner，接受 *_at 整型列或 NULL。
 func (m *Millis) Scan(src any) error {

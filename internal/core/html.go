@@ -26,15 +26,20 @@ type HTMLError struct {
 }
 
 // HTMLMappingOf 将领域错误映射为 HTML/片段渲染所需结构。
+// 未知/成功码归一化 INTERNAL_ERROR；字段错误来源与 API 外壳统一（ErrorFields），
+// 404 清空 fields/data 并使用统一 message 防枚举。
 func HTMLMappingOf(err error, requestID string) HTMLError {
 	appErr, ok := AsError(err)
 	if !ok {
 		appErr = New(CodeInternalError)
 	}
 	code := appErr.Code
-	status := appErr.StatusCode()
+	if !code.IsKnown() || code.IsSuccess() {
+		code = CodeInternalError
+	}
+	status := code.HTTPStatus()
 	msg := appErr.Message
-	if msg == "" {
+	if appErr.Code != code || strings.TrimSpace(msg) == "" {
 		msg = code.DefaultMessage()
 	}
 	out := HTMLError{
@@ -47,9 +52,10 @@ func HTMLMappingOf(err error, requestID string) HTMLError {
 	}
 	if code == CodeNotFound {
 		out.Message = CodeNotFound.DefaultMessage()
+		return out
 	}
-	if code == CodeValidationError || len(appErr.Fields) > 0 {
-		out.Fields = NormalizeFieldErrors(appErr.Fields)
+	if fields := ErrorFields(appErr); len(fields) > 0 || hasFieldsData(code) {
+		out.Fields = fields
 	}
 	return out
 }

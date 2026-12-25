@@ -44,6 +44,26 @@ func TestParseUUIDv7(t *testing.T) {
 	}
 }
 
+func TestUUIDv7DefaultClockTracksCurrentTime(t *testing.T) {
+	before := time.Now().UnixMilli()
+	first, err := NewUUIDv7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now().UnixMilli()
+	if ms := int64(first.Time()); ms < before || ms > after {
+		t.Fatalf("default clock frozen: generated ms=%d, current window [%d,%d]", ms, before, after)
+	}
+	time.Sleep(5 * time.Millisecond)
+	second, err := NewUUIDv7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Time() <= first.Time() {
+		t.Fatalf("default clock did not advance: %d <= %d", second.Time(), first.Time())
+	}
+}
+
 func TestUUIDv7NewAndJSON(t *testing.T) {
 	id, err := NewUUIDv7()
 	if err != nil {

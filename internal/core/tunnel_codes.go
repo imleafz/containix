@@ -48,6 +48,10 @@ const (
 	TunnelCredentialRotated          TunnelCode = "CREDENTIAL_ROTATED"
 	TunnelCredentialExpired          TunnelCode = "CREDENTIAL_EXPIRED"
 	TunnelTCPTargetDenied            TunnelCode = "TCP_TARGET_DENIED"
+	TunnelTCPConnectFailed           TunnelCode = "TCP_CONNECT_FAILED"
+	TunnelTCPConnectTimeout          TunnelCode = "TCP_CONNECT_TIMEOUT"
+	TunnelTCPUnsupported             TunnelCode = "TCP_UNSUPPORTED"
+	TunnelGoingAway                  TunnelCode = "GOING_AWAY"
 
 	// 节点文件 TLV metadata 错误码（协议 §6）。
 	TunnelFileUnsupported      TunnelCode = "FILE_UNSUPPORTED"
@@ -64,3 +68,41 @@ const (
 )
 
 func (c TunnelCode) String() string { return string(c) }
+
+// tunnelAPIMapping 固定协议 §11.1（及 §7/§8.2）中已无歧义的隧道→HTTP API 错误码映射。
+// 上下文相关映射（如 FILE_TOO_LARGE 预览与写上传、CAPABILITY_UNSUPPORTED 的 Helm tcp
+// 能力缺失）由领域服务按端点语义选择，不在此表中强行归一。
+var tunnelAPIMapping = map[TunnelCode]Code{
+	TunnelInvalidRequest:             CodeInvalidRequest,
+	TunnelUnauthenticated:            CodeUnauthenticated,
+	TunnelForbidden:                  CodeForbidden,
+	TunnelNodeRevoked:                CodeForbidden,
+	TunnelEnvironmentDeleted:         CodeForbidden,
+	TunnelAgentPolicyDenied:          CodeForbidden,
+	TunnelTCPTargetDenied:            CodeForbidden,
+	TunnelNotFound:                   CodeNotFound,
+	TunnelFileNotFound:               CodeNotFound,
+	TunnelFileIsSymlink:              CodeNotFound,
+	TunnelFileInvalidPath:            CodeValidationError,
+	TunnelPayloadTooLarge:            CodePayloadTooLarge,
+	TunnelBodyTooLarge:               CodePayloadTooLarge,
+	TunnelAgentOwnershipConflict:     CodeAgentOwnershipConflict,
+	TunnelAgentUnavailable:           CodeAgentUnavailable,
+	TunnelTooManyStreams:             CodeAgentUnavailable,
+	TunnelSlowConsumer:               CodeAgentUnavailable,
+	TunnelInternalForwardUnavailable: CodeInternalForwardUnavailable,
+	TunnelServiceUnavailable:         CodeServiceUnavailable,
+	TunnelUpstreamUnavailable:        CodeServiceUnavailable,
+	TunnelUpstreamTimeout:            CodeServiceUnavailable,
+	TunnelTCPConnectFailed:           CodeServiceUnavailable,
+	TunnelTCPConnectTimeout:          CodeServiceUnavailable,
+	TunnelTCPUnsupported:             CodeServiceUnavailable,
+	TunnelInternalError:              CodeInternalError,
+}
+
+// MappedAPICode 返回协议 §11.1 已明确的对外 HTTP API 错误码；
+// 没有无歧义对外映射的隧道控制码（如 GOING_AWAY、协议关闭码）返回 false。
+func (c TunnelCode) MappedAPICode() (Code, bool) {
+	code, ok := tunnelAPIMapping[c]
+	return code, ok
+}

@@ -30,7 +30,7 @@ var (
 	ErrRandomSource = errors.New("core: random source failed")
 )
 
-var defaultGenerator = NewGenerator(time.Now().UnixMilli, rand.Reader)
+var defaultGenerator = NewGenerator(func() int64 { return time.Now().UnixMilli() }, rand.Reader)
 
 // NewUUIDv7 生成单个单调递增的 UUIDv7；随机源失败时返回错误。
 func NewUUIDv7() (UUID, error) { return defaultGenerator.Generate() }
@@ -61,7 +61,7 @@ type Generator struct {
 // clock 返回 Unix UTC 毫秒；random 为 nil 时使用 crypto/rand.Reader。
 func NewGenerator(clock func() int64, random io.Reader) *Generator {
 	if clock == nil {
-		clock = time.Now().UnixMilli
+		clock = func() int64 { return time.Now().UnixMilli() }
 	}
 	if random == nil {
 		random = rand.Reader

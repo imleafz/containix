@@ -134,7 +134,8 @@ func TestValidateReturnTo(t *testing.T) {
 		"https://evil.example",
 		"/a\r\nSet-Cookie: x",
 		"/a\x00b",
-		"%zz",
+		"/%2F%2Fevil.example",
+		"/a%5Cb",
 	} {
 		if _, err := ValidateReturnTo(bad); !errors.Is(err, ErrUnsafePath) {
 			t.Errorf("ValidateReturnTo(%q) = %v", bad, err)

@@ -186,8 +186,6 @@ func ParseFields(raw string, allowed map[string]bool) ([]string, []FieldError) {
 	var errs []FieldError
 	out := make([]string, 0, len(parts)+1)
 	seen := make(map[string]bool, len(parts)+1)
-	out = append(out, IDField)
-	seen[IDField] = true
 	for _, p := range parts {
 		if p == "" || strings.Contains(p, ".") {
 			errs = append(errs, FieldError{Field: "fields", Code: FieldNotAllowed, Message: "nested or empty fields are not allowed"})
@@ -207,15 +205,19 @@ func ParseFields(raw string, allowed map[string]bool) ([]string, []FieldError) {
 	if len(errs) > 0 {
 		return nil, NormalizeFieldErrors(errs)
 	}
+	if !seen[IDField] {
+		out = append([]string{IDField}, out...)
+	}
 	return out, nil
 }
 
-// ParseSearchText 校验自由文本搜索参数 q（1..200 字符）。
+// ParseSearchText 校验自由文本搜索参数 q（1..200 个 Unicode 字符）。
 func ParseSearchText(q string) (string, []FieldError) {
-	if len(q) < 1 {
+	runes := utf8.RuneCountInString(q)
+	if runes < 1 {
 		return "", []FieldError{{Field: "q", Code: FieldTooShort, Message: "must not be empty"}}
 	}
-	if len(q) > MaxSearchLength {
+	if runes > MaxSearchLength {
 		return "", []FieldError{{Field: "q", Code: FieldTooLong, Message: "must be at most 200 characters"}}
 	}
 	if !utf8.ValidString(q) {

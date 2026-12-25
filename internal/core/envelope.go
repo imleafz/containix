@@ -20,6 +20,10 @@ const (
 // ErrInvalidEnvelope 表示响应外壳不满足 API 契约 §3 的字段/码值约束。
 var ErrInvalidEnvelope = errors.New("core: invalid API envelope")
 
+// fallbackRequestID 仅在 CSPRNG 失败且调用方未提供 request_id 时作为安全回退，
+// 保持 UUIDv7 格式以满足外壳校验，不作为真实请求标识。
+const fallbackRequestID = "00000000-0000-7000-8000-000000000000"
+
 // Envelope 是 /api/v1 统一响应外壳（API 契约 §3.1）。
 // 字段顺序固定；message（成功可选）与 data（无响应体/错误默认省略）使用 omitempty。
 type Envelope struct {
@@ -70,7 +74,11 @@ func NewErrorEnvelope(err error, requestID string, now Millis) Envelope {
 		code = CodeInternalError
 	}
 	if requestID == "" {
-		requestID = MustUUIDv7().String()
+		if id, err := NewUUIDv7(); err == nil {
+			requestID = id.String()
+		} else {
+			requestID = fallbackRequestID
+		}
 	}
 	if now.IsZero() {
 		now = NowMillis()
@@ -89,15 +97,31 @@ func NewErrorEnvelope(err error, requestID string, now Millis) Envelope {
 		env.Message = CodeNotFound.DefaultMessage()
 		return env
 	}
+	fields := NormalizeFieldErrors(ErrorFields(appErr))
 	data := appErr.Data
-	if vd, ok := data.(ValidationData); ok {
-		data = ValidationData{Fields: NormalizeFieldErrors(vd.Fields)}
-	}
-	if data == nil && (hasFieldsData(code) || len(appErr.Fields) > 0) {
-		data = ValidationData{Fields: NormalizeFieldErrors(appErr.Fields)}
+	_, isValidationData := data.(ValidationData)
+	_, isValidationPtr := data.(*ValidationData)
+	if data == nil && (hasFieldsData(code) || len(fields) > 0) {
+		data = ValidationData{Fields: fields}
+	} else if isValidationData || isValidationPtr {
+		data = ValidationData{Fields: fields}
 	}
 	if data != nil {
-		if raw, marshalErr := json.Marshal(data); marshalErr == nil && string(raw) != "null" {
+		raw, marshalErr := json.Marshal(data)
+		if marshalErr != nil && code == CodeValidationError {
+			// 自定义 data 序列化失败时回退到规范的 ValidationData，绝不产生缺 fields 的 422 外壳。
+			raw, marshalErr = json.Marshal(ValidationData{Fields: NormalizeFieldErrors(fields)})
+		}
+		if marshalErr == nil && string(raw) != "null" {
+			env.Data = raw
+		}
+	}
+	if code == CodeValidationError {
+		var check struct {
+			Fields []FieldError `json:"fields"`
+		}
+		if len(env.Data) == 0 || json.Unmarshal(env.Data, &check) != nil || check.Fields == nil {
+			raw, _ := json.Marshal(ValidationData{Fields: NormalizeFieldErrors(fields)})
 			env.Data = raw
 		}
 	}
@@ -138,6 +162,9 @@ func (e Envelope) Validate() error {
 			return fmt.Errorf("%w: NOT_FOUND requires uniform message and no data", ErrInvalidEnvelope)
 		}
 	}
+	if e.Code == CodeValidationError && len(e.Data) == 0 {
+		return fmt.Errorf("%w: VALIDATION_ERROR requires data.fields", ErrInvalidEnvelope)
+	}
 	if len(e.Data) > 0 && hasFieldsData(e.Code) {
 		var payload struct {
 			Fields []FieldError `json:"fields"`
@@ -151,16 +178,66 @@ func (e Envelope) Validate() error {
 		if len(payload.Fields) > MaxFieldErrors {
 			return fmt.Errorf("%w: too many field errors", ErrInvalidEnvelope)
 		}
-		for i, f := range payload.Fields {
-			if f.Field == "" || !f.Code.IsKnown() {
-				return fmt.Errorf("%w: invalid field error at %d", ErrInvalidEnvelope, i)
+		if err := validateSortedFieldErrors(payload.Fields); err != nil {
+			return err
+		}
+	}
+	return validateCodeSpecificData(e)
+}
+
+func validateSortedFieldErrors(fields []FieldError) error {
+	for i, f := range fields {
+		if f.Field == "" || !f.Code.IsKnown() {
+			return fmt.Errorf("%w: invalid field error at %d", ErrInvalidEnvelope, i)
+		}
+		if i > 0 {
+			prev := fields[i-1]
+			if prev.Field > f.Field || (prev.Field == f.Field && prev.Code > f.Code) {
+				return fmt.Errorf("%w: data.fields not stably sorted", ErrInvalidEnvelope)
 			}
-			if i > 0 {
-				prev := payload.Fields[i-1]
-				if prev.Field > f.Field || (prev.Field == f.Field && prev.Code > f.Code) {
-					return fmt.Errorf("%w: data.fields not stably sorted", ErrInvalidEnvelope)
-				}
-			}
+		}
+	}
+	return nil
+}
+
+// validateCodeSpecificData 校验 API 契约 §3.4/§3.5 固定 data 细节键与枚举。
+func validateCodeSpecificData(e Envelope) error {
+	if len(e.Data) == 0 {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(e.Data, &raw); err != nil {
+		return fmt.Errorf("%w: decode data: %v", ErrInvalidEnvelope, err)
+	}
+	switch e.Code {
+	case CodeBatchPartialFailure:
+		var detail struct {
+			Summary struct {
+				Failed int `json:"failed"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal(e.Data, &detail); err != nil || detail.Summary.Failed <= 0 {
+			return fmt.Errorf("%w: BATCH_PARTIAL_FAILURE requires data.summary.failed > 0", ErrInvalidEnvelope)
+		}
+	case CodeOperationNotAllowed:
+		var detail RestrictionData
+		if err := json.Unmarshal(e.Data, &detail); err != nil || detail.Restriction == "" {
+			return fmt.Errorf("%w: OPERATION_NOT_ALLOWED requires data.restriction", ErrInvalidEnvelope)
+		}
+	case CodeScanPolicyBlocked:
+		var detail ReasonData
+		if err := json.Unmarshal(e.Data, &detail); err != nil {
+			return fmt.Errorf("%w: invalid SCAN_POLICY_BLOCKED data", ErrInvalidEnvelope)
+		}
+		switch detail.Reason {
+		case "severity", "missing", "stale", "scan_unavailable":
+		default:
+			return fmt.Errorf("%w: invalid SCAN_POLICY_BLOCKED reason", ErrInvalidEnvelope)
+		}
+	case CodeHelmAgentModeUnsupported:
+		var detail ReasonData
+		if err := json.Unmarshal(e.Data, &detail); err != nil || detail.Reason != "agent_capability_missing" {
+			return fmt.Errorf("%w: HELM_AGENT_MODE_UNSUPPORTED requires reason=agent_capability_missing", ErrInvalidEnvelope)
 		}
 	}
 	return nil
@@ -190,6 +267,13 @@ func WriteEnvelope(w http.ResponseWriter, status int, env Envelope, headers http
 }
 
 // WriteJSON 将领域错误直接写为统一失败响应，并附带错误要求的响应头。
+// nil 接收者按 500 INTERNAL_ERROR fail-closed，不泄露内部细节。
 func (e *Error) WriteJSON(w http.ResponseWriter, requestID string, now Millis) {
-	WriteEnvelope(w, e.StatusCode(), NewErrorEnvelope(e, requestID, now), e.Headers())
+	status := CodeInternalError.HTTPStatus()
+	var headers http.Header
+	if e != nil {
+		status = e.StatusCode()
+		headers = e.Headers()
+	}
+	WriteEnvelope(w, status, NewErrorEnvelope(e, requestID, now), headers)
 }

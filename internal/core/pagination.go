@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,8 @@ const (
 	DefaultCursorTTL = 15 * time.Minute
 	// CursorTokenVersion 是不透明游标令牌载荷的版本前缀。
 	CursorTokenVersion = 1
+	// CursorSignatureBytes 是 HMAC-SHA256 游标签名的固定字节数。
+	CursorSignatureBytes = 32
 )
 
 // ErrInvalidCursor 表示游标格式非法、篡改、过期或绑定不匹配；映射为 400 INVALID_CURSOR。
@@ -89,36 +92,71 @@ func NewCursorPagination(limit int, nextCursor string) CursorPagination {
 	return out
 }
 
+// parseStrictInt 严格解析十进制整数：仅允许可选前导 '-'、无 '+'、无前导零、
+// 无空白与尾随字符；整数溢出返回 overflow=true，归类为 out_of_range。
+func parseStrictInt(raw string) (v int, overflow, valid bool) {
+	if raw == "" {
+		return 0, false, false
+	}
+	start := 0
+	if raw[0] == '-' {
+		start = 1
+	}
+	if start == len(raw) || raw == "-0" || (len(raw) > start+1 && raw[start] == '0') {
+		return 0, false, false
+	}
+	for i := start; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false, false
+		}
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, true, true
+		}
+		return 0, false, false
+	}
+	if n > math.MaxInt || n < math.MinInt {
+		return 0, true, true
+	}
+	return int(n), false, true
+}
+
 // ParseLimit 解析 limit 查询参数（空字符串表示使用默认值）。
 func ParseLimit(raw string) (int, []FieldError) {
 	if raw == "" {
 		return DefaultLimit, nil
 	}
-	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0, []FieldError{{Field: "limit", Code: FieldInvalidFormat, Message: "must be an integer"}}
-	}
-	if v < MinLimit || v > MaxLimit {
+	v, overflow, valid := parseStrictInt(raw)
+	if overflow || (valid && (v < MinLimit || v > MaxLimit)) {
 		return 0, []FieldError{{Field: "limit", Code: FieldOutOfRange, Message: "must be between 1 and 200"}}
+	}
+	if !valid {
+		return 0, []FieldError{{Field: "limit", Code: FieldInvalidFormat, Message: "must be an integer"}}
 	}
 	return v, nil
 }
 
 // ParseOffsetPage 解析并校验 limit/offset 查询参数，包含 offset+limit<=10000 约束。
+// 使用减法比较避免 offset+limit 溢出绕过上界；所有越界（含溢出）归类为 offset/out_of_range。
 func ParseOffsetPage(limitRaw, offsetRaw string) (OffsetPageRequest, []FieldError) {
 	limit, errs := ParseLimit(limitRaw)
 	offset := 0
 	if offsetRaw != "" {
-		v, err := strconv.Atoi(offsetRaw)
-		if err != nil {
+		v, overflow, valid := parseStrictInt(offsetRaw)
+		switch {
+		case overflow:
+			errs = append(errs, FieldError{Field: "offset", Code: FieldOutOfRange, Message: "offset out of range"})
+		case !valid:
 			errs = append(errs, FieldError{Field: "offset", Code: FieldInvalidFormat, Message: "must be an integer"})
-		} else if v < 0 {
-			errs = append(errs, FieldError{Field: "offset", Code: FieldOutOfRange, Message: "must be >= 0"})
-		} else {
+		case v < 0 || v > MaxOffset:
+			errs = append(errs, FieldError{Field: "offset", Code: FieldOutOfRange, Message: "must be between 0 and 10000"})
+		default:
 			offset = v
 		}
 	}
-	if len(errs) == 0 && offset+limit > MaxOffsetPlusLimit {
+	if len(errs) == 0 && offset > MaxOffsetPlusLimit-limit {
 		errs = append(errs, FieldError{Field: "offset", Code: FieldOutOfRange, Message: "offset + limit must be <= 10000"})
 	}
 	return OffsetPageRequest{Limit: limit, Offset: offset}, NormalizeFieldErrors(errs)
@@ -137,7 +175,7 @@ func ValidateCursorFormat(token string) error {
 			return fmt.Errorf("%w: invalid base64url character", ErrInvalidCursor)
 		}
 	}
-	if _, err := base64.RawURLEncoding.DecodeString(token); err != nil {
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(token); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidCursor, err)
 	}
 	return nil
@@ -182,11 +220,11 @@ func (b CursorBinding) Digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// EncodeCursorToken 将载荷与签名编码为不透明 base64url 字符串（1..512 字符）。
-// 签名算法与绑定校验由 CursorSigner 实现；本函数只负责线级令牌编码。
+// EncodeCursorToken 将载荷与 HMAC-SHA256 签名编码为不透明 base64url 字符串（1..512 字符）。
+// 签名算法与绑定校验由 CursorSigner 实现；本函数只负责线级令牌编码与签名长度校验。
 func EncodeCursorToken(payload []byte, signature []byte) (string, error) {
-	if len(payload) == 0 || len(signature) == 0 {
-		return "", fmt.Errorf("%w: empty payload or signature", ErrInvalidCursor)
+	if len(payload) == 0 || len(signature) != CursorSignatureBytes {
+		return "", fmt.Errorf("%w: invalid payload or HMAC-SHA256 signature length", ErrInvalidCursor)
 	}
 	raw := make([]byte, 0, 2+len(payload)+len(signature))
 	raw = append(raw, CursorTokenVersion, 0)
@@ -199,21 +237,18 @@ func EncodeCursorToken(payload []byte, signature []byte) (string, error) {
 	return token, nil
 }
 
-// DecodeCursorToken 解码不透明令牌为版本、载荷与签名，并进行格式/长度校验。
+// DecodeCursorToken 严格解码不透明令牌为版本、载荷与签名，并进行格式/长度校验。
 func DecodeCursorToken(token string) (version byte, payload, signature []byte, err error) {
 	if err = ValidateCursorFormat(token); err != nil {
 		return 0, nil, nil, err
 	}
-	raw, decErr := base64.RawURLEncoding.DecodeString(token)
-	if decErr != nil || len(raw) < 4 || raw[0] != CursorTokenVersion || raw[1] != 0 {
-		return 0, nil, nil, fmt.Errorf("%w: malformed token", ErrInvalidCursor)
+	raw, decErr := base64.RawURLEncoding.Strict().DecodeString(token)
+	if decErr != nil || len(raw) < 2+1+CursorSignatureBytes || raw[0] != CursorTokenVersion || raw[1] != 0 {
+		return 0, nil, nil, fmt.Errorf("%w: malformed or truncated token", ErrInvalidCursor)
 	}
 	// 签名固定为 32 字节（HMAC-SHA256），从末尾切分以允许载荷 JSON 中的任意字节。
-	if len(raw) < 2+1+32 {
-		return 0, nil, nil, fmt.Errorf("%w: truncated token", ErrInvalidCursor)
-	}
-	payload = raw[2 : len(raw)-32]
-	signature = raw[len(raw)-32:]
+	payload = raw[2 : len(raw)-CursorSignatureBytes]
+	signature = raw[len(raw)-CursorSignatureBytes:]
 	if len(payload) == 0 {
 		return 0, nil, nil, fmt.Errorf("%w: empty payload", ErrInvalidCursor)
 	}

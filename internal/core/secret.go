@@ -14,9 +14,15 @@ const RedactedPlaceholder = "[REDACTED]"
 // Secret 包装不得泄露的明文秘密（口令、令牌、加密密钥材料等）。
 // 所有常见输出面（fmt/slog/json/log）均输出 [REDACTED]；
 // 仅在显式调用 Value/Bytes 时取得明文，使用完毕应调用 Clear 清零。
+//
+// 复制语义：Secret 是值类型，直接赋值（s2 := s1）会共享内部字节缓冲，
+// 对任一副本调用 Clear 将清零共享缓冲；如需互不影响的独立秘密，请使用 Clone。
 type Secret struct {
 	value []byte
 }
+
+// Clone 返回拥有独立底层缓冲的秘密副本，可与原 Secret 分别 Clear。
+func (s Secret) Clone() Secret { return SecretFromBytes(s.value) }
 
 // NewSecret 从字符串构造 Secret（内部复制一份，避免调用方后续修改）。
 func NewSecret(s string) Secret {
@@ -95,7 +101,7 @@ func (s Secret) MarshalJSON() ([]byte, error) { return json.Marshal(RedactedPlac
 // MarshalText 实现 encoding.TextMarshaler，防止 encoding.Text/CSV 等编码泄露。
 func (s Secret) MarshalText() ([]byte, error) { return []byte(RedactedPlaceholder), nil }
 
-// UnmarshalJSON 接受 JSON 字符串或 null；解码结果仍为 Secret 输出面脱敏。
+// UnmarshalJSON 接受 JSON 字符串或 null；覆盖前先清零旧秘密，输出面仍脱敏。
 func (s *Secret) UnmarshalJSON(data []byte) error {
 	if string(data) == "null" {
 		s.Clear()
@@ -105,12 +111,14 @@ func (s *Secret) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
+	s.Clear()
 	*s = NewSecret(v)
 	return nil
 }
 
-// UnmarshalText 实现 encoding.TextUnmarshaler。
+// UnmarshalText 实现 encoding.TextUnmarshaler，覆盖前先清零旧秘密。
 func (s *Secret) UnmarshalText(text []byte) error {
+	s.Clear()
 	*s = SecretFromBytes(text)
 	return nil
 }

@@ -24,6 +24,17 @@ var (
 	storageKeyPattern = regexp.MustCompile(`^([a-z0-9_-]+)/([0-9a-f-]{36})\.([a-z0-9]+)$`)
 )
 
+// hasForbiddenPathChars 拒绝 NUL、ASCII 控制字符与反斜杠。
+func hasForbiddenPathChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0 || c < 0x20 || c == 0x7f || c == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
 // CleanRelativePath 严格校验并规范化相对于受控根目录的 POSIX 路径。
 //
 // 拒绝：空路径、绝对路径、反斜杠、NUL/ASCII 控制字符、'.'/'..' 段、
@@ -34,14 +45,8 @@ func CleanRelativePath(input string) (string, error) {
 	if input == "" || len(input) > MaxRelativePathBytes {
 		return "", fmt.Errorf("%w: empty or oversized path", ErrUnsafePath)
 	}
-	if strings.HasPrefix(input, "/") || strings.Contains(input, `\`) {
-		return "", fmt.Errorf("%w: absolute path or backslash", ErrUnsafePath)
-	}
-	for i := 0; i < len(input); i++ {
-		c := input[i]
-		if c == 0 || c < 0x20 || c == 0x7f {
-			return "", fmt.Errorf("%w: NUL or control character", ErrUnsafePath)
-		}
+	if strings.HasPrefix(input, "/") || hasForbiddenPathChars(input) {
+		return "", fmt.Errorf("%w: absolute path, backslash or control character", ErrUnsafePath)
 	}
 	for _, seg := range strings.Split(input, "/") {
 		if seg == "" || seg == "." || seg == ".." {
@@ -63,11 +68,8 @@ func ValidateRootPath(root string) error {
 	if !filepath.IsAbs(root) {
 		return fmt.Errorf("%w: root must be absolute", ErrUnsafePath)
 	}
-	for i := 0; i < len(root); i++ {
-		c := root[i]
-		if c == 0 || c < 0x20 || c == 0x7f || c == '\\' {
-			return fmt.Errorf("%w: root contains forbidden character", ErrUnsafePath)
-		}
+	if hasForbiddenPathChars(root) {
+		return fmt.Errorf("%w: root contains forbidden character", ErrUnsafePath)
 	}
 	if filepath.Clean(root) != root {
 		return fmt.Errorf("%w: root is not canonical", ErrUnsafePath)
@@ -76,22 +78,24 @@ func ValidateRootPath(root string) error {
 }
 
 // ContainedInRoot 以词法方式判断 candidate 是否位于 root 内。
-// 使用完整路径分隔符边界比较，避免 /root 与 /root2 之类前缀混淆；
+// 内部先校验 root 为规范绝对路径、candidate 为规范路径且均无 NUL/控制字符/反斜杠，
+// 再使用完整路径分隔符边界比较，避免 /root 与 /root2 之类前缀混淆及非规范路径绕过；
 // 不解析符号链接，不得单独作为安全边界。
 func ContainedInRoot(root, candidate string) bool {
-	if root == "" || candidate == "" {
+	if root == "" || candidate == "" ||
+		ValidateRootPath(root) != nil ||
+		hasForbiddenPathChars(candidate) ||
+		filepath.Clean(candidate) != candidate {
 		return false
 	}
-	cleanRoot := filepath.Clean(root)
-	cleanCandidate := filepath.Clean(candidate)
-	if cleanCandidate == cleanRoot {
+	if candidate == root {
 		return true
 	}
-	prefix := cleanRoot
+	prefix := root
 	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
 		prefix += string(filepath.Separator)
 	}
-	return strings.HasPrefix(cleanCandidate, prefix)
+	return strings.HasPrefix(candidate, prefix)
 }
 
 // ResolveWithinRoot 校验相对路径并安全拼接到根目录，返回绝对路径。
@@ -111,29 +115,42 @@ func ResolveWithinRoot(root, rel string) (string, error) {
 	return full, nil
 }
 
-// ValidateReturnTo 校验登录跳转与 OIDC/SAML return_to：
-// URL 解码一次后必须是单前导 '/' 的同源相对路径，拒绝 '//host'、'/\'、
-// 反斜杠、控制字符与绝对 URI（安全基线 §2.3）。
-func ValidateReturnTo(raw string) (string, error) {
-	decoded, err := url.QueryUnescape(raw)
-	if err != nil {
-		return "", fmt.Errorf("%w: invalid return_to encoding", ErrUnsafePath)
-	}
-	if !strings.HasPrefix(decoded, "/") || strings.HasPrefix(decoded, "//") ||
+// ValidateReturnTo 校验登录跳转与 OIDC/SAML return_to（安全基线 §2.3）。
+//
+// 入参契约：只接受**已解码一次**的值（如 url.Values.Get / r.FormValue 的结果），
+// 不做任何再次解码，字面 '+' 保持不变；若持有仍在百分号编码中的原始值，
+// 先调用 ValidateEncodedReturnTo，不得混用两者。
+// 要求单前导 '/' 的同源相对路径，拒绝 '//host'、'/\'、反斜杠、控制字符、绝对 URI，
+// 以及会二次解码出分隔符/控制字符的 '%xx' 序列（如 %2F/%5C/%00）。
+func ValidateReturnTo(decoded string) (string, error) {
+	if decoded == "" || !strings.HasPrefix(decoded, "/") || strings.HasPrefix(decoded, "//") ||
 		strings.HasPrefix(decoded, "/\\") || strings.Contains(decoded, `\`) {
 		return "", fmt.Errorf("%w: unsafe return_to", ErrUnsafePath)
 	}
-	for i := 0; i < len(decoded); i++ {
-		c := decoded[i]
-		if c == 0 || c < 0x20 || c == 0x7f {
-			return "", fmt.Errorf("%w: control character in return_to", ErrUnsafePath)
+	if hasForbiddenPathChars(decoded) {
+		return "", fmt.Errorf("%w: control character in return_to", ErrUnsafePath)
+	}
+	lower := strings.ToLower(decoded)
+	for _, seq := range []string{"%2f", "%5c", "%00", "%0a", "%0d"} {
+		if strings.Contains(lower, seq) {
+			return "", fmt.Errorf("%w: double-encoded delimiter in return_to", ErrUnsafePath)
 		}
 	}
 	return decoded, nil
 }
 
+// ValidateEncodedReturnTo 校验仍为百分号编码的 return_to：
+// 用 url.PathUnescape 解码一次（不把字面 '+' 改写为空格），再交给 ValidateReturnTo。
+func ValidateEncodedReturnTo(encoded string) (string, error) {
+	decoded, err := url.PathUnescape(encoded)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid return_to encoding", ErrUnsafePath)
+	}
+	return ValidateReturnTo(decoded)
+}
+
 // LoginRedirectPath 构造带安全 return_to 参数的登录跳转路径。
-// 校验失败时回退到 "/"（不泄露用户输入）。
+// 入参为已解码一次的路径（同 ValidateReturnTo）；校验失败回退到 "/" 不泄露用户输入。
 func LoginRedirectPath(returnTo string) string {
 	safe, err := ValidateReturnTo(returnTo)
 	if err != nil || safe == "" {

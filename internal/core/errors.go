@@ -91,9 +91,10 @@ func New(code Code, opts ...Option) *Error {
 		e.Fields = []FieldError{}
 	}
 	if code == CodeNotFound {
-		// 404 防枚举：统一 message、无 data。
+		// 404 防枚举：统一 message、无 data、无 fields。
 		e.Message = CodeNotFound.DefaultMessage()
 		e.Data = nil
+		e.Fields = nil
 	}
 	return e
 }
@@ -142,10 +143,10 @@ func (e *Error) Is(target error) bool {
 	}
 }
 
-// StatusCode 返回 HTTP 状态码。
+// StatusCode 返回 HTTP 状态码；nil 接收者按 500 INTERNAL_ERROR fail-closed。
 func (e *Error) StatusCode() int {
 	if e == nil {
-		return http.StatusOK
+		return CodeInternalError.HTTPStatus()
 	}
 	return e.Code.HTTPStatus()
 }
@@ -186,16 +187,17 @@ func NormalizeFieldErrors(fields []FieldError) []FieldError {
 	return out
 }
 
-// AsError 从错误链中取出 *Error；非领域错误返回 false。
+// AsError 从错误链中取出非 nil 的 *Error；非领域错误或 typed-nil *Error 返回 false。
 func AsError(err error) (*Error, bool) {
 	var appErr *Error
-	if errors.As(err, &appErr) {
+	if errors.As(err, &appErr) && appErr != nil {
 		return appErr, true
 	}
 	return nil, false
 }
 
-// CodeOf 返回错误链中的稳定错误码；nil 返回 CodeOK，非领域错误返回 CodeInternalError。
+// CodeOf 返回错误链中的稳定错误码；nil 返回 CodeOK，
+// typed-nil *Error 与非领域错误返回 CodeInternalError。
 func CodeOf(err error) Code {
 	if err == nil {
 		return CodeOK
@@ -209,10 +211,31 @@ func CodeOf(err error) Code {
 // HTTPStatusOf 返回错误链对应的 HTTP 状态码。
 func HTTPStatusOf(err error) int { return CodeOf(err).HTTPStatus() }
 
-// FieldErrorsOf 返回错误链中的字段错误（非校验错误返回 nil）。
+// ErrorFields 统一提取并归一化字段错误来源（Error.Fields 与 ValidationData.Fields），
+// 保证 API 外壳与 HTML 片段渲染得到完全一致的字段集合与顺序。
+func ErrorFields(e *Error) []FieldError {
+	if e == nil {
+		return nil
+	}
+	fields := append([]FieldError(nil), e.Fields...)
+	switch d := e.Data.(type) {
+	case ValidationData:
+		fields = append(fields, d.Fields...)
+	case *ValidationData:
+		if d != nil {
+			fields = append(fields, d.Fields...)
+		}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	return NormalizeFieldErrors(fields)
+}
+
+// FieldErrorsOf 返回错误链中的字段错误（非校验错误或 404 返回 nil）。
 func FieldErrorsOf(err error) []FieldError {
 	if appErr, ok := AsError(err); ok && appErr.Code == CodeValidationError {
-		return NormalizeFieldErrors(appErr.Fields)
+		return ErrorFields(appErr)
 	}
 	return nil
 }
