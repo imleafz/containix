@@ -276,7 +276,7 @@
 | 响应类型 | 头与值 |
 | --- | --- |
 | 所有响应 | `X-Content-Type-Options: nosniff`；`X-Frame-Options: DENY`；`Referrer-Policy: strict-origin-when-cross-origin`；`Permissions-Policy: accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=(), xr-spatial-tracking=()`；`Cross-Origin-Opener-Policy: same-origin`；`Cross-Origin-Resource-Policy: same-origin`；`X-XSS-Protection: 0`；不输出 `Server`/`X-Powered-By`/框架版本 |
-| HTML 页面 | `Content-Security-Policy: default-src 'none'; script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; style-src 'self' 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'none'`（每响应随机 nonce；禁止 `unsafe-inline`/`unsafe-eval`、内联事件处理器与所有 `style="..."` 内联样式属性；主题/品牌 CSS 变量只能经 nonce 保护的 `<style>` 块或本地样式类注入；htmx 4/templ 与本地静态资源按 #34/#46 约束适配） |
+| HTML 页面 | `Content-Security-Policy: default-src 'none'; script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; style-src 'self' 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'none'`（每响应随机 nonce；禁止 `unsafe-inline`/`unsafe-eval`、内联事件处理器与所有 `style="..."` 内联样式属性；主题/品牌 CSS 变量只能经 nonce 保护的 `<style>` 块或本地样式类注入；htmx 4/templ 与本地静态资源适配见 [Web UI 工程规范](./web-ui-conventions.md) 与 [ADR 0020](../adr/0020-web-ui-engineering-conventions.md)，由 #46/#150 实现与验收） |
 | 非 HTML 响应（JSON/SSE/文件/错误） | `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`；`Content-Type` 显式且 HTML 带 `charset=utf-8` |
 | HTTPS 请求（可信代理判定为 https） | `Strict-Transport-Security: max-age=31536000; includeSubDomains`（默认不提交 preload；HTTP 明文不发送） |
 | 敏感响应（登录/登出/MFA/会话/设置/API/上传/导出/错误） | `Cache-Control: no-store`（`no-cache` 不等于不存储）；登出/会话吊销加 `Clear-Site-Data: "cache", "cookies", "storage"` |
@@ -336,7 +336,7 @@
 | 授权/访问面 | 平台/团队双通道黄金矩阵；`environment_tags` 仅批量选择器不参与运行时；范围级别与目录动作命名空间隔离（级别不授予动作、可授予 manage 级别）；平台内置角色全局范围/自定义平台角色需显式 user grant；环境设置/授权页读取要求 manage 级别；对象列表不额外隐藏且对象操作须动作+范围+对象规则；批量对象权限失败整批 404；403/404 防枚举；模块关闭认证前 404；访问面作用域参数与同源 | #43/#57/#58/#60 |
 | break-glass | 仅平台管理员会话可用；原因/秒数校验；缺失/非法/过期 403 `ELEVATION_REQUIRED`；不绕过环境策略/模块；每次审计 | #142/#60 |
 | SSRF/上传/路径 | 全球单播白名单 + 显式禁止表（含 `::/96`、`2002::/16`、`2001::/32`、`192.88.99.0/24`）；`allow_private_target=1` 仍拒元数据/链路本地/保留地址；DNS 重绑定固定 IP；重定向/代理禁用；图像类型/像素/动画/重编码；`openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS)`/逐级 `openat+O_NOFOLLOW` 消除 TOCTOU；64 MiB 限额 | #69/#121/#122/#124 |
-| 头/CSP/缓存/CORS/脱敏 | 安全头与 CSP nonce/禁止内联脚本与样式属性（`style-src-attr 'none'`）；`no-store`/ETag/immutable；无 CORS 头；日志/错误/审计脱敏字段表；日志注入换行处理；脱敏措辞按 #66 | #42/#43/#150 |
+| 头/CSP/缓存/CORS/脱敏 | 安全头与 CSP nonce/禁止内联脚本与样式属性（`style-src-attr 'none'`）；`no-store`/ETag/immutable；无 CORS 头；日志/错误/审计脱敏字段表；日志注入换行处理；脱敏措辞按 #66；Web 端零 CSP violation、CodeMirror `cspNonce` 与 xterm 严格 CSP 准入（或降级）按 [Web UI 工程规范](./web-ui-conventions.md) 5.4/9 验证 | #42/#43/#150 |
 | 限流 | 两阶段（预认证 IP 兜底+公开认证端点有界账号预提取→认证后主体档）；畸形/非 UTF-8/超长标识不建账号桶且仍耗 IP；各档位 429 + `Retry-After`、认证双维度、豁免路径、本地作用域与 fail-open | #54 |
 
 ## 12. 来源

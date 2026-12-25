@@ -16,7 +16,7 @@ Web 界面采用服务端渲染，但产品包含 API Key 与自动化能力；�
 
 ## 后果
 
-handler 必须保持薄层；两个入口的路由元数据都需声明权限。
+handler 必须保持薄层；两个入口的路由元数据都需声明权限（templ 分层与组件契约见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](./0020-web-ui-engineering-conventions.md)）。
 
 ## 来源
 

@@ -10,7 +10,7 @@
 
 ## 决策
 
-- 可续传事件流固定为 `/api/v1/events/stream`（JSON 事件与 HTML 片段流共用游标与 `id:` 语义，片段格式由 #34/#45 定稿）。容器/Pod 日志、exec、Docker 事件等实时数据面流不复用 outbox 游标，断线不补发。
+- 可续传事件流固定为 `/api/v1/events/stream`（JSON 事件与 HTML 片段流共用游标与 `id:` 语义；HTML 片段表示、帧格式与 `reset` 前端呈现见 [Web UI 工程规范](../specs/web-ui-conventions.md) 3.6 与 [ADR 0020](./0020-web-ui-engineering-conventions.md)，草案待评审，由 #45 落地）。容器/Pod 日志、exec、Docker 事件等实时数据面流不复用 outbox 游标，断线不补发。
 - 游标对客户端不透明，当前编码为 outbox 全局 `seq` 的十进制文本；每个数据事件设置 SSE `id:` 为该游标；`reset` 事件同样携带新基线游标。
 - 游标来源优先级：非空 `Last-Event-ID` 请求头 > `?cursor=` 查询参数 > 无游标（从当前头尾随，不重放历史）；格式非法返回 400。
 - 续传以 outbox 裁剪水位 `pruned_through_seq` 判定：游标低于水位先发 `event: reset`（`reason=cursor_expired`，含 `oldest_retained` 与 `latest`），再以当前头为新基线继续；游标高于最新序号发 `reset`（`reason=cursor_ahead`）并以 `latest` 为基线；合法游标补发 `seq > cursor` 的授权事件后无缝切入实时尾随，按最后已发 `seq` 去重。

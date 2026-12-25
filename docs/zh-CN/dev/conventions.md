@@ -17,6 +17,8 @@
 - 多区域更新优先 `<hx-partial>` 或 `HX-Trigger`；仅在需要保留 DOM 状态时使用 morph。
 - JS 仅用于少量交互岛；资源本地构建并内嵌，运行时不得访问 CDN。
 
+细则（显式继承白名单、morph 边界、422 与 SSE 片段、templ 分层/Props、交互岛封闭清单与生命周期、资源内容哈希/嵌入/缓存、主题/白标注入边界、i18n 文案与缺键检查、WCAG 2.2 AA 与浏览器矩阵）见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](../adr/0020-web-ui-engineering-conventions.md)（草案，待评审）。
+
 ## 临时文件
 
 日志、截图、一次性脚本与下载产物放 `.tmp/`。`.openchamber/`、`.playwright*`、`.worktrees/`、`.mise/` 属于本机工具目录，永不入库。

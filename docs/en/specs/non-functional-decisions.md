@@ -93,7 +93,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 
 ### 3.5 NF-05 SSE Cursor and Reconnect Replay
 
-- The resumable event stream is `/api/v1/events/stream` (JSON events and HTML fragment streams share cursor and `id:` semantics; fragment details are finalized by #34/#45). Data-plane streams such as container/Pod logs, exec and Docker events are live streams and do not reuse the outbox cursor; reconnect does not replay lost bytes.
+- The resumable event stream is `/api/v1/events/stream` (JSON events and HTML fragment streams share cursor and `id:` semantics; the HTML fragment representation, framing and `reset` frontend presentation are in [Web UI Engineering Conventions](./web-ui-conventions.md) 3.6 and ADR 0020, draft pending review, implemented by #45/#47/#151). Data-plane streams such as container/Pod logs, exec and Docker events are live streams and do not reuse the outbox cursor; reconnect does not replay lost bytes.
 - The cursor is an opaque string to clients; it is currently encoded as the decimal outbox global `seq`; every data event must set the SSE `id:` to that cursor.
 - Cursor source precedence when connecting: non-empty `Last-Event-ID` header > `?cursor=` query parameter > no cursor (start at the current outbox head without replaying history); malformed values return 400.
 - Resume decisions use the `pruned_through_seq` watermark:
@@ -193,7 +193,7 @@ Minimum acceptance assertions per NF:
   - The error envelope, error-code set and pagination/concurrency/idempotency conventions are documented as a draft by #33 (pending review): see the [API Contract](./api-contract.md) and [ADR 0019](../adr/0019-api-contract-and-route-conventions.md), implemented by #39/#43/#62; config naming consolidation and `.env.example` (#36/#38). (Authentication, authorization and security baseline drafted by #32 (pending review): see the [Security Baseline](./security-baseline.md) and ADR 0016–0018.)
   - Audit signing-key configuration, keyring/rotation interface and CryptoSuite seam (#37/#41); audit verification range parameters and implementation (#66, finalized within the #33 contract).
   - Internal forwarding token header is fixed by #33 as `X-Containix-Internal-Token`; internal forwarding route list and streaming proxy details (#35/#78); Agent tunnel transport protocol details (#35).
-  - SSE fragment stream format, front-end presentation of `reset` and test fixtures (#34/#45/#47/#151).
+  - SSE HTML fragment stream format, front-end presentation of `reset` and test fixtures were drafted by #34 ([Web UI Engineering Conventions](./web-ui-conventions.md) 3.6, ADR 0020, pending review); implementation/tests land via #45/#47/#151.
 - Risks:
   - Multi-replica rate limiting is not globally exact: effective quota scales with replica count and has time-window skew.
   - Lease/TTL failover has a worst-case window of about one TTL (30s/60s); brief duplicate execution is possible during partitions and is contained by fencing and idempotency.

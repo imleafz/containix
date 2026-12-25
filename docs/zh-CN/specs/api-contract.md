@@ -269,7 +269,7 @@
 
 ## 6. 页面/htmx 片段响应约定
 
-依据 htmx 4.0.2 官方文档与源码验证（记录于第 11 节），页面/片段与 JSON API 共享 service 与授权，但响应约定不同：
+依据 htmx 4.0.2 官方文档与源码验证（记录于第 11 节），页面/片段与 JSON API 共享 service 与授权，但响应约定不同。页面/片段 URL、templ 分层、资源、主题/i18n/无障碍与 SSE HTML 片段表示细节见 [Web UI 工程规范](./web-ui-conventions.md) 与 [ADR 0020](../adr/0020-web-ui-engineering-conventions.md)（草案，待评审）；本节总则不变：
 
 ### 6.1 检测与基本响应
 

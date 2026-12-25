@@ -16,7 +16,7 @@
 
 ## 后果
 
-开发者需遵循 templ 与 htmx 4 约定，尤其是显式属性继承与片段响应。
+开发者需遵循 templ 与 htmx 4 约定，尤其是显式属性继承与片段响应（Web UI 约定见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](./0020-web-ui-engineering-conventions.md)）。
 
 ## 来源
 

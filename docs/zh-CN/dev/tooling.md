@@ -11,6 +11,10 @@
 | htmx 4 | https://four.htmx.org/docs | 4.0.2 |
 | templ | https://templ.guide | 0.3.1118 |
 | Tailwind CSS | https://tailwindcss.com/docs | 4.3.5 |
+| esbuild | https://esbuild.github.io/api/ | 0.28.2 |
+| CodeMirror | https://codemirror.net/docs/ | 6.0.2 |
+| xterm.js | https://xtermjs.org/ | 6.0.0 |
+| WCAG | https://www.w3.org/TR/WCAG22/ | 2.2（AA 目标） |
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | 见下文锁定版本 |
@@ -34,5 +38,7 @@
 mise 在 GitHub Actions 的官方用法（`jdx/mise-action` 与按 `mise.lock` 键控下载缓存）见 https://mise.jdx.dev/continuous-integration.html。govulncheck 版本见 https://github.com/golang/vuln/releases/tag/v1.1.4。
 
 本机若存在个人全局 mise 配置并引入额外工具，可在 `mise install --locked` 前设置 `MISE_IGNORED_CONFIG_PATHS="$HOME/.config/mise"`；CI runner 没有该配置。
+
+Tailwind CSS 4 的官方浏览器兼容基线（Chrome 111、Safari 16.4、Firefox 128）见 https://tailwindcss.com/docs/compatibility；htmx/templ/Tailwind/esbuild 的已验证行为、CSP 约束与浏览器矩阵见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](../adr/0020-web-ui-engineering-conventions.md)（草案，待评审）。
 
 当前环境无法使用 Context7，因此编码前仍须以上述官方来源核对库的 API 细节。

@@ -269,7 +269,7 @@ An endpoint declares exactly one mode in its OpenAPI parameters; supporting both
 
 ## 6. Page/htmx Fragment Response Conventions
 
-Based on htmx 4.0.2 official documentation and source verification (recorded in Section 11), page/fragment responses share services and authorization with the JSON API but use different response conventions:
+Based on htmx 4.0.2 official documentation and source verification (recorded in Section 11), page/fragment responses share services and authorization with the JSON API but use different response conventions. Page/fragment URLs, templ layering, assets, theme/i18n/accessibility and the SSE HTML fragment representation are detailed in the [Web UI Engineering Conventions](./web-ui-conventions.md) and [ADR 0020](../adr/0020-web-ui-engineering-conventions.md) (draft, pending review); the general rules in this section are unchanged:
 
 ### 6.1 Detection and Basic Responses
 

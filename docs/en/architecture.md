@@ -19,6 +19,8 @@ Web pages and the API call the same service layer. HTML/fragment/API/machine rou
 
 JSON API versioning, response envelope, error codes, pagination/filtering, idempotency/concurrency/batch, OpenAPI 3.2.1 generation and validation gate, route metadata and htmx 4 response conventions are in the [API Contract, Error Model and Route Conventions](./specs/api-contract.md) and [ADR 0019](./adr/0019-api-contract-and-route-conventions.md) (draft, pending review); the contract is generated from Go source/route descriptors into `docs/openapi/openapi-v1.json` and compared against the implementation in CI.
 
+Web pages are rendered by a layered templ component library (primitive/layout/feature/page); pages and htmx fragments share services, authorization and error translation. HTML/fragment responses follow explicit attribute inheritance, `HX-Request-Type`, `hx-status:422` error fragments, `<hx-partial>`/`HX-Trigger` and the SSE fragment stream; JS is limited to a closed list of interaction islands, and static assets are built by esbuild/Tailwind into content-hashed files embedded via `go:embed` (no CDN). Theme/white-label tokens, locale, copy, accessibility and browser matrix are in the [Web UI Engineering Conventions](./specs/web-ui-conventions.md) and [ADR 0020](./adr/0020-web-ui-engineering-conventions.md) (draft, pending review).
+
 ## State and HA
 
 Multi-replica behavior is decided in the [Non-Functional Capability Decision Table](./specs/non-functional-decisions.md) and ADR 0006–0015:

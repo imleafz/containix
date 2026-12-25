@@ -19,6 +19,8 @@
 
 JSON API 的版本化、响应外壳、错误码、分页/过滤、幂等/并发/批量、OpenAPI 3.2.1 生成与校验门禁、路由元数据与 htmx 4 响应约定见[API 契约、错误模型与路由约定](./specs/api-contract.md)与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）；契约以 Go 源码/路由描述符为事实源生成 `docs/openapi/openapi-v1.json` 并在 CI 比对实现与契约。
 
+Web 页面由 templ 组件库（primitive/layout/feature/page）渲染，页面与 htmx 片段共用 service/授权与错误翻译；HTML/片段响应遵循显式属性继承、`HX-Request-Type`、`hx-status:422` 错误片段、`<hx-partial>`/`HX-Trigger` 与 SSE 片段流约定，JS 仅用于封闭清单的交互岛，静态资源由 esbuild/Tailwind 构建为内容哈希并经 `go:embed` 内嵌（无 CDN）；主题/白标 token、locale、文案与无障碍/浏览器矩阵见[Web UI 工程规范](./specs/web-ui-conventions.md)与 [ADR 0020](./adr/0020-web-ui-engineering-conventions.md)（草案，待评审）。
+
 ## 状态与 HA
 
 多副本行为按[非功能能力决策表](./specs/non-functional-decisions.md)与 ADR 0006–0015 决定：

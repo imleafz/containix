@@ -26,4 +26,6 @@ Containix 通过单一控制面统一管理 Docker Standalone、Docker Swarm 与
 
 API 版本化、响应外壳、错误模型与错误码、分页/过滤/字段选择、幂等/并发/批量、htmx 4 片段响应约定、OpenAPI 3.2.1 生成与校验门禁、路由注册表元数据与页面/API 共用 service 边界见[API 契约、错误模型与路由约定](./specs/api-contract.md)（草案，待评审）与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)。
 
+Web UI 工程规范（草案，待评审）固定页面/片段路由与无 locale 前缀、htmx 4 显式继承/422/片段/SSE 片段流、templ 分层与 handler 薄层、JS 交互岛与严格 CSP、内容哈希静态资源、主题/白标注入边界、i18n 文案与缺键检查、无障碍与浏览器支持矩阵，见[Web UI 工程规范](./specs/web-ui-conventions.md)与 [ADR 0020](./adr/0020-web-ui-engineering-conventions.md)。
+
 v1.0.0 之前不承诺数据库迁移；发布文档会明确说明。
