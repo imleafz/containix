@@ -48,18 +48,19 @@
 
 | 触发 | `session_generation` | 现有会话 | 当前浏览器 |
 | --- | --- | --- | --- |
-| 用户自助改密 | +1 | 全部吊销（`password_changed`） | 重新签发新代际会话 |
-| 管理员重置密码 | +1 | 全部吊销（`admin_reset`） | 不签发，需重新登录 |
+| 用户自助改密 | +1 | 全部吊销（`password_changed`） | 清除 Cookie，需重新登录（不签发新会话） |
+| 管理员重置密码 | +1 | 全部吊销（`admin_reset`） | 清除 Cookie，需重新登录（不签发新会话） |
 | 停用用户 | +1 | 全部吊销（`user_disabled`） | 清除 Cookie；重新启用不恢复旧会话 |
 | 启用/禁用 TOTP 或管理员解绑 TOTP | +1 | 全部吊销（`totp_changed` / `totp_admin_reset`） | 自助操作经重新认证后签发新会话；管理员解绑不签发 |
 | 登出 `POST /api/v1/auth/logout` | 不变 | 当前会话吊销（`logout`） | 清除 Cookie 与 `Clear-Site-Data` |
 | 全部登出 `POST /api/v1/auth/logout-all` | 不变 | 该用户全部会话吊销（`logout_all`） | 清除 Cookie 与 `Clear-Site-Data` |
 | 管理员/会话策略吊销 | 不变或 +1（由具体入口固定） | 目标会话吊销（`admin_revoke`） | 清除 Cookie |
 | 空闲/绝对过期 | 不变 | 校验拒绝；可惰性标记 `revoked_reason=expired` | 清除 Cookie |
+| 团队删除（团队 API Key） | 不适用（不影响用户会话） | 不适用 | 不适用；该团队全部 API Key 批量吊销（`revoked_reason=team_deleted`）并保留历史行 |
 
 ### 2.3 CSRF 与 Origin 校验
 
-- 所有非安全方法（`POST`/`PUT`/`PATCH`/`DELETE`）在 Cookie 认证或公开表单（登录、注册、TOTP 校验、登出等）必须校验 CSRF token 与来源；`GET`/`HEAD`/`OPTIONS` 不得改变服务端状态。
+- 所有非安全方法（`POST`/`PUT`/`PATCH`/`DELETE`）在 Cookie 认证或公开表单（登录、注册、TOTP 校验、登出等）必须校验 CSRF token 与来源；`GET`/`HEAD`/`OPTIONS` 不得改变服务端状态。**登出例外**：`POST /api/v1/auth/logout` 与 `POST /api/v1/auth/logout-all` 在无有效会话时视为无状态幂等操作，返回 `204`、可清除残留 Cookie、不要求 CSRF；有有效会话时必须校验 CSRF/Origin，失败返回 `403` 且不吊销会话（见 2.4/5.6）。
 - CSRF token 校验：读取表单 `_csrf` 或请求头 `X-CSRF-Token`（htmx 通过 `htmx:configRequest` 注入，具体前端接入由 #34/#45 实现），必须与 `__Host-containix_csrf` Cookie 值及服务端期望值一致（常量时间比较）。已认证会话的期望值由当前会话明文令牌推导（`HMAC-SHA256(session_token, "containix-csrf-v1")`，服务端从 HttpOnly 会话 Cookie 计算）；预认证阶段使用随机 double-submit token。校验失败返回 `403`（HTML/JSON 映射与错误码由 #33 定稿），不执行业务逻辑。
 - Origin/Referer 校验：期望源由可信配置的外部公开源（scheme + host + port）确定；若未配置，则仅在请求来自可信代理或直连 `Host` 时推导（`X-Forwarded-Proto`/`X-Forwarded-Host` 仅来自可信代理时接受）。`Origin` 存在时必须与期望源严格相等（拒绝 `null`、前后缀匹配）；`Origin` 缺失时校验 `Referer` 的源；两者均缺失时仅当 CSRF token 校验成功才接受。
 - 以 Go 1.25+ 标准库 `net/http.CrossOriginProtection`（Go 1.27.5 已验证 API）作为 Fetch Metadata（`Sec-Fetch-Site`）与 Origin 的附加层，设置 `DenyHandler` 返回统一 403；不得添加 `AddInsecureBypassPattern`，`AddTrustedOrigin` 仅可加入配置的外部公开源。跨站请求即使携带 Cookie 也会被拒绝。
@@ -72,7 +73,7 @@
 ### 2.4 登录、MFA 与登出流程
 
 1. `POST /api/v1/auth/login`（公开，认证档限流，校验 CSRF/Origin）：邮箱归一化小写查找用户；用户不存在、已停用、已删除或 SSO 用户 `password_hash` 为空时，统一对预计算同参数 dummy Argon2id 哈希执行验证并返回与密码错误相同的 `401`；失败不泄露账户存在/状态，仅在密码验证成功后返回是否需要 MFA。成功且未启用 TOTP（或 `security.otp_enabled=false`）：写入 `last_login_at`，创建会话并设置 Cookie（启用 `single_session` 时先吊销旧会话）。成功且启用 TOTP 且 `security.otp_enabled=true`：**不创建会话**，创建 `auth_challenges(purpose=mfa_login)`（5 分钟、最多 5 次），设置 `__Host-containix_preauth`（或在 JSON 响应返回 `challenge_token`）。
-2. `POST /api/v1/auth/verify-mfa`（公开，认证档限流，校验 CSRF/Origin）：校验预认证挑战 Cookie/字段；失败尝试以条件更新原子递增 `attempts`（`UPDATE auth_challenges SET attempts=attempts+1 WHERE id=? AND consumed_at IS NULL AND attempts < 5 AND expires_at > now`，影响 0 行即拒绝），达到 5 次后挑战失效；成功以条件更新原子消费（`SET consumed_at=now WHERE id=? AND consumed_at IS NULL AND attempts < 5 AND expires_at > now`，要求影响 1 行），校验 TOTP（v0.1.0 无恢复码）、更新 `user_totp.last_used_at`（重放检查见 3.2）、创建全新会话（`single_session` 同样先吊销旧会话）、轮换 CSRF 与 Cookie 并清除预认证 Cookie。并发请求至多一个成功。挑战不可跨会话复用。
+2. `POST /api/v1/auth/verify-mfa`（公开，认证档限流，校验 CSRF/Origin）：先校验预认证挑战 Cookie/字段并确认挑战有效（未消费、未过期、`attempts < 5`）；随后在同一事务内验证 TOTP（v0.1.0 无恢复码）：**TOTP 错误不消耗挑战**，以条件更新原子递增 `attempts`（`UPDATE auth_challenges SET attempts=attempts+1 WHERE id=? AND consumed_at IS NULL AND attempts < 5 AND expires_at > now`，影响 0 行即拒绝），达到 5 次后挑战失效；**仅 TOTP 正确时**才以条件更新置 `consumed_at`（`SET consumed_at=now WHERE id=? AND consumed_at IS NULL AND attempts < 5 AND expires_at > now`，要求影响 1 行）、更新 `user_totp.last_used_at`（重放检查见 3.2）、创建全新会话（`single_session` 同样先吊销旧会话）、轮换 CSRF 与 Cookie 并清除预认证 Cookie；事务失败回滚且不消费挑战。并发请求至多一个成功。挑战不可跨会话复用。
 3. 登出：仅 `POST /api/v1/auth/logout` 与 `POST /api/v1/auth/logout-all`，成功统一返回 `204`。携带有效会话时要求 CSRF/Origin，吊销对应会话（`logout`/`logout_all`），清除 Cookie 并返回 `Clear-Site-Data: "cache", "cookies", "storage"`；会话缺失/已过期/已吊销时视为幂等成功，仍返回 `204`、清除残留 Cookie，但不要求 CSRF（无状态变化），也不写审计成功事件（可选记录调试日志）。
 4. 预认证挑战、会话令牌、CSRF token 与 TOTP secret 永不出现在日志、错误响应或 URL 查询参数中。
 
@@ -83,7 +84,7 @@
 - 新口令策略：12–128 个 Unicode 标量值且 UTF-8 编码不超过 1024 字节；不截断、不裁剪首尾空格；允许所有 Unicode 字符与空格；不强制大小写/数字/符号组合；不做定期强制轮换；注册、改密、重置统一执行。登录仅执行最大长度保护并验证既有哈希。
 - 哈希参数锁定：Argon2id，`m=65536` KiB（64 MiB）、`t=3`、`p=4`、盐 16 字节随机、输出 32 字节；存储为 PHC 字符串 `$argon2id$v=19$m=65536,t=3,p=4$<salt_b64>$<hash_b64>`（base64 raw 标准字母表无填充）。依据 RFC 9106 第二推荐配置，高于 OWASP 最低配置（19 MiB、t=2、p=1）。Go 实现使用 `golang.org/x/crypto/argon2` 的 `IDKey`（2026-12-25 官方文档最新 v0.62.0；实际锁定版本由 #49 引入 `go.mod`/`go.sum` 时记录）。
 - 验证成功但参数低于当前默认值时，在登录事务外重新哈希并更新 `password_hash`。不存在、已停用、已删除与 SSO 空 `password_hash` 用户统一使用同参数预计算 dummy Argon2id 哈希验证并返回相同 401，避免时序与状态枚举。服务端限制并发口令哈希计算数量（如信号量上限），防止登录端点成为内存/CPU 放大器；认证档限流必须同时生效。
-- 口令修改与管理员重置：自助改密 `POST /api/v1/profile/password` 需验证当前口令（`security.otp_enabled=true` 且用户已启用 TOTP 时还需有效 TOTP）；管理员通过 `POST /api/v1/users/{id}/reset-password` 设置符合策略的新口令需 `user:update`，写强制审计；两者均递增 `session_generation` 并按第 2.2 节吊销会话，完成后不自动签发会话（自助改密经重新认证后可按 2.2 轮换当前会话）。**v0.1.0 不提供公开自助密码重置（忘记密码）页面、端点、邮件/短信投递或令牌流程**；`auth_challenges` 的 `password_reset` 取值仅为 schema 保留，service 不创建、不消费；账户口令恢复路径仅管理员重置或运维急救流程。
+- 口令修改与管理员重置：自助改密 `POST /api/v1/profile/password` 需验证当前口令（`security.otp_enabled=true` 且用户已启用 TOTP 时还需有效 TOTP）；管理员通过 `POST /api/v1/users/{id}/reset-password` 设置符合策略的新口令需 `user:update`，写强制审计；两者均递增 `session_generation`、按第 2.2 节吊销全部旧会话、**不签发新会话并清除 Cookie，要求用户重新登录**。**v0.1.0 不提供公开自助密码重置（忘记密码）页面、端点、邮件/短信投递或令牌流程**；`auth_challenges` 的 `password_reset` 取值仅为 schema 保留，service 不创建、不消费；账户口令恢复路径仅管理员重置或运维急救流程。
 - SSO 用户允许 `password_hash` 为空字符串表示未设置本地口令，此时本地口令登录一律失败（不提供空口令绕过）。
 
 ### 3.2 TOTP
@@ -105,9 +106,9 @@
 - 生命周期：创建仅允许用户会话（Cookie，CSRF/Origin），团队密钥另需该团队 `membership:manage`；`expires_at` 可选，缺省为创建后 90 天，最长 365 天，必须晚于当前时间，超限 `422`；明文只在创建响应返回一次（响应 `Cache-Control: no-store`），列表/详情只返回 `token_prefix`、`scope`、`team_id`、`permissions`、`expires_at`、`last_used_at`、`revoked_at` 等元数据，永不返回 `token_hash` 或明文。吊销（`DELETE /api/v1/apikeys/{id}`）保留历史行并写 `revoked_at`/`revoked_reason`，立即生效；不支持 API Key 自行创建/吊销/轮换密钥。**团队删除**采用软删除（`teams.deleted_at`）：service 在同一事务先吊销该团队全部团队密钥（`revoked_reason=team_deleted`）并保留密钥历史行，再标记团队删除；仅在未来物理清理时才允许按 schema 外键级联移除历史行（审计先于清理保留）。团队密钥 owner 停用/删除或被移出团队时凭据立即失败（`401`），历史行仍保留至显式吊销或团队删除。`last_used_at` 最多每 60 秒写一次（尽力而为，非授权事实）。
 - **API Key 审计事件清单**（与矩阵 AUD-01/#66 对齐，不再有“逐请求认证成功审计”的歧义）：
   1. **密钥生命周期**（用户会话操作）：创建/吊销/团队删除批量吊销写审计；`actor_type=user`、`actor_id=操作用户 ID`、`resource_type=api_key`、`resource_id=api_keys.id`（批量吊销按密钥逐条或 #66 约定的批次+明细），详情含 scope、team_id、token_prefix、revoked_reason，不含明文/hash。
-  2. **失败的 API Key 认证**：每次到达认证步骤的失败（缺失、格式非法、未知、过期、已吊销、owner 停用/删除、团队密钥 owner 移出团队、混合凭据冲突）写一条 `auth.api_key.failed` 审计；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=api_key`、`resource_id=NULL`（若已完成哈希查找可解析到密钥行，则填该行 `api_keys.id`，否则保持 NULL）；详情仅含原因分类与“格式合法时”的 `token_prefix`，绝不含完整 token/hash。受认证/API 预认证限流上限约束；模块 404、预认证限流 429、请求体校验/解析失败（尚未进入凭证校验）不写此审计；不对相同失败额外去重/采样（#66 若增加上限/去重不得丢失失败类别与计数，且须回写本表）。
-  3. **成功的 API Key 认证**：普通只读/成功请求**不**逐条写“认证成功”审计；仅当路由元数据声明 `audit=success`（变更类操作）或显式 `audit=auth` 时写审计；成功请求写 `actor_type=api_key`、`actor_id=api_keys.id`、`resource_type`/`resource_id` 为目标资源（认证事件自身无目标资源时为 NULL），详情可含 scope/team_id/owner_user_id，不含明文/hash。
-  4. **拒绝与强制审计**：对象/权限拒绝按路由 `audit` 元数据写 `outcome=denied`（`actor_type=api_key`、`actor_id=api_keys.id`，失败对象不可解析时 `actor_id` 仍为已认证密钥 ID、目标资源 NULL）；无独立“每次成功认证都审计”的事件。
+  2. **失败的 API Key 认证**：**仅当请求携带格式合法的 Bearer 凭据（`cnx_` + 43 字符 base64url）并到达凭证校验步骤时**，每次失败（未知、过期、已吊销、owner 停用/删除、团队密钥 owner 移出团队、混合凭据冲突）写一条 `auth.api_key.failed` 审计；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=''`、`resource_id=''`（空字符串，无目标资源；禁止写 NULL 以符合 `audit_logs.resource_type/resource_id NOT NULL DEFAULT ''`）；详情仅含原因分类与 `token_prefix`，绝不含完整 token/hash。**缺失 Authorization 头、scheme 或令牌格式非法（非 `cnx_` + 43 字符 base64url）不写逐次审计**，仅记结构化日志/指标（默认不采样；#66 若增加采样需回写本表）；受认证/API 预认证限流上限约束；模块 404、预认证限流 429、请求体校验/解析失败（尚未进入凭证校验）不写此审计；对格式合法凭据的相同失败不额外去重/采样（#66 若增加上限/去重不得丢失失败类别与计数，且须回写本表）。
+  3. **成功的 API Key 认证**：普通只读/成功请求**不**逐条写“认证成功”审计；仅当路由元数据声明 `audit=success`（变更类操作）或显式 `audit=auth` 时写审计；成功请求写 `actor_type=api_key`、`actor_id=api_keys.id`、`resource_type`/`resource_id` 为目标资源；认证事件自身无目标资源时写 `resource_type=''`、`resource_id=''`（空字符串，禁止 NULL），详情可含 scope/team_id/owner_user_id，不含明文/hash。
+  4. **拒绝与强制审计**：对象/权限拒绝按路由 `audit` 元数据写 `outcome=denied`（`actor_type=api_key`、`actor_id=api_keys.id`；失败对象不可解析时 `actor_id` 仍为已认证密钥 ID，`resource_type=''`、`resource_id=''` 空字符串而非 NULL）；无独立“每次成功认证都审计”的事件。
 - 限流：按 ADR 0012 与第 9 节两阶段执行；API 默认档/工具档按已认证主体（会话或 API Key ID）计数，预认证 IP 兜底未认证按 IP；超限 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`。限流拒绝不写审计日志。
 
 ## 5. 授权判定链、模块门控与访问面
@@ -118,7 +119,7 @@
 2. 安全响应头与缓存策略（第 8 节；错误响应同样带安全头）。
 3. 路由匹配与路由元数据加载（未注册路由 404）。
 4. **模块门控**：路由声明的 `modules.*` 关闭或 `system_settings` 读取失败时，在认证与限流之前返回与未注册路由相同的 404（防枚举，fail-closed）。`/settings/public` 等公开白名单路由不受模块门控影响。
-5. **预认证限流（阶段一）**：在读取/解析请求体与凭证校验之前先执行基于客户端 IP 的兜底限流（认证端点用认证 IP 档，API 路由用 API 默认档，工具端点用工具档；探针/SSE/WS/日志流/`/internal/*` 豁免）；公开认证端点可在有界读取/格式校验后预提取账号标识并同时检查账号档（规则见第 9 节）。超限 429。
+5. **预认证限流（阶段一）**：在读取/解析请求体与凭证校验之前先执行基于客户端 IP 的兜底限流（认证端点用认证 IP 档，API 路由用 API 默认档，工具端点用工具档；探针/SSE/WS/日志流/`/internal/*` 豁免）；公开认证端点可在有界读取/格式校验后预提取账号标识并同时检查账号档；有会话的凭据端点可在会话认证后、口令/TOTP 校验前补查账号档（规则见第 9 节）。超限 429。
 6. 认证（按路由声明的 `auth` 类型；混合凭据按 2.3 直接 401；失败 401 或 HTML GET 303 到登录页）。
 7. CSRF/Origin 校验（第 2.3 节；仅 Cookie 或公开表单非安全方法需要；失败 403）。
 8. **主体限流（阶段二）**：认证成功后、授权之前，对非认证/凭据类的 `/api/v1` 非豁免路由按已认证主体（会话 ID/API Key ID）检查 API 默认档或工具端点档；认证/凭据类端点只使用阶段一认证 IP/账号档，不再叠加 API 默认档；未认证 API 请求已在阶段一按 IP 计入，不再有主体档；经认证请求同时受阶段一 IP 兜底与阶段二主体档约束。超限 429。
@@ -210,7 +211,8 @@
 
 | 情形 | 状态 | 说明 |
 | --- | --- | --- |
-| 未认证 / 凭据缺失/无效/过期/吊销/owner 失效 | `401` | HTML 全页 GET 可 303 到 `/login`（`return_to` 仅允许站内相对路径，防开放重定向）；htmx 片段/API 返回 401（htmx 重定向头由 #34/#45 定稿）；API 带 `WWW-Authenticate: Bearer realm="containix"` |
+| 未认证 / 凭据缺失/无效/过期/吊销/owner 失效 | `401` | HTML 全页 GET 可 303 到 `/login`（`return_to` 仅允许站内相对路径，防开放重定向）；htmx 片段/API 返回 401（htmx 重定向头由 #34/#45 定稿）；API 带 `WWW-Authenticate: Bearer realm="containix"`；**登出/全部登出无有效会话例外返回 204**（见下行） |
+| 登出/全部登出且无有效会话 | `204` | 无状态幂等，可清除残留 Cookie，不要求 CSRF；有有效会话时仍要求 CSRF/Origin，失败 `403` 且不吊销会话 |
 | 模块关闭或设置不可读 | `404` | 认证前返回，与未注册路由相同响应体 |
 | 已认证但权限/通道/平台专属/环境范围不足 | `403` | 范围层拒绝；团队密钥访问平台资源 `403` |
 | CSRF/Origin 校验失败 | `403` | 不执行业务逻辑 |
@@ -310,7 +312,7 @@
 | 豁免 | 不计入 | — | `/health`、`/ready`、`/metrics`、`/internal/*`、SSE/WS 与日志流（建连/升级与消息均不计）；Web 只读页面与静态资源不由应用层限流器计数 |
 
 - **两阶段执行**（与 5.1 中间件顺序一致）：
-  1. **阶段一（预认证）**：在读取完整请求体与凭证校验前先检查客户端 IP 兜底桶（认证端点用认证 IP 档、API 路由用 API 默认档、工具端点用工具档）；公开认证端点先以固定上限（认证端点请求体上限 64 KiB）有界读取与解析，仅当能提取出通过 UTF-8、长度与格式校验的目标标识（归一化邮箱 ≤254 字节或已有用户 ID）时才检查账号档；缺省、超长、非 UTF-8、非法格式标识不创建账号桶（避免内存放大与畸形键），由输入校验返回 400/413/422，且此前已消耗 IP 桶；合法格式但未知的账号照常消耗账号桶（不枚举）。需要数据库查表的标识（如预认证 challenge）在有界提取/查找后、凭证或 TOTP 校验前检查账号档；查找失败仅受 IP 档约束。
+  1. **阶段一（预认证）**：在读取完整请求体与凭证校验前先检查客户端 IP 兜底桶（认证端点用认证 IP 档、API 路由用 API 默认档、工具端点用工具档）；公开认证端点先以固定上限（认证端点请求体上限 64 KiB）有界读取与解析，仅当能提取出通过 UTF-8、长度与格式校验的目标标识（归一化邮箱 ≤254 字节或已有用户 ID）时才检查账号档；缺省、超长、非 UTF-8、非法格式标识不创建账号桶（避免内存放大与畸形键），由输入校验返回 400/413/422，且此前已消耗 IP 桶；合法格式但未知的账号照常消耗账号桶（不枚举）。需要数据库查表的标识（如预认证 challenge）在有界提取/查找后、凭证或 TOTP 校验前检查账号档；查找失败仅受 IP 档约束。**有会话的凭据端点**（如已认证用户改密、TOTP 启停）可在会话认证后、口令/TOTP 校验前补查账号档（账号键取会话用户 ID 哈希），仍属阶段一，不改变阶段二主体档。
   2. **阶段二（认证后、授权前）**：认证成功后按已认证主体（会话 ID 或 API Key ID）检查 API 默认档/工具端点档；主体档是每主体配额的权威限制，阶段一 IP 兜底限制单 IP/NAT 洪泛与未认证请求。未认证 API 请求只经过阶段一 IP 桶；不存在“认证成功但跳过阶段二”或“未认证却按主体计数”的路径。
 - 超限返回 `429`、稳定错误码 `RATE_LIMIT_EXCEEDED`、整数秒 `Retry-After`（≥1）；限流拒绝不写审计、仅结构化日志/指标；限流器内部错误 fail-open（记录 warning/指标）并继续认证/授权（认证/授权仍 fail-closed）；超限请求本身按 429 拒绝。认证失败仍按 AUD-01 写审计。多副本下两阶段均为按副本本地令牌桶（ADR 0012）。
 
@@ -328,9 +330,9 @@
 
 | 范围 | 必测断言 | 承接 |
 | --- | --- | --- |
-| 令牌/口令/TOTP | 令牌格式/前缀/哈希长度与唯一性；Argon2id PHC 参数、重哈希、四类失败登录同参数 dummy 校验；TOTP ±1 窗口、重放拒绝（含并发条件更新）、挑战条件更新原子递增/一次性消费、已启用重复 setup 409、`security.otp_enabled` 开关语义、无公开自助密码重置 | #49/#51 |
-| 会话/CSRF/Origin | Cookie 属性与 `__Host-`；绝对/空闲过期（`last_seen_at` NULL 回退 `created_at`）与代际吊销；single_session 覆盖密码/verify-mfa/SSO 兑换；登录/登出/全部登出（含失效会话 204 幂等）；混合凭据拒绝；CSRF/Origin 拒绝矩阵（缺失/跨源/`null`/Referer 回退）；`return_to` 拒绝 `//host`/反斜杠/控制字符并覆盖 OIDC/SAML；WebSocket Origin 与 SSE/WS 30s 重校验 | #50/#54/#60 |
-| API Key | Bearer 解析；个人/团队作用域；owner 停用/移出团队即时失效；权限上限与防提权；过期/吊销/`last_used_at` 节流；团队删除软删除先吊销保留历史；401 vs 403；失败/成功/生命周期审计事件清单与 actor/resource 字段、审计不含明文/hash | #57/#64/#60 |
+| 令牌/口令/TOTP | 令牌格式/前缀/哈希长度与唯一性；Argon2id PHC 参数、重哈希、四类失败登录同参数 dummy 校验；TOTP ±1 窗口、重放拒绝（含并发条件更新）、**TOTP 错误不消耗挑战且仍受 5 次上限约束**、挑战条件更新原子递增/一次性消费、已启用重复 setup 409、`security.otp_enabled` 开关语义、无公开自助密码重置 | #49/#51 |
+| 会话/CSRF/Origin | Cookie 属性与 `__Host-`；绝对/空闲过期（`last_seen_at` NULL 回退 `created_at`）与代际吊销；single_session 覆盖密码/verify-mfa/SSO 兑换；**自助改密/管理员重置均不签发会话并清除 Cookie**；登录/登出/全部登出（**无有效会话登出 204 幂等且不要求 CSRF；有效会话需 CSRF/Origin，失败 403**）；混合凭据拒绝；CSRF/Origin 拒绝矩阵（缺失/跨源/`null`/Referer 回退）；`return_to` 拒绝 `//host`/反斜杠/控制字符并覆盖 OIDC/SAML；WebSocket Origin 与 SSE/WS 30s 重校验 | #50/#54/#60 |
+| API Key | Bearer 解析；个人/团队作用域；owner 停用/移出团队即时失效；权限上限与防提权；过期/吊销/`last_used_at` 节流；团队删除软删除先吊销保留历史；401 vs 403；失败/成功/生命周期审计事件清单与 actor/resource 字段、无目标资源使用空字符串而非 NULL（不触发 NOT NULL 失败）、缺失/畸形 Bearer 不写逐次审计、审计不含明文/hash | #57/#64/#60 |
 | 授权/访问面 | 平台/团队双通道黄金矩阵；`environment_tags` 仅批量选择器不参与运行时；范围级别与目录动作命名空间隔离（级别不授予动作、可授予 manage 级别）；平台内置角色全局范围/自定义平台角色需显式 user grant；环境设置/授权页读取要求 manage 级别；对象列表不额外隐藏且对象操作须动作+范围+对象规则；批量对象权限失败整批 404；403/404 防枚举；模块关闭认证前 404；访问面作用域参数与同源 | #43/#57/#58/#60 |
 | break-glass | 仅平台管理员会话可用；原因/秒数校验；缺失/非法/过期 403 `ELEVATION_REQUIRED`；不绕过环境策略/模块；每次审计 | #142/#60 |
 | SSRF/上传/路径 | 全球单播白名单 + 显式禁止表（含 `::/96`、`2002::/16`、`2001::/32`、`192.88.99.0/24`）；`allow_private_target=1` 仍拒元数据/链路本地/保留地址；DNS 重绑定固定 IP；重定向/代理禁用；图像类型/像素/动画/重编码；`openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS)`/逐级 `openat+O_NOFOLLOW` 消除 TOCTOU；64 MiB 限额 | #69/#121/#122/#124 |
