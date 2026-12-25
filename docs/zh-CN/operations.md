@@ -2,27 +2,56 @@
 
 [English](../en/operations.md)
 
+> 状态：**基线草案（待评审）**。完整端点语义、配置表、备份步骤、RPO/RTO 与下游验收见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)。运行时实现（#38/#42/#103/#117/#122/#153/#156/#155）落地前，下列能力仅部分存在或尚未实现。
+
 ## 健康与可观测性
 
-`/health` 与 `/ready` 无需认证；`/ready` 检查真实依赖（数据库与 `STORAGE_DIR` 写探测，缓存 5s），失败返回 503 且不泄露内部路径。结构化 JSON 日志包含请求 ID。Prometheus 指标端点受保护。
+- `/health`：匿名 `GET` 存活检查，仅确认进程 HTTP 服务可响应，不检查数据库/`STORAGE_DIR`/leader/外部工具，成功 `200 ok\n`。K8s `livenessProbe`/`startupProbe` 使用 `/health`。
+- `/ready`：匿名 `GET` 就绪检查，检查真实依赖——数据库连通（建议超时 ≤2s）与 `STORAGE_DIR` 写探测（写唯一临时文件→fsync→读回校验→删除，超时 2s，结果缓存 5s），并在排空/启动未完成时返回 503；失败返回 `503 not ready\n` 且不泄露内部路径、SQL 或主机名。`worker` 在 `CONTAINIX_WORKER_ADDR`（默认 `:8091`）提供相同探针。就绪失败只摘流不重启容器；leader 租约丢失不使 `/ready` 失败，但应告警。
+- `/metrics`：Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`），受保护：仅当 `CONTAINIX_METRICS_ENABLED=true` 且配置 ≥32 字节 `CONTAINIX_METRICS_TOKEN`（或 `_FILE`）时提供，要求 `Authorization: Bearer <token>`（常量时间比较）；未配置/禁用返回 404，令牌错误返回 401。应用只导本副本本地指标，低基数固定标签（禁止 IP/用户/请求 ID/原始路径进标签），使用 histogram 而非 summary，抓取不执行阻塞数据库查询。指标前缀 `containix_`，最低基线清单见基线规格 §4.3。
+- `/debug/pprof/*`：默认关闭返回 404；启用（`CONTAINIX_PPROF_ENABLED=true`）必须配置 ≥32 字节 `CONTAINIX_PPROF_TOKEN`（缺失启动失败），仅 `GET` + Bearer 认证，仅在运维面暴露，禁止空导入挂到 `DefaultServeMux`；仅在受控内网/NetworkPolicy 下临时启用。
+- 日志为 stdout `slog` JSON，带 `request_id`（服务端生成 UUIDv7，外部传入被忽略并覆盖）、`service`/`version`/`role` 与请求字段；仅常规成功访问 INFO 可采样（`CONTAINIX_LOG_REQUEST_SAMPLE_RATE`），WARN/ERROR/4xx/5xx/安全失败/审计永不采样；敏感值强制打码，不记请求响应体、认证/Cookie/内部令牌头、原始查询串、堆栈、SQL、宿主绝对路径。审计日志（`audit_logs` + 锚点，fail-closed）与运维日志/指标职责分离；限流拒绝只写聚合日志/指标，不写审计。
+- 所有端点（含错误/探针/指标/pprof/流）带安全头与 `Cache-Control: no-store`，无 CORS 允许头；仅有效 HTTPS 请求带 HSTS `max-age=31536000; includeSubDomains`（默认不 preload）。SSE/WS 每 15s 心跳、最迟 30s 按数据库事实重校验权限，失效先发 `reset` 或以 `4401/4403/4408` 关闭。
+
+## TLS、可信代理与反向代理
+
+- TLS 由内置 TLS（`CONTAINIX_TLS_ENABLED=true` + 证书/私钥文件，主监听与 worker 运维监听均启用，最低 TLS 1.2、可设 1.3）或受信反代终止；应用不提供公网明文端口，HTTP→HTTPS 跳转由反代负责。
+- 仅当直连 peer 属于 `CONTAINIX_TRUSTED_PROXIES` 时解析 `Forwarded`（优先）或 `X-Forwarded-For/Proto/Host`，忽略 `X-Real-IP`/`X-Forwarded-Port`；客户端 IP 从右到左跳过受信 CIDR，格式错误/冲突回退直连 peer/本地 scheme/Host（fail-closed）。入口必须在边缘剥离/覆盖客户端转发头并阻断公网访问 `/internal/*`、`/metrics`、`/debug/pprof/*`；反代必须支持 WebSocket Upgrade、透传 `Authorization`/`Sec-WebSocket-Protocol`、关闭缓冲、空闲 ≥60s 且不限总时长。生产/HA 设置 `CONTAINIX_PUBLIC_ORIGIN` 与反代 CIDR，否则 Origin/CSRF/HSTS/限流会不可靠或拒绝。
+- 反代与 Agent 隧道契约见 [ADR 0021](./adr/0021-agent-tunnel-protocol-v1.md)；证书/私钥仅只读挂载，轮换后滚动重启。
 
 ## 存储与备份
 
-- SQLite 形态：停服后连同 WAL/锁文件复制整个数据目录；`DATA_DIR` 必须在本地文件系统。
-- PostgreSQL 形态：使用原生备份工具，并同步备份共享 `STORAGE_DIR`。
-- 多副本启用时 `STORAGE_DIR` 必须显式配置为非默认路径并对所有副本可见；进程内只能做写探测，无法验证共享性，由部署规范与存储告警保证。
+- `DATA_DIR` 必须本地文件系统；SQLite WAL 不支持网络文件系统，禁止多进程共享同一数据目录（`containix.lock` fail-closed）。默认 `STORAGE_DIR=<DATA_DIR>/storage`；多副本必须显式绝对路径且不得与默认同路径，并挂载所有副本可见共享卷（如 NFS/PVC RWX）；进程内只能做写探测，无法验证共享性，依赖部署规范、存储告警与恢复演练。
+- SQLite 形态：
+  - 在线备份（推荐，无需停服）：在可访问本地 `DATA_DIR` 且安装 `sqlite3` 的维护容器执行 `sqlite3 /data/containix.db ".backup '/backup/containix-<ts>.db'"`（或 `VACUUM INTO`），校验 `PRAGMA integrity_check` 为 `ok`、计算 SHA-256，再按成对顺序备份 `STORAGE_DIR`（**先数据库快照，后存储快照**，避免引用缺失）。
+  - 冷备份：SIGTERM 优雅停机确认退出后复制整个 `DATA_DIR`（含 `-wal`/`-shm`）与 `STORAGE_DIR`；不能只复制运行中的 `.db` 文件。
+  - 恢复：停服并确认无进程占用；在线单文件快照恢复必须删除旧 `containix.db-wal`/`-shm` 后再替换 `containix.db`；整目录冷备份整目录替换；先恢复 `STORAGE_DIR` 再启动；`PRAGMA integrity_check` 通过且 `/health`、`/ready`（写探测）、登录/加密列解密正常。
+- PostgreSQL 形态：应用不自动备份。使用原生逻辑备份（`pg_dump -Fc` + `pg_dumpall --globals-only`，`pg_restore` 恢复）或物理备份+WAL 归档/PITR（`pg_basebackup` + 持续归档，验证基线 PostgreSQL 18）；HA 副本不是备份。恢复时停写入/维护窗口，校验 `schema_meta`、`/ready`、密钥环与共享存储。
+- 密钥环 `CONTAINIX_KEYRING_FILE`：必须单独加密离线备份并保留所有历史 `key_id`，不与数据库/存储备份混放；丢失将导致加密列（TOTP、kubeconfig、入网/仓库/通知/转发凭据等）永久不可解密与审计锚点不可验证。轮换时保留旧密钥并再次备份完整密钥环。
+- 参考 RPO/RTO（运维目标非应用保证）：SQLite ≤1h/≤30m（异地 ≤24h）；PostgreSQL 逻辑 ≤24h/≤1h；物理+PITR 秒–分钟/≤30m。定期恢复演练并监控备份成功率/新鲜度、Trivy DB 新鲜度、存储容量与写探测；详见基线规格 §7。
 
 ## 租约、排空与故障转移
 
-- 副本收到 SIGINT/SIGTERM 后进入排空：停止新连接与新转发、释放 leader/Agent 租约、关闭长连接、在 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）内等待在途请求与 worker 任务，到期强制退出。
+- 副本收到 SIGINT/SIGTERM 后进入排空：1s 内标记 `draining`、停止新连接/新内部转发、释放 leader/Agent 租约、停止认领新任务、关闭 SSE/WS/日志等长连接；等待非隧道在途请求与 worker 任务至 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s，范围 1s..10m），到期强制取消退出；数据库不可用时本地关闭并依赖 TTL 过期。
 - 异常退出后依赖心跳与租约 TTL 自动接管：leader 约 30s、Agent 归属约 30s、任务约 60s；SSE 客户端按游标重连续传，收到 `reset` 时刷新快照。
 - Agent 隧道断开/重连、节点凭据轮换/吊销与内部转发错误语义见 [Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md)（草案，待评审）；排空通过 `drain` 控制消息通知 Agent 并以 `1001` 关闭，释放租约后 Agent 以抖动退避重连健康副本。
-- 需要后台任务与单例维护时至少运行一个 `worker` 或 `all` 副本。
+- 需要后台任务与单例维护时至少运行一个 `worker` 或 `all` 副本；仅 `api` 部署不执行任务/维护。
+
+## 外挂工具与离线运行
+
+- Helm `4.3.3`、Trivy `0.77.0` 锁定在服务端镜像内；模块关闭（`modules.helm`/`modules.image_scan` 默认关闭）时路由认证前 404，不探测/不调用工具。版本不符/缺失/超时按不可用处理：Helm 写/预览返回 `503 SERVICE_UNAVAILABLE`，扫描失败不产出“0 漏洞”。`kubectl` 不内置，K8s 通过 Go 客户端/Agent `tcp` 中继；v0.1.0 不扫描 K8s/Helm。
+- Trivy 离线：`CONTAINIX_TRIVY_OFFLINE=true` 禁止所有更新/遥测/版本检查（`--offline-scan --skip-db-update --skip-check-update --skip-java-db-update --disable-telemetry --skip-version-check`）。DB 需在联网环境用官方 `trivy-db` OCI 镜像或 `--download-db-only` 准备，再拷贝到**每个副本各自**的本地 `CONTAINIX_TRIVY_CACHE_DIR`（默认 `<DATA_DIR>/trivy-cache`）；Trivy 缓存为 BoltDB 单进程锁，禁止放共享 `STORAGE_DIR` 或跨副本并发共用。缺失 DB → 扫描失败 `SCAN_UNAVAILABLE`；DB 超过 `NextUpdate` → 允许扫描但标记 `db_stale`（不算新鲜，由扫描策略/覆盖率决定阻断）。
+- Helm 写路径需要 Agent 声明 `tcp` 能力；否则返回 `503 HELM_AGENT_MODE_UNSUPPORTED` + `data.reason=agent_capability_missing`。离线环境使用内网 Chart 仓库镜像/预拉取归档；写后通过 K8s API 重读 release secret 复核，断线/超时不确定时记录 `verified=false`/`unknown` 且不自动重试。
+
+## 镜像与发布
+
+- 镜像多阶段构建、`CGO_ENABLED=0` 静态二进制、distroless/静态非 root（UID/GID `65532:65532`）、**无 Node/nginx/shell**；只读根文件系统，可写白名单仅 `CONTAINIX_DATA_DIR`、`CONTAINIX_STORAGE_DIR`、`/tmp` 与 Agent 凭据目录；禁止默认挂载 Docker socket、特权与提权能力。
+- 发布使用不可变 `vX.Y.Z` 标签 + digest、多架构 `linux/amd64`/`linux/arm64`、OCI 标签、SBOM（目标 CycloneDX JSON）、校验和与签名/来源证明（#156 落地），保留 Helm/Trivy/JS/CSS 等第三方许可声明并做脱敏检查（#157）。当前发布工作流尚未实现签名/SBOM/多架构摘要校验，不能声称已签名或已生成 SBOM。
 
 ## 限流
 
-应用层限流为每副本本地内存令牌桶，重启清零且多副本总量近似放大；如需精确全局限额请在入口反向代理配置。超限返回 429 与 `Retry-After`。
+应用层限流为每副本本地内存令牌桶，重启清零且多副本总量近似放大；两阶段规则与档位见安全基线/ADR 0012，探针、`/metrics`、pprof、`/internal/*` 与 SSE/WS/日志流豁免；如需精确全局限额请在入口反向代理配置。超限返回 429 与 `Retry-After`，不写审计。
 
 ## 升级
 
-v1.0.0 前不保证数据库兼容；初始 schema 变化时需重建数据。从 v1.0.0 起使用迁移机制与发布的升级说明。
+v1.0.0 前不保证数据库兼容；初始 schema 变化时需重建数据。从 v1.0.0 起使用迁移机制与发布的升级说明。SQLite 单进程升级需停服窗口；多副本按副本排空滚动升级，TLS 证书/私钥、密钥环与外部工具版本变更按基线规格 §6/§7 执行。

@@ -13,6 +13,12 @@
 - 保留打包 JS/CSS 所要求的第三方许可证声明。
 - 本地通过 `mise run docs-check` 与 `mise run verify`。
 
+## 镜像、外挂工具与供应链（#36 基线，待评审）
+
+- 服务端镜像固定内置 Helm CLI `4.3.3` 与 Trivy CLI `0.77.0`（官方发布、校验和、许可证声明保留）；`kubectl` 不内置。模块关闭时不探测/不调用工具；Trivy 离线 DB 需按副本本地缓存预置，失败不产出“0 漏洞”。`kubectl`/kubeconfig 仅内联 `*-data`；`sqlite3` 仅运维维护容器使用。详见[部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md) §6–§7。
+- 运行镜像遵循多阶段、`CGO_ENABLED=0` 静态二进制、distroless/静态非 root（`65532:65532`）、只读根文件系统与最小可写白名单、无 Node/nginx/shell；发布使用不可变 `vX.Y.Z` 标签 + digest + 多架构 + SBOM（目标 CycloneDX JSON）/签名/来源证明，并保留第三方许可证声明与脱敏检查（#153/#156/#157 落地）。当前 `Dockerfile` 与发布工作流尚未实现上述约束与 SBOM/签名，文档不得提前声称已发布签名镜像或 SBOM。
+- 规范来源与版本记录在[工具链与官方来源](./tooling.md)；任何版本升级同步 `internal/opsbaseline` 常量、基线规格与适配器测试。
+
 ## 迁移门禁
 
 v1.0.0 前只保留单初始 schema（`schema/sqlite.sql` 与 `schema/pg.sql`，见[数据模型](../data-model.md)），无迁移链；schema 变更时重建开发数据（ADR 0002）。发布工作流 `.github/workflows/release.yml` 对 `v1.*` tag 检查仓库根必须存在 `deploy/MIGRATIONS_READY` 标记，缺失即阻断发布；`v0.x` 不检查该标记。

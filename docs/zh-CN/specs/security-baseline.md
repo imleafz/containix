@@ -68,7 +68,7 @@
 - Bearer API Key 请求不使用 Cookie、不做 CSRF token 校验，但必须通过 `Authorization` 头携带；若路由元数据允许 Cookie 会话访问 JSON API 的非安全方法，同样执行本节 CSRF/Origin 校验。`/api/v1/auth/*` 中的公开非安全方法（登录、注册、MFA 校验、登出）同样受 CSRF/Origin 与认证档限流保护。
 - `return_to`（登录跳转、OIDC/SAML 事务保存的 `return_to`）统一校验：URL 解码一次后必须是单前导 `/` 的同源相对路径，拒绝 `//host`、`/\`、反斜杠、任意 scheme/绝对 URI、`\x00`–`\x1f` 控制字符与 `\r\n`；校验失败丢弃并回退 `/`。同一校验函数同时用于 `oidc_auth_states.return_to` 与 `saml_auth_requests.return_to` 的写入与消费。
 - **用户/浏览器 WebSocket**（如 exec 终端）握手必须校验同源 `Origin`（缺失或非期望源拒绝）并使用 Cookie 会话；不接受 URL 查询参数或子协议传递 API Key。用户终端 WS 帧协议、关闭序列与统一关闭码以 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节为准（`containix.exec.binary.v1` 可选协商、旧文本兼容）。**机器端点例外**：`GET /api/v1/agent/tunnel`（Agent 隧道 WebSocket）使用 `Authorization: Bearer cnxn_...` 节点凭据认证，**不要求 `Origin`**，若出现 `Origin` 也不参与认证（不得据此绕过凭据校验）；同时携带 Cookie 与 `Authorization` 按混合凭据返回 `401 UNAUTHENTICATED`；子协议固定 `containix.tunnel.v1`，不接受 URL 查询参数或 Cookie 作为凭据。SSE 仅同源 Cookie 会话；不发送任何 CORS 允许头。
-- 反向代理必须传递准确客户端 IP 与转发协议头；应用只信任显式配置的可信代理 CIDR，默认仅信任直连 `RemoteAddr`（变量名由 #36/#38 汇总，语义见 ADR 0018）。
+- 反向代理必须传递准确客户端 IP 与转发协议头；应用只信任显式配置的可信代理 CIDR（`CONTAINIX_TRUSTED_PROXIES`，默认空=仅信任直连 `RemoteAddr`；公开源 `CONTAINIX_PUBLIC_ORIGIN`），语义见 ADR 0018 与[部署、可观测性与外挂工具基线](./deployment-observability-baseline.md)（ADR 0023，草案待评审）。
 
 ### 2.4 登录、MFA 与登出流程
 

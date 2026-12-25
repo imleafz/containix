@@ -13,6 +13,12 @@ The repository starts at `v0.1.0`. One tag releases both server and agent binari
 - Third-party license notices required by bundled JS/CSS are preserved.
 - `mise run docs-check` and `mise run verify` pass locally.
 
+## Images, external tools and supply chain (#36 baseline, pending review)
+
+- The server image bundles Helm CLI `4.3.3` and Trivy CLI `0.77.0` (official releases, checksums verified, license notices preserved); `kubectl` is not bundled. When modules are off, tools are neither probed nor invoked; Trivy offline DBs must be pre-seeded per replica's local cache, and failures never produce "0 vulnerabilities". Kubeconfig only allows inline `*-data`; `sqlite3` is used only by operations maintenance containers. See the [Deployment, Observability and External Tooling Baseline](../specs/deployment-observability-baseline.md) §6–§7.
+- Runtime images follow multi-stage builds, `CGO_ENABLED=0` static binaries, distroless/static as non-root (`65532:65532`), read-only root filesystem with a minimal writable whitelist, and no Node/nginx/shell; releases use immutable `vX.Y.Z` tags + digests + multi-arch + SBOM (target CycloneDX JSON)/signatures/provenance and preserve third-party license notices and desensitization checks (#153/#156/#157). The current `Dockerfile` and release workflow do not yet implement these constraints or SBOM/signing; docs must not claim signed images or SBOMs were published before they land.
+- Sources and versions are recorded in [Tooling and Official Sources](./tooling.md); any version upgrade updates `internal/opsbaseline` constants, baseline spec and adapter tests.
+
 ## Migration gate
 
 Before v1.0.0 only the single initial schema exists (`schema/sqlite.sql` and `schema/pg.sql`, see [Data Model](../data-model.md)), with no migration chain; schema changes rebuild dev data (ADR 0002). The release workflow `.github/workflows/release.yml` requires a repository-root `deploy/MIGRATIONS_READY` marker for `v1.*` tags and blocks release if missing; `v0.x` tags skip this check.

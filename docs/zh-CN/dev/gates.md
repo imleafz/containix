@@ -26,6 +26,10 @@
 - 发布工作流 `.github/workflows/release.yml` 对 `v1.*` tag 检查仓库根 `deploy/MIGRATIONS_READY` 标记，缺失即阻断发布；`v0.x` tag 不检查。
 - v1.0.0 或任何宣布为公开支持的版本前必须具备版本化迁移、升级测试与升级文档（#160–#162）；缺失时发布工作流必须阻断该 tag。该标记文件在 #160–#162 完成前不应存在；详见[发布](./release.md)。
 
+## 运维基线门禁（#36 草案，待评审）
+
+[部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md) 与 [ADR 0023/0024](../adr/README.md) 的可执行基线与端点声明位于 `internal/opsbaseline`，测试随 `mise run test`/`mise run verify` 运行（默认地址/端口、探针/指标/pprof 保护与 pprof 默认关闭、配置变量 `CONTAINIX_` 前缀与唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定与默认超时）。该包不实现配置加载、HTTP 中间件、指标采集、CLI 调用或镜像构建；#38 配置/启动矩阵、#42 可观测性/中间件、#122 存储探测、#103/#104 扫描适配、#117/#118 Helm 后端、#153 镜像、#154 部署资产、#156 发布/SBOM/签名、#157 许可/脱敏与 #155 运维文档必须在各自 issue 将规格 §6–§9 转化为单元/规格/集成/镜像检查并接入 `mise run verify` 与 CI。CLI 适配器测试使用假二进制，不要求本机安装 Helm/Trivy；在上述 issue 完成前，`mise run verify` 仅包含 `internal/opsbaseline` 的基线测试，不视为运维/镜像验收已实现。
+
 ## Web 与文档门禁（#34 草案，待评审）
 
 Web UI 工程规范（[ADR 0020](../adr/0020-web-ui-engineering-conventions.md)、[Web UI 工程规范](../specs/web-ui-conventions.md)）要求 #45/#46 将以下检查纳入 `mise run verify` 与 CI，并由 #150/#151 复审：i18n 文案目录缺键/多余键/占位符一致性；资源 manifest 与内容哈希确定性、`//go:embed` 清单完整性；静态规则禁止 CDN、内联脚本/样式、`style` 属性、`on*`/`hx-on`/`js:`/`javascript:`；页面/片段 `Vary`、`Cache-Control: no-store`、仅 2xx `HX-Trigger`、422/401 约定与 CSP nonce 响应测试；`templ generate` 生成代码漂移检查（`*_templ.go` 与 `.templ` 同步）；chromedp 关键 E2E（#151）。当前 `mise run verify` 只包含既有格式、lint、单测与 `docs-check`；上述 Web 检查在对应 issue 落地前不视为已存在。

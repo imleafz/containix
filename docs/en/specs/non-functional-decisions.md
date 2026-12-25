@@ -23,7 +23,7 @@
 
 ## 2. Shared Configuration and Defaults
 
-The configuration names and defaults below fix semantics in #30; #36/#38 aggregate and implement them. If downstream renames a key, the semantics and defaults must stay unchanged and this document and the ADRs must be updated together.
+The configuration names and defaults below fix semantics in #30; #36/#38 aggregate and implement them. If downstream renames a key, the semantics and defaults must stay unchanged and this document and the ADRs must be updated together. The full configuration baseline, validation rules and secret injection are in the [Deployment, Observability and External Tooling Baseline](./deployment-observability-baseline.md) (#36, draft pending review).
 
 | Config / constant | Default | Constraints and notes |
 | --- | --- | --- |

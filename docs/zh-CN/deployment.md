@@ -2,20 +2,38 @@
 
 [English](../en/deployment.md)
 
+> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38/#42/#103/#117/#122/#153/#154/#155/#156/#157 落地前，这些基线尚未在运行时/镜像中实现。
+
 ## 交付物
 
-- 服务端镜像：Go 静态二进制、内嵌 UI 资源、锁定版本的 Helm CLI 与扫描器入口。
-- Agent 镜像与 Helm Chart：部署在被纳管节点。
-- Compose 示例：`deploy/docker-compose.yml`；仅开发用 Postgres：`deploy/docker-compose.dev.yml`。
+- 服务端镜像：多阶段构建、`CGO_ENABLED=0` 静态 `containix` 二进制、内嵌 UI 资源、锁定版本的 Helm CLI `4.3.3` 与 Trivy CLI `0.77.0`（官方静态 Linux 二进制、校验和与许可证声明），以 distroless/静态非 root（UID/GID `65532:65532`）、只读根文件系统运行；不包含 Node、nginx 或 shell。当前 `Dockerfile` 为早期骨架（尚未内置 Helm/Trivy 且复制了两个二进制），由 #153 最终化。
+- Agent 镜像与 Helm Chart：部署在被纳管节点；Agent 仅出站、不监听端口，凭据文件 0600（目录可写用于原子写入）。
+- Compose 示例：`deploy/docker-compose.yml`；仅开发用 Postgres：`deploy/docker-compose.dev.yml`。当前示例为骨架，探针/Agent/只读根等由 #154 完善。
 
-## 形态
+## 形态与端口
 
-- 单进程默认形态：`CONTAINIX_ROLE=all` + SQLite + 本地数据卷（含 `DATA_DIR` 与默认 `STORAGE_DIR=<DATA_DIR>/storage`），不支持 HA。
-- 多副本形态：PostgreSQL + `CONTAINIX_HA_ENABLED=true` + 至少两个服务端进程（例如两个 `api` 副本与一个 `worker` 副本，或两个 `all` 副本）+ 所有副本可见的共享 `STORAGE_DIR`（显式绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径）+ 内部转发令牌 `CONTAINIX_INTERNAL_TOKEN` 与各 `api`/`all` 副本的 `CONTAINIX_INTERNAL_URL`。`api` 副本无需粘性会话。
-- 存在 HA/多进程信号时使用 SQLite、或在多副本下保留默认/相对 `STORAGE_DIR` 会启动 fail-closed。`STORAGE_DIR` 不得与默认 `<DATA_DIR>/storage` 同路径；`DATA_DIR` 使用本地卷。`STORAGE_DIR` 应挂载共享卷（如 NFS/PVC RWX）。
-- 后台任务与 leader 单例维护由 `worker`/`all` 角色承担；仅部署 `api` 时任务不会执行。
+- 单进程默认形态：`CONTAINIX_ROLE=all` + SQLite + 本地 `CONTAINIX_DATA_DIR`（容器内建议 `/data`）+ 默认 `CONTAINIX_STORAGE_DIR=<DATA_DIR>/storage`，主端口 `CONTAINIX_ADDR=:8090` 提供页面、API、SSE/WS、Agent 隧道、`/internal/*`、探针与运维端点；不支持 HA。
+- 多副本形态：PostgreSQL + `CONTAINIX_HA_ENABLED=true` + 至少两个服务端进程（例如两个 `api` 与一个 `worker`，或两个 `all`）+ 所有副本可见的共享 `CONTAINIX_STORAGE_DIR`（显式绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径）+ 内部转发令牌 `CONTAINIX_INTERNAL_TOKEN` 与各 `api`/`all` 副本的 `CONTAINIX_INTERNAL_URL`。`api` 副本无需粘性会话。
+- 角色端口职责：`api`/`all` 使用主端口 `:8090`；`worker` 不提供用户 HTTP 入口，仅在 `CONTAINIX_WORKER_ADDR`（默认 `:8091`）提供 `/health`、`/ready`、`/metrics`、`/debug/pprof/*`（默认关闭且受保护），其余路径 404。镜像 `EXPOSE 8090`；K8s 探针端口由 #154 按角色配置。
+- 存在任何 HA/多进程信号时使用 SQLite、或在多副本下保留默认/相对 `STORAGE_DIR` 会启动 fail-closed；`STORAGE_DIR` 不得与默认 `<DATA_DIR>/storage` 同路径；`DATA_DIR` 必须使用本地卷（SQLite WAL 不支持网络文件系统）。`STORAGE_DIR` 应挂载共享卷（如 NFS/PVC RWX）。
+- 后台任务与 leader 单例维护由 `worker`/`all` 角色承担；仅部署 `api` 时任务不会执行（属部署错误，应监控告警）。
 - 多副本精确全局限流需在入口反向代理/网关配置；应用层限流为按副本本地令牌桶（见[非功能能力决策表](./specs/non-functional-decisions.md)与 [ADR 0012](./adr/0012-rate-limit-scope.md)）。
 
-TLS 与反向代理由外部承担；应用默认设置 `__Host-` Secure Cookie（本地开发 `localhost` 例外）并假设外部 HTTPS；依赖客户端 IP、Origin 或转发协议头前必须配置可信代理 CIDR（变量名由 #36/#38 汇总，默认只信任直连 `RemoteAddr`），否则 Origin/CSRF、HSTS 与限流 IP 维度不可靠。HSTS 仅在可信 HTTPS 请求下发送。SSE/WS 代理需关闭响应缓冲并支持长连接；Agent 隧道（`/api/v1/agent/tunnel`）与用户 exec WebSocket 复用同一端口，反代必须支持 HTTP/1.1 WebSocket Upgrade、透传 `Authorization`/`Sec-WebSocket-Protocol`、关闭响应缓冲、空闲超时 ≥60s 且不限制连接总时长。生产 Agent 仅用 `wss://`（TLS 1.2+ 校验证书/主机名；明文仅回环开发）；TLS 可在反向代理或应用终止。SSRF、上传/路径、CSP/安全头/CORS 与日志脱敏策略见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)；隧道协议与策略见[Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md)与 ADR 0021/0022（草案，待评审）。
+## TLS、反向代理与可信代理
 
-服务端单端口提供页面、API、SSE 与 WebSocket。健康检查、存储与备份见[运维文档](./operations.md)。
+- TLS 可在应用内置终止（`CONTAINIX_TLS_ENABLED=true` + `CONTAINIX_TLS_CERT_FILE`/`CONTAINIX_TLS_KEY_FILE`，最低 TLS 1.2 可通过 `CONTAINIX_TLS_MIN_VERSION` 设为 1.3，禁用 TLS 1.0/1.1），也可由受信外部反向代理终止；不提供公网明文监听，HTTP→HTTPS 跳转由反代承担。
+- 应用默认设置 `__Host-` Secure Cookie（本地 `localhost` 开发例外）并假设外部 HTTPS。仅当直连 peer 属于 `CONTAINIX_TRUSTED_PROXIES`（逗号分隔 CIDR，默认空=不信任任何代理，仅用 `RemoteAddr`）时才解析 `Forwarded`（RFC 7239，优先）或 `X-Forwarded-For/Proto/Host`；忽略 `X-Real-IP`/`X-Forwarded-Port`。入口必须在边缘剥离/覆盖客户端自带转发头。生产/HA 请显式设置 `CONTAINIX_PUBLIC_ORIGIN=https://<公开源>` 并把反代地址加入受信任列表，否则 Origin/CSRF、HSTS 与限流 IP 维度会不可靠或 fail-closed。
+- HSTS 仅在有效 HTTPS 请求（内置 TLS 或受信代理 `proto=https`）下发送 `max-age=31536000; includeSubDomains`（默认不 preload）。SSE/WS 代理需关闭响应缓冲并支持长连接；Agent 隧道（`/api/v1/agent/tunnel`）与用户 exec WebSocket 复用同一端口，反代必须支持 HTTP/1.1 WebSocket Upgrade、透传 `Authorization`/`Sec-WebSocket-Protocol`、关闭响应缓冲、空闲超时 ≥60s 且不限制连接总时长；公网反代必须阻断 `/internal/*`、`/metrics`、`/debug/pprof/*`。
+- 生产 Agent 仅用 `wss://`（TLS 1.2+ 校验证书/主机名；明文仅回环开发）；v0.1.0 不要求 mTLS。TLS 可在反向代理或应用终止。安全头、CSP、无 CORS、缓存与 SSRF/上传/路径/脱敏策略见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)；隧道协议与策略见 [Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md) 与 [ADR 0021/0022](./adr/README.md)（草案，待评审）。
+
+## 配置、可观测性与外挂工具
+
+- 配置变量统一 `CONTAINIX_*`（Agent ENV-10 `AGENT_*` 由 ADR 0022 固定），秘密支持环境变量或只读 `_FILE` 注入；所有校验在监听前完成并 fail-closed，错误不输出秘密值。核心变量：`CONTAINIX_ROLE`、`CONTAINIX_DB_DRIVER`、`CONTAINIX_DATABASE_URL[_FILE]`、`CONTAINIX_DATA_DIR`、`CONTAINIX_STORAGE_DIR`、`CONTAINIX_HA_ENABLED`、`CONTAINIX_INTERNAL_URL`、`CONTAINIX_INTERNAL_TOKEN[_FILE]`、`CONTAINIX_PUBLIC_ORIGIN`、`CONTAINIX_TRUSTED_PROXIES`、`CONTAINIX_TLS_*`、`CONTAINIX_LOG_LEVEL`、`CONTAINIX_LOG_REQUEST_SAMPLE_RATE`、`CONTAINIX_METRICS_ENABLED`、`CONTAINIX_METRICS_TOKEN[_FILE]`、`CONTAINIX_PPROF_ENABLED`、`CONTAINIX_PPROF_TOKEN[_FILE]`、`CONTAINIX_KEYRING_FILE`、`CONTAINIX_SCAN_BACKEND`、`CONTAINIX_TRIVY_*`、`CONTAINIX_HELM_*`；完整表与分级示例见基线规格 §3。
+- 探针：`/health` 匿名存活检查（不查依赖）；`/ready` 匿名检查真实数据库与 `STORAGE_DIR` 写探测（2s 超时/5s 缓存/排空立即 503，不泄露内部路径）；`/metrics` 与 `/debug/pprof/*` 默认不匿名（指标需 ≥32 字节 `CONTAINIX_METRICS_TOKEN`，未配置返回 404；pprof 默认关闭，启用需 ≥32 字节 `CONTAINIX_PPROF_TOKEN`）。结构化 JSON 日志与指标约定见基线 §4。
+- 外挂工具：服务端镜像锁定 Helm `4.3.3` 与 Trivy `0.77.0`；`kubectl` 不内置（K8s 由 Go 客户端/Agent `tcp` 中继直连，kubeconfig 仅内联 `*-data`）。模块关闭时路由认证前 404 且不探测/不调用工具；Trivy 离线模式（`CONTAINIX_TRIVY_OFFLINE=true`）不联网，DB 必须预置到每副本本地 `CONTAINIX_TRIVY_CACHE_DIR`（不得共享/放 `STORAGE_DIR`），缺失失败、过期标记 `db_stale`，失败绝不产出“0 漏洞”。详见基线 §6。
+
+## 备份、镜像与运维
+
+- 备份恢复、RPO/RTO 与密钥环单独备份见[运维](./operations.md)与基线 §7；密钥环丢失将导致加密列不可恢复。生产多副本需配套 PostgreSQL 原生备份/PITR 与 `STORAGE_DIR` 成对备份。
+- 镜像以只读根运行，可写白名单仅 `DATA_DIR`、`STORAGE_DIR`、`/tmp` 与 Agent 凭据目录；发布使用不可变 `vX.Y.Z` 标签 + digest + 多架构 + SBOM/签名（#156 落地），保留第三方许可证声明并脱敏（#157）。
+- 服务端单端口提供页面、API、SSE 与 WebSocket。健康检查、存储与备份见[运维文档](./operations.md)。
