@@ -34,12 +34,13 @@ description = "Build embedded web assets"
 run = "pnpm -C web run assets"
 
 [tasks.build]
-description = "Build both binaries into dist/"
+description = "Build both binaries into dist/ and verify no SM/private implementation"
 run = [
   "mise run generate",
   "mkdir -p dist",
   "go build -trimpath -o dist/containix ./cmd/containix",
   "go build -trimpath -o dist/containix-agent ./cmd/containix-agent",
+  "go run ./tools/cryptocheck -binary dist/containix -binary dist/containix-agent",
 ]
 
 [tasks.dev]
@@ -86,9 +87,13 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./..."
 description = "Validate bilingual docs and links"
 run = "go run ./tools/docscheck"
 
+[tasks.crypto-check]
+description = "Verify public repository and build configs contain no SM/private crypto implementation"
+run = "go run ./tools/cryptocheck"
+
 [tasks.verify]
 description = "Pre-merge gate"
-run = ["mise run fmt-check", "mise run lint", "mise run test", "mise run docs-check"]
+run = ["mise run fmt-check", "mise run lint", "mise run crypto-check", "mise run test", "mise run docs-check"]
 
 [tasks.db-up]
 description = "Start development PostgreSQL"

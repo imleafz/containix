@@ -2,7 +2,7 @@
 
 [English](../en/data-model.md)
 
-> 状态：**#31 定稿**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go) 执行。本文不表示运行期 Store、驱动、DDL 执行、加密实现或 outbox/worker 已实现：这些分别由 #40、#41、#44 承接。ADR 0006–0018 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
+> 状态：**#31 定稿**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go) 执行。本文不表示运行期 Store、驱动、DDL 执行、加密实现或 outbox/worker 已实现：这些分别由 #40、#41、#44 承接。ADR 0006–0025 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
 
 ## 1. 范围与状态
 
@@ -24,7 +24,7 @@
 | 单行表 | `schema_meta.id`、`system_settings.id`、`event_outbox_state.id` 固定 `id = 1` 并带 `CHECK (id = 1)`；写入用条件更新或 `INSERT ... ON CONFLICT` 语义由 #40/#44 实现。 |
 | 布尔与枚举 | 布尔统一 `INTEGER` 0/1 并带 `CHECK (col IN (0, 1))`；枚举用 `TEXT` + `CHECK (col IN (...))`，不使用数据库原生 enum，保证双方言等价。 |
 | JSON 文本 | 负载、配置、过滤条件、结果与清单统一存 `TEXT`（合法 UTF-8 JSON，应用层校验与版本化），不使用 SQLite JSON1 或 PostgreSQL JSONB 专有行为；写入前必须脱敏，禁止密钥、口令、令牌明文。`tasks.payload` 顶层保留 `_containix_*` 前缀键供平台元数据（当前为 `_containix_idempotency`：幂等键哈希与 JCS 请求指纹，见[API 契约规格](./specs/api-contract.md)第 5.2 节）；任务处理器必须忽略保留键，不新增列。 |
-| 加密信封 | 所有需落库的凭据/秘密列名为 `*_encrypted`，内容为 #41 定义的信封 JSON（`alg`、`key_id`、`nonce`、`ciphertext` 等）；明文仅允许在创建、轮换等有权限的管理操作响应中返回，读取/列表接口不得返回。签名/HMAC 密钥材料永不落业务表；`audit_anchors.key_id` 只存标识。涉及列：`user_totp.secret_encrypted`、`environments.kubeconfig_encrypted`、`environment_enrollment.secret_encrypted`、`identity_providers.secret_encrypted`、`audit_forwarders.secret_encrypted`、`notification_channels.secret_encrypted`、`helm_repos.secret_encrypted`、`oidc_auth_states.code_verifier_encrypted`、`stacks.git_auth`（兼容只读列，仅存密文信封）。 |
+| 加密信封 | 所有需落库的凭据/秘密列名为 `*_encrypted`，内容为 #41 定义的 v1 信封严格 JSON：`v`（=1）、`alg`、`key_id`、`nonce`、`ciphertext`、`context`（base64url 无填充，AAD 与逐列上下文绑定、大小上限、错误语义见[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)与 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md)，草案待评审）；明文仅允许在创建、轮换等有权限的管理操作响应中返回，读取/列表接口不得返回。签名/HMAC 密钥材料永不落业务表；`audit_anchors.key_id` 只存标识。涉及列：`user_totp.secret_encrypted`、`environments.kubeconfig_encrypted`、`environment_enrollment.secret_encrypted`、`identity_providers.secret_encrypted`、`audit_forwarders.secret_encrypted`、`notification_channels.secret_encrypted`、`helm_repos.secret_encrypted`、`oidc_auth_states.code_verifier_encrypted`、`stacks.git_auth`（兼容只读列，仅存密文信封）。 |
 | 哈希与令牌 | 会话、API Key、节点凭据、SCIM token、一次性挑战/兑换码只保存不可逆哈希（`token_hash`/`code_hash`/`state_hash` 等）与展示用前缀（`token_prefix` 等）；高熵令牌统一为 32 字节随机 base64url 明文 + SHA-256 小写十六进制哈希，展示前缀为前 12 字符，明文格式/前缀表见[安全基线](./specs/security-baseline.md)与 ADR 0016（由 #32 形成草案（待评审））。口令使用 Argon2id PHC 字符串（参数锁定见安全基线）。审计行哈希为 SHA-256，锚点为 HMAC-SHA256（ADR 0013）。 |
 | 唯一与归一化 | 邮箱、标签等归一化由 service 层负责；用户邮箱写入前归一化为小写，`users.email` 唯一约束并由数据库层 `CHECK (email = lower(email))` 拒绝非小写值（双方言形状一致），确保大小写不敏感唯一。需要“仅非空值唯一”的字段使用部分唯一索引（SQLite 与 PostgreSQL 均支持）：`tasks(idempotency_key)`、`identity_provider_bindings(provider_id, external_id)`、角色模板键。 |
 | 数据库时间 | 租约/心跳过期判定必须使用数据库时间，禁止使用副本本地时钟做跨副本比较。双方言表达式由 #40/#44 封装：SQLite `CAST(unixepoch('subsec') * 1000 AS INTEGER)`，PostgreSQL `floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`。 |
@@ -204,11 +204,11 @@
 
 | 承接 issue | 边界 | schema 交接 |
 | --- | --- | --- |
-| #37 国密接缝与私有装配 | 不新增表/列；`*_encrypted` 信封宽度保持 `TEXT`。 | 与 #41 对齐信封格式与 `key_id` 轮换；不得把密钥材料写入任何表。 |
+| #37 国密接缝与私有装配 | 不新增表/列；`*_encrypted` 信封宽度保持 `TEXT`。 | 已交付 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md) 与[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)（草案，待评审）、`internal/crypto` 契约骨架与 `tools/cryptocheck` 门禁；与 #41 对齐 v1 信封（`v`/`alg`/`key_id`/`nonce`/`ciphertext`/`context`）与 `key_id` 轮换；不得把密钥材料写入任何表。 |
 | #38 配置、组合根与角色启动 | 不新增表；实现 SQLite 本地目录/锁、WAL/PRAGMA、HA fail-closed、`ROLE`。 | 读取 DSN/数据目录/存储目录；不改变 DDL。 |
 | #39 领域基础类型 | 不新增表；UUIDv7、UTC 毫秒、Secret 类型、错误模型。 | 对应全局约定与 `*_encrypted` 信封；不生成替代主键格式。 |
 | #40 Store 双方言与单初始 schema 初始化 | 接入 pgx 与纯 Go SQLite 驱动；执行两份单初始 DDL；SQLite **临时文件库**（禁止 `:memory:`）与 WAL/单写多读/锁；PostgreSQL service/`CONTAINIX_TEST_POSTGRES_DSN`；结构指纹校验；`db-reset`。 | **#40 显式阻塞项**：必须补充实际执行测试——SQLite 使用**临时文件库（禁止 `:memory:`）**执行 DDL/初始化，PostgreSQL 通过 `CONTAINIX_TEST_POSTGRES_DSN` 实际执行 DDL/初始化，二者均通过后方可视为完成；同时覆盖下方“服务层跨表约束与显式测试项”。执行 DDL 并写入 `schema_meta` 单行（`schema_name='containix-initial'`），保持本形状；补充运行期初始化、双方言 Store 契约与结构指纹测试；不得在 v1.0.0 前引入迁移链。 |
-| #41 CryptoSuite 与密钥轮换 | 不新增表；实现 AES-256-GCM 信封、alg/key_id、轮换接口。 | 读写全部 `*_encrypted` 列（含 `oidc_auth_states.code_verifier_encrypted`）；`audit_anchors.key_id`/`mac` 校验；密钥只来自配置/密钥环。 |
+| #41 CryptoSuite 与密钥轮换 | 不新增表；按 ADR 0025/规格实现标准 provider、AES-256-GCM v1 信封、alg/key_id/context、密钥环加载与轮换/重加密接口。 | 读写全部 `*_encrypted` 列（含 `oidc_auth_states.code_verifier_encrypted`）；`audit_anchors.key_id`/`mac` 校验；密钥只来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役）。 |
 | #44 Outbox、事件总线与 worker | 实现 outbox/ LISTEN/NOTIFY/进程内广播、选主、任务生命周期与排空。 | 使用 `event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks`；PG 用 `FOR UPDATE SKIP LOCKED` 认领并以 `(id, lease_owner, lease_id)` 围栏更新；SQLite 用 `BEGIN IMMEDIATE` 与单进程事务。 |
 | 下游领域（#54–#146） | 按矩阵实现各 service/页面/worker；不新增跨入口授权缓存或重复事实源。 | 使用对应领域表；任何 schema 变更仍须走 #31 同规则（双方 DDL、形状校验、文档同步）并重建开发数据。 |
 

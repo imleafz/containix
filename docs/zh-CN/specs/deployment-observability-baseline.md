@@ -4,7 +4,7 @@
 
 > 状态：**草案，待评审**（issue #36）。本文固定部署拓扑、配置、可观测性、TLS/可信代理、外挂工具、备份恢复与镜像约束的基线；**不表示这些能力已在运行时代码中实现或已评审通过**。决策与备选方案见 [ADR 0023](../adr/0023-deployment-config-observability-baseline.md) 与 [ADR 0024](../adr/0024-operations-tooling-image-baseline.md)。
 >
-> 实施边界：#38 落地配置加载、组合根、SQLite/HA fail-closed 与 `.env.example`；#42 落地请求 ID、脱敏日志、指标、`/health`、`/ready`、pprof 与安全头中间件；#122 落地共享存储路径判定与 `/ready` 写探测；#37/#41 落地密钥环格式与 CryptoSuite；#103/#104 落地 Trivy 扫描器适配；#117/#118 落地 Helm 后端与写路径；#153 落地镜像最终化；#154 落地部署资产与 Helm Chart；#156 落地发布流水线、SBOM 与签名；#157 落地许可证/脱敏检查；#155 编写最终运维文档。当前仓库骨架仅有 `internal/config/config.go` 的 `CONTAINIX_ADDR`/`CONTAINIX_DATA_DIR`、`internal/server/server.go` 的静态 `/health`/`/ready` 200、`Dockerfile` 的资源/静态二进制构建以及尚未包含 Helm/Trivy 或签名/SBOM 的发布工作流；除本文声明外，**基线尚未实现**。
+> 实施边界：#38 落地配置加载、组合根、SQLite/HA fail-closed 与 `.env.example`；#42 落地请求 ID、脱敏日志、指标、`/health`、`/ready`、pprof 与安全头中间件；#122 落地共享存储路径判定与 `/ready` 写探测；#37 已交付密钥环格式/CryptoSuite 契约草案与 `tools/cryptocheck` 检查（[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)、[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)，待评审），#41 落地标准 provider、信封加载与轮换；#103/#104 落地 Trivy 扫描器适配；#117/#118 落地 Helm 后端与写路径；#153 落地镜像最终化；#154 落地部署资产与 Helm Chart；#156 落地发布流水线、SBOM 与签名；#157 落地许可证/脱敏检查；#155 编写最终运维文档。当前仓库骨架仅有 `internal/config/config.go` 的 `CONTAINIX_ADDR`/`CONTAINIX_DATA_DIR`、`internal/server/server.go` 的静态 `/health`/`/ready` 200、`Dockerfile` 的资源/静态二进制构建以及尚未包含 Helm/Trivy 或签名/SBOM 的发布工作流（另含 `internal/crypto` 契约骨架与 `tools/cryptocheck` 门禁）；除本文声明外，**基线尚未实现**。
 >
 > 本文与 [非功能能力决策表](./non-functional-decisions.md)（ADR 0006–0015）、[认证、授权与安全基线](./security-baseline.md)（ADR 0016–0018）、[API 契约规格](./api-contract.md)（ADR 0019）、[Web UI 工程规范](./web-ui-conventions.md)（ADR 0020）及 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md)（ADR 0021/0022）一致；API 契约 §3.7/§8.1 与 ADR 0019 已同步修订，加入 `ops_token` 认证枚举、固定探针 `RouteMeta`、`/debug/pprof/` 前缀例外与 `/metrics` 纯文本 401 例外，不再保留与该契约的冲突。后续如再变更须开 ADR 修订并同步这些文档，不得静默偏离。可执行的基线常量与端点契约表位于 `internal/opsbaseline`（纯 Go 标准库，随 `mise run test`/`mise run verify` 运行）。
 
@@ -105,7 +105,7 @@
 - 可选项未设置或为空字符串视为未配置；枚举/布尔/时长/大小一旦非空必须严格匹配（大小写按具体类型）；非法值启动失败（fail-closed）。布尔接受 `true`/`false`（小写）；时长使用 Go duration 语法（如 `30s`、`24h`、`5m`）；字节上限为正整数。
 - **秘密支持环境变量或文件注入**：仅下列四个服务端秘密变量支持派生 `<VAR>_FILE`：`CONTAINIX_DATABASE_URL_FILE`、`CONTAINIX_INTERNAL_TOKEN_FILE`、`CONTAINIX_METRICS_TOKEN_FILE`、`CONTAINIX_PPROF_TOKEN_FILE`。同时设置非空 `<VAR>` 与 `<VAR>_FILE` 启动 fail-closed；`_FILE` 必须指向存在、可读的普通文件，读取上限 64 KiB，去除末尾单个换行（CRLF/LF）；内容按原值使用（token 值不得含空白）。容器/编排优先只读挂载 Secret 文件（K8s Secret、Docker secret）；服务器 `_FILE` 不强制 0600（K8s 挂载常见 0444），但建议 0400/0600 且仅服务 UID 可读。`CONTAINIX_TLS_KEY_FILE` 与 `CONTAINIX_KEYRING_FILE` 本身即显式文件路径变量，不是派生 `_FILE`；Agent 的 `CONTAINIX_AGENT_TOKEN` 与 `CONTAINIX_AGENT_ENROLLMENT_TOKEN` **不派生** `_FILE` 变体（Agent 凭据文件使用 `CONTAINIX_AGENT_CREDENTIAL_FILE` 并执行严格 0600/属主校验，ADR 0022）。
 - 所有校验在绑定监听端口前完成；错误日志只输出变量名与失败规则，**不得输出值**（尤其秘密）。配置变更通过重启生效；TLS 证书/密钥、密钥环与令牌不在运行期热加载（需要轮换时按优雅停机/滚动更新执行）。
-- 密钥环文件（`CONTAINIX_KEYRING_FILE`）格式由 #37/#41 定稿；本文只固定其用途、缺失/损坏时的 fail-closed 语义与备份要求（§3.2、§7.4）。
+- 密钥环文件（`CONTAINIX_KEYRING_FILE`）的 v1 JSON 格式、字段/状态（主用/次用/退役）与校验语义已由 #37 形成草案（见[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)与 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)，待评审）；本文固定其用途、缺失/损坏时的 fail-closed 语义与备份要求（§3.2、§7.4），#41 实现加载与轮换、#38 负责路径读取与启动校验。
 - **实现边界**：§3.2.1–§3.2.5 的服务端变量、`_FILE` 读取与启动校验由 #38 在 `internal/config` 与组合根落地（#42 消费日志/指标/探针/pprof 配置，#103/#117 消费外挂工具配置，#122 消费存储路径，#37/#41 消费 `CONTAINIX_KEYRING_FILE`）；§3.2.6 的 Agent 进程配置由 #76 解析，#38 不加载 Agent 配置；`.env.example` 由 #38 创建。
 
 ### 3.2 服务端配置变量
@@ -158,7 +158,7 @@
 
 | 变量 | 默认值 | 校验与失败语义 | 说明 |
 | --- | --- | --- | --- |
-| `CONTAINIX_KEYRING_FILE` | 空（开发可缺省） | 秘密文件路径；存在任何 HA/多进程信号时必填且启动校验可读/合法并含共享游标签名密钥；非法启动失败；格式由 #37/#41 定稿 | 承载 `*_encrypted` 信封密钥（至少 32 字节 AES-256-GCM 类密钥）、游标签名 HMAC 密钥与可选审计锚点 HMAC 密钥；缺失时任何加密写入 fail-closed（绝不回退明文），审计锚点 `enabled=false`；单进程缺省且无游标密钥时允许进程内临时密钥（重启后旧游标 `400 INVALID_CURSOR`）。 |
+| `CONTAINIX_KEYRING_FILE` | 空（开发可缺省） | 秘密文件路径；v1 JSON 格式见[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)（草案，待评审）：≤256 KiB、严格 JSON、最多 64 条；存在任何 HA/多进程信号时必填且启动校验可读/合法并含 `cursor` 主用密钥（共享游标签名密钥）；任何非法/歧义/当前 provider 不支持的算法均启动失败且不监听 | 承载 `*_encrypted` 信封密钥（`envelope` 用途，标准 profile 为 32 字节 AES-256-GCM 密钥）、`cursor` 游标签名 HMAC 密钥与可选 `audit_anchor` 审计锚点 HMAC 密钥；state 为 `primary`/`secondary`/`retired`（主用唯一可写/次用只读/退役无材料）；缺失时任何加密写入 fail-closed（`ErrKeyringMissing`，绝不回退明文），审计锚点 `enabled=false`；单进程缺省且无游标密钥时允许进程内临时密钥（重启后旧游标 `400 INVALID_CURSOR`）；无热加载与密钥材料环境变量。 |
 | `CONTAINIX_SCAN_BACKEND` | `none` | 枚举 `none`/`trivy-cli`；非法启动失败 | 对应矩阵 `SCAN_BACKEND`；默认 `none` 不启用外部扫描器；是否暴露扫描路由还受 `modules.image_scan`（默认关闭）门控。 |
 | `CONTAINIX_TRIVY_BIN` | `trivy` | 可执行文件名或绝对路径；惰性探测，见 §6.3 | 锁定的 Trivy CLI 版本 `0.77.0`；缺失/不可执行/版本不符时扫描失败为 `SCAN_UNAVAILABLE`，不阻断未使用时启动。 |
 | `CONTAINIX_TRIVY_TIMEOUT` | `5m` | 时长 `30s..30m`；非法启动失败 | 传给 Trivy `--timeout` 并作为进程上下文上限基础（+30s 终止宽限）。 |
@@ -561,7 +561,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 - 日常：监控 `/ready`（数据库/存储写探测）、`/health`、磁盘/卷容量、备份成功与校验、Trivy DB 新鲜度（离线环境）、Helm/Trivy 版本一致性、证书与密钥环到期、leader 租约指标、限流拒绝与 5xx 率。
 - 排空/滚动升级：发送 SIGTERM 后副本停止新连接/转发、释放 leader/Agent 租约、关闭长连接、等待 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s）；多副本 `api` 无粘性会话，逐副本排空；SQLite 单进程升级需安排停服窗口。
 - 证书轮换：反代/内置 TLS 证书与私钥替换后滚动重启；HSTS 长期缓存注意 includeSubDomains 前提；不要关闭证书校验。
-- 密钥轮换：按 #41 接口/流程新增 key_id；备份新密钥环；旧密钥保留至所有历史密文/锚点过期/轮换完成。
+- 密钥轮换：按 ADR 0025/密码套件规格的两阶段流程（新 key_id 先以 `secondary` 分发到全部副本，再提升 `primary`、旧密钥降为 `secondary`，需要时用 `Rotator` 双读单写 CAS 重加密，确认无引用且锚点保留期结束后退役）执行；备份新密钥环；旧密钥保留至所有历史密文/锚点过期/轮换完成；回滚主用时保留曾写入的新密钥为 `secondary`，不得删除曾用密钥。
 - 外挂工具离线更新：在每个副本本地 Trivy 缓存预置新 DB（不要共享 BoltDB）；验证 `trivy version -f json` 元数据；Helm 升级按发布说明更新镜像/版本并先灰度。
 - 事故恢复：先隔离故障副本，再执行对应 §7.2/§7.3 恢复；保留原数据/日志作为证据；恢复后校验审计链与权限。
 
@@ -570,7 +570,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 ### 8.1 构建与运行时内容
 
 - **多阶段构建**：Web 资源阶段（Node/pnpm/esbuild/Tailwind）生成内嵌静态资源；Go 构建阶段 `CGO_ENABLED=0` 编译 `containix` 与 `containix-agent`（`-trimpath`、剥离符号可选）；运行阶段仅包含构建产物、必要元数据与 CA 证书，不包含 Node、npm、pnpm、Next.js、nginx、shell、包管理器或编译器。构建上下文使用白名单 `.dockerignore`，文档、测试、Git 历史与本地临时文件不进入镜像。
-- 二进制约束：服务端/Agent 二进制纯 Go 静态链接（`CGO_ENABLED=0`，公开二进制不包含国密实现）；`file`/`ldd` 验证无动态解释器/共享库依赖。镜像内 Helm 4.3.3 与 Trivy 0.77.0 使用官方静态 Linux 二进制并校验 SHA-256；运行阶段不执行 shell 脚本。
+- 二进制约束：服务端/Agent 二进制纯 Go 静态链接（`CGO_ENABLED=0`，公开二进制不包含国密/私有实现）；`file`/`ldd` 验证无动态解释器/共享库依赖；`mise run crypto-check`（静态）与 `mise run build` 的 `go run ./tools/cryptocheck -binary dist/containix -binary dist/containix-agent` 以及 Dockerfile 构建阶段的 `go run ./tools/cryptocheck -binary-only -binary /out/containix -binary /out/containix-agent`（二进制 build info/依赖/字符串/符号）验证公开产物无私有/SM 实现，私有构建只允许 `containix_private_crypto` 私有叠加层且不进入公开镜像。镜像内 Helm 4.3.3 与 Trivy 0.77.0 使用官方静态 Linux 二进制并校验 SHA-256；运行阶段不执行 shell 脚本。
 - 运行时基础镜像：优先 `gcr.io/distroless/static`（或同等级静态只读契约的非 root 基础镜像），固定 UID/GID `65532:65532`；包含 CA 证书（供 Helm/Trivy/出站 HTTPS 校验，不关闭证书校验）。运行时镜像不含应用私有密钥、配置、数据库、备份或用户文件；`/app` 与 `/usr/local/bin` 只读。
 - 当前骨架偏差（待 #153 修复）：现有 `Dockerfile` 将 `containix` 与 `containix-agent` 同时复制进运行镜像、未包含 Helm/Trivy 二进制、运行基础镜像 tag 未固定摘要、无 SBOM/签名；现有 `deploy/docker-compose.yml` 只有 server 基础示例、无健康检查/Agent；#153/#154 必须按本节落地并更新镜像检查。基线文档不声称这些已实现。
 
@@ -611,7 +611,8 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 
 | 承接 | 最低必测断言/落点 |
 | --- | --- |
-| #38 配置与组合根 | 环境变量/四个 `_FILE` 变体互斥与裁剪、类型/枚举/时长/URL/CIDR 校验（`INTERNAL_URL` 单末尾 `/` 归一化）、SQLite×角色/HA/内部变量 fail-closed、`ROLE=api/worker` + `HA_ENABLED=false` 单 api+单 worker 语义与多副本 `HA_ENABLED=true` 缺失令牌/`INTERNAL_URL` fail-closed、HA 共享路径/密钥环校验、非法配置非零退出不监听、秘密不出错、`ROLE` 启动行为；`internal/config` 表驱动测试。 |
+| #38 配置与组合根 | 环境变量/四个 `_FILE` 变体互斥与裁剪、类型/枚举/时长/URL/CIDR 校验（`INTERNAL_URL` 单末尾 `/` 归一化）、SQLite×角色/HA/内部变量 fail-closed、`ROLE=api/worker` + `HA_ENABLED=false` 单 api+单 worker 语义与多副本 `HA_ENABLED=true` 缺失令牌/`INTERNAL_URL` fail-closed、HA 共享路径/密钥环校验（读取 `CONTAINIX_KEYRING_FILE`、空/缺失/非法/不支持算法 fail-closed、HA/多进程要求 `cursor` 主用密钥）、非法配置非零退出不监听、秘密不出错、`ROLE` 启动行为；`internal/config` 表驱动测试。 |
+| #37/#41 CryptoSuite 与密钥环 | `internal/crypto` 契约/常量/错误与 v1 信封/AAD/上下文/上限/严格解析测试；密钥环主用/次用/退役与双读单写/CAS 重加密/并发/回滚/审计锚点/游标衔接；`tools/cryptocheck` 静态与二进制 no-SM 检查、CI/Dockerfile 接入与防误报测试；标准 provider/密钥环加载与轮换由 #41 实现（当前仅契约骨架与检查门禁）。 |
 | #42 可观测性与中间件 | 请求 ID 生成/覆盖/透传、slog JSON 字段与脱敏字段表、采样仅限成功访问、`/metrics` `ops_token`/文本格式/令牌保护/未配置 404/纯文本 401 例外/限流豁免/低基数标签、`/health` 无依赖、`/ready` 依赖+5s 缓存+503 不泄露、pprof 默认 404/令牌保护/单一 `/debug/pprof/` 前缀 RouteMeta 下 handler 分发固定子路径与校验命名 profile 白名单（未知 404）/显式注册非 `DefaultServeMux`、探针固定 `RouteMeta` 注册与安全头/CSP/HSTS；`internal/httpx`、`internal/observability` 等测试。 |
 | #43 路由注册表 | `RouteMeta` 新增 `ops_token` 枚举、`operation_id` 对 probe 必填、固定 `probe.*` id/operation_id（含 pprof 单一 `/debug/pprof/` 前缀 `probe.pprof.index.get`/`getPprofIndex`）、`/debug/pprof/` 唯一固定前缀模板放行并拒绝其他末尾 `/` 或 catch-all 路由模板、RouteMeta 不解析 profile 名称（命名 profile 白名单与未知 404 由 handler/测试校验）、探针不进入公开 OpenAPI 与 `/access-surface`；`internal/httpx` 测试。 |
 | #76/#81 Agent 运行时/凭据 | 凭据文件 `O_NOFOLLOW`/普通文件/属主/0600 校验，文件存在但非法时拒绝启动/重载且绝不回退 `CONTAINIX_AGENT_TOKEN`；与 token 同时配置且文件有效时文件优先（token 忽略）；首次入网前文件缺失仅当配置 `CONTAINIX_AGENT_ENROLLMENT_TOKEN` 时允许，否则启动失败；同目录临时文件 0600+fsync+rename 原子写；SIGHUP/文件变更重载清除旧值；`CONTAINIX_AGENT_TOKEN`/`ENROLLMENT_TOKEN` 不派生 `_FILE`、不写入日志/指标/崩溃转储；ENV-10 策略（denylist 祖先规则、`Content-Length`/有界读取/403 不转发等）；Agent 运行时/策略单测与真实反代集成。 |
@@ -634,7 +635,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
   2. 端口：worker 专用运维端口默认 `:8091` 与 `CONTAINIX_WORKER_ADDR` 命名；是否允许 `api`/`all` 另配独立运维端口。
   3. 可信代理头优先级：`Forwarded` 优先于 `X-Forwarded-*`、`X-Forwarded-Port`/`X-Real-IP` 忽略的取舍；是否需要在受信代理场景支持多值 `X-Forwarded-Proto`。
   4. 内置 TLS 证书/密钥是否要求 SIGHUP 热加载（当前滚动重启）；`CONTAINIX_PUBLIC_ORIGIN` 是否在 HA 强制必填（当前推荐但允许推导）。
-  5. 密钥环格式/字段名与单进程临时游标密钥策略（由 #37/#41 定稿，本文固定缺失 fail-closed 与备份要求）；`CONTAINIX_KEYRING_FILE` 是否细分为独立 HMAC/加密变量。
+  5. 密钥环格式/字段名与单进程临时游标密钥策略已由 #37 形成草案（[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)/[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)，待评审；本文固定缺失 fail-closed 与备份要求）；待评审确认是否进一步细分为独立 HMAC/加密变量。
   6. 镜像扫描输入采用本地 tar 归档传递（当前基线，避免扫描器访问 Docker socket/注册表凭据）与 Trivy 分布式缓存/离线 DB 预置方式；Helm 写路径是否启用 `--rollback-on-failure`（当前不启用、显式 rollback 接口）。
   7. SBOM 格式/签名工具/来源证明实现与镜像仓库布局（#156 选型并记录）；PostgreSQL 除 18.x 外的支持矩阵。
 - **已知风险**：

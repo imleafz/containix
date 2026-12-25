@@ -160,7 +160,7 @@ jobs:
           name: web-assets
           path: internal/ui/static
       - name: 格式与静态检查
-        run: mise run fmt-check && mise run lint
+        run: mise run fmt-check && mise run lint && mise run crypto-check
       - name: 单元测试
         run: mise run test
       - name: 构建二进制

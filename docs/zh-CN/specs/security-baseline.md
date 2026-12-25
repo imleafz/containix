@@ -8,10 +8,11 @@
 
 ## 1. 令牌、哈希与凭据格式
 
-- 所有随机令牌使用 `crypto/rand` 生成 32 字节（256 位）随机值，以无填充 base64url（`base64.RawURLEncoding`，43 字符）编码。
+- 所有随机令牌使用 `crypto/rand`（经 CryptoSuite 随机源能力暴露；标准构建即 `crypto/rand`，私有构建由私有 provider 提供经批准的 CSPRNG，失败 fail-closed）生成 32 字节（256 位）随机值，以无填充 base64url（`base64.RawURLEncoding`，43 字符）编码。
 - 高熵令牌（会话、API Key、一次性挑战/兑换码、节点凭据、SCIM token）只保存 `SHA-256(UTF-8 完整明文字符串)` 的小写十六进制（64 字符），不保存明文；需要展示前缀的列保存明文前 12 个字符。查询按哈希唯一索引定位；需要比较哈希/令牌时使用常量时间比较。
 - 不得静默截断、规范化或大小写折叠令牌；格式非法直接按无效凭据处理。节点凭据明文固定为 **48 字符**：`cnxn_`（5 字符）+ 32 字节随机值的无填充 base64url（43 字符）；格式校验必须严格检查总长、前缀、无 `=` 填充、仅 URL 安全字母表且解码恰为 32 字节（实现参照 `internal/tunnel/protocol.ValidNodeCredentialFormat`），不合格不进入哈希比较/数据库查询，直接按无效凭据拒绝。
 - 口令不属于高熵令牌，必须使用 Argon2id（见第 3 节），禁止用 SHA-256 等快速哈希存储口令。
+- CryptoSuite 能力边界、v1 信封与持久化格式约束见[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)与 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）：令牌/审计行 SHA-256 十六进制哈希格式、Argon2id PHC 与 TOTP 参数在 v0.1 标准 profile 固定；`*_encrypted` 列使用 v1 JSON 信封（`v`/`alg`/`key_id`/`nonce`/`ciphertext`/`context`，AAD 上下文绑定），密钥仅来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役）；不得因私有 provider 存在静默改变持久化格式或协议算法，错误语义/常量时间/无隐式回退同该规格。
 
 | 凭据/用途 | 明文格式 | 存储 | 展示前缀 | 有效期/一次性 | 备注 |
 | --- | --- | --- | --- | --- | --- |
@@ -89,7 +90,7 @@
 
 ### 3.2 TOTP
 
-- 参数固定：HMAC-SHA1、6 位数字、周期 30 秒、`T0=0`（RFC 6238 默认）；secret 为 20 字节随机值，base32 无填充展示，配置 URI 为 `otpauth://totp/Containix:<email>?secret=...&issuer=Containix&algorithm=SHA1&digits=6&period=30`；secret 以 #41 信封存于 `user_totp.secret_encrypted`，仅 setup 响应返回一次。
+- 参数固定：HMAC-SHA1、6 位数字、周期 30 秒、`T0=0`（RFC 6238 默认）；secret 为 20 字节随机值，base32 无填充展示，配置 URI 为 `otpauth://totp/Containix:<email>?secret=...&issuer=Containix&algorithm=SHA1&digits=6&period=30`；secret 以 v1 信封（#41 实现，格式见[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)）存于 `user_totp.secret_encrypted`，上下文为 `containix:v1:user_totp.secret_encrypted:<user_id>`，仅 setup 响应返回一次。
 - 验证窗口：接受当前步与前/后各 1 步（`t-1, t, t+1`，±30 秒），最多 3 个候选；验证必须常量时间比较并拒绝重放：将接受的步边界（`step*30000` 的 UTC 毫秒）写入 `user_totp.last_used_at`，使用条件更新 `WHERE user_id=? AND (last_used_at IS NULL OR last_used_at < ?)`，影响 0 行即视为重放失败。多副本下由数据库条件更新保证一次性。
 - **`security.otp_enabled` 强制语义**：默认 `false`（未开启时 TOTP 功能关闭）。为 `false` 时：`POST /api/v1/totp/setup`、`verify`、`enable`、`disable` 均返回 `403 FEATURE_DISABLED`；登录不要求也不接受 TOTP 预认证（已存在的 `user_totp.enabled=1` 行保留但暂停强制）；管理员解绑 `DELETE /api/v1/users/{id}/totp` 仍可按 `user:update` 清理并审计。为 `true` 时：已启用 TOTP 的用户登录必须完成 `verify-mfa`，`setup`/`verify`/`enable`/`disable` 可用。设置变更按 `settings:update` 写强制审计。
 - 启用流程：已认证用户 `POST /api/v1/totp/setup`（需 CSRF，返回 secret/URI/二维码一次）→ `POST /api/v1/totp/verify` 或 `POST /api/v1/totp/enable` 提交有效验证码 → 置 `enabled=1`、`confirmed_at`，递增会话代际并轮换当前会话。**已启用 TOTP（`enabled=1`）时重复 `POST /api/v1/totp/setup` 必须拒绝（`409 TOTP_ALREADY_ENABLED`，已由 [API 契约规格](./api-contract.md)定稿）**；未启用但存在待确认 secret 时允许重新 setup 覆盖 `secret_encrypted` 并清空 `confirmed_at`。禁用 `POST /api/v1/totp/disable` 需当前口令+有效 TOTP；管理员解绑 `DELETE /api/v1/users/{id}/totp` 需 `user:update` 并写审计。
@@ -339,6 +340,7 @@
 | SSRF/上传/路径 | 全球单播白名单 + 显式禁止表（含 `::/96`、`2002::/16`、`2001::/32`、`192.88.99.0/24`）；`allow_private_target=1` 仍拒元数据/链路本地/保留地址；DNS 重绑定固定 IP；重定向/代理禁用；图像类型/像素/动画/重编码；`openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS)`/逐级 `openat+O_NOFOLLOW` 消除 TOCTOU；64 MiB 限额 | #69/#121/#122/#124 |
 | 头/CSP/缓存/CORS/脱敏 | 安全头与 CSP nonce/禁止内联脚本与样式属性（`style-src-attr 'none'`）；`no-store`/ETag/immutable；无 CORS 头；日志/错误/审计脱敏字段表；日志注入换行处理；脱敏措辞按 #66；Web 端零 CSP violation、CodeMirror `cspNonce` 与 xterm 严格 CSP 准入（或降级）按 [Web UI 工程规范](./web-ui-conventions.md) 5.4/9 验证 | #42/#43/#150 |
 | 限流 | 两阶段（预认证 IP 兜底+公开认证端点有界账号预提取→认证后主体档）；畸形/非 UTF-8/超长标识不建账号桶且仍耗 IP；各档位 429 + `Retry-After`、认证双维度、豁免路径、本地作用域与 fail-open | #54 |
+| CryptoSuite/信封/密钥环 | v1 信封六字段严格解析/AAD/上下文绑定/大小上限/错误不泄露；标准 profile AES-256-GCM/HMAC-SHA256/SHA-256/Argon2id 与错误/常量时间/无隐式回退；密钥环主用/次用/退役、启动校验 fail-closed、双读单写/CAS 重加密与回滚、审计锚点/游标/各 `*_encrypted` 列衔接；公开构建与 `containix-agent` 的 no-SM 静态与二进制检查 | #37/#38/#41/#49/#51/#66/#76/#77/#107/#118/#125/#126/#132/#133/#136/#137/#153/#156 |
 
 ## 12. 来源
 
@@ -368,3 +370,4 @@
 - IANA IPv4/IPv6 Special-Purpose Address Registries：https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml · https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml
 - MDN `Set-Cookie`：https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie
 - MDN `Clear-Site-Data`：https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Clear-Site-Data
+- CryptoSuite、信封与密钥环：[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)、[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）；Go 1.27.5 `crypto/cipher`/`crypto/aes`/`crypto/rand`/`crypto/hmac`/`crypto/sha256` 与 NIST SP 800-38D/SP 800-57 来源见该规格 §11。

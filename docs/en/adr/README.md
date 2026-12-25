@@ -26,5 +26,6 @@
 - [0022 Agent runtime, proxy policy and version compatibility](./0022-agent-runtime-policy-and-version-compatibility.md) (draft, pending review)
 - [0023 Deployment topology, configuration and observability baseline](./0023-deployment-config-observability-baseline.md) (draft, pending review)
 - [0024 Persistence backup, external tooling and image baseline](./0024-operations-tooling-image-baseline.md) (draft, pending review)
+- [0025 CryptoSuite contract, private assembly and key rotation](./0025-crypto-suite-private-assembly-and-key-rotation.md) (draft, pending review)
 
 Use [template.md](./template.md) for new records. An ADR is effective only after being listed here. Status uses "Draft (pending review)" or "Adopted (pending owner confirmation)"; records not yet reviewed must not be marked adopted.

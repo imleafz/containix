@@ -4,6 +4,9 @@
 !cmd/**
 !internal/
 !internal/**
+!tools/
+!tools/cryptocheck/
+!tools/cryptocheck/main.go
 !web/
 !web/**
 !schema/

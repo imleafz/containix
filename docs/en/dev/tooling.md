@@ -25,6 +25,11 @@ Before changing a dependency, framework API, configuration or action, consult th
 | Kubernetes probe semantics | https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/ | checked 2026-12-25 |
 | Prometheus exposition/naming | https://prometheus.io/docs/instrumenting/exposition_formats/ · https://prometheus.io/docs/practices/naming/ | text 0.0.4; checked 2026-12-25 |
 | SQLite online backup/WAL | https://www.sqlite.org/backup.html · https://www.sqlite.org/wal.html | checked 2026-12-25 |
+| Go build constraints, internal and plugin | https://go.dev/cmd/go · https://go.dev/doc/modules/layout · https://pkg.go.dev/plugin | Go 1.27.5; checked 2026-12-25 |
+| Go standard-library crypto APIs (GCM/AES/HMAC/SHA-256/HKDF/rand/subtle) | https://pkg.go.dev/crypto/cipher · https://pkg.go.dev/crypto/aes · https://pkg.go.dev/crypto/hmac · https://pkg.go.dev/crypto/sha256 · https://pkg.go.dev/crypto/hkdf · https://pkg.go.dev/crypto/rand · https://pkg.go.dev/crypto/subtle | Go 1.27.5; verified with local `go doc` on 2026-12-25 |
+| AES-GCM and key management | https://csrc.nist.gov/pubs/sp/800/38/d/final · https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final · https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html · https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html · https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html | NIST SP 800-38D (2007); SP 800-57 Part 1 Rev. 5 (2020); OWASP Cheat Sheets; checked 2026-12-25 |
+| Public ShangMi standards (standard numbers/scope references only) | GM/T 0002-2012 SM4, GM/T 0003-2012 SM2 (Parts 1–5), GM/T 0004-2012 SM3, GM/T 0009-2012 SM2 usage; GB/T 32907-2016, GB/T 32918.1–5, GB/T 32905-2016, GB/T 35276-2017; https://www.oscca.gov.cn · http://www.gmbz.org.cn · https://niccs.org.cn/niccs/Notice/pc/content/content_1937429502295019520.html | checked 2026-12-25; no algorithm implementation |
+| CryptoSuite/keyring contract | [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) · [CryptoSuite, Private Assembly and Keyring Specification](../specs/crypto-suite-and-keyring.md) | draft, pending review (#37) |
 
 ## Pinned GitHub Actions versions
 

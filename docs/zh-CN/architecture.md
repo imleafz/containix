@@ -31,3 +31,4 @@ Agent 仅出站并经服务端单端口的 `GET /api/v1/agent/tunnel`（WebSocke
 - PostgreSQL 选主使用数据库租约表与递增围栏（ADR 0007）；Agent 隧道按节点归属租约固定在持有副本，其他副本经 `/internal/*` 转发，排空释放租约（ADR 0011）；后台任务经数据库任务表与租约分配（ADR 0015）。
 - 领域状态与 outbox 行同事务提交；PostgreSQL `LISTEN/NOTIFY` 仅作唤醒提示并有轮询兜底，SQLite 使用进程内广播（ADR 0009）。SSE 事件流以单调游标续传，截断先发 `reset`（ADR 0010）。
 - 持久文件放共享 `STORAGE_DIR`，多副本必须显式非默认路径并依赖共享卷与 `/ready` 写探测（ADR 0014）；限流为按副本本地令牌桶（ADR 0012）；审计采用按副本哈希链 + HMAC-SHA256 锚点（ADR 0013）。
+- 密码边界：CryptoSuite 契约与信封/密钥环格式位于 `internal/crypto`，公开默认构建只注册标准密码 provider（AES-256-GCM 信封、HMAC-SHA256、SHA-256、HKDF-SHA256、Argon2id 等）；`*_encrypted` 列存 v1 JSON 信封（`v`/`alg`/`key_id`/`nonce`/`ciphertext`/`context`，上下文绑定 AAD），密钥仅来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役，两阶段滚动重启轮换与双读单写重加密）；私有国密实现通过同模块路径私有叠加层与 `containix_private_crypto` 构建标签注入，公开仓库/二进制不含私有或国密实现，由 `mise run crypto-check` 与构建产物检查门禁；详见[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)与 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）。

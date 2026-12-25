@@ -26,5 +26,6 @@
 - [0022 Agent 运行时、代理策略与版本兼容](./0022-agent-runtime-policy-and-version-compatibility.md)（草案，待评审）
 - [0023 部署拓扑、配置与可观测性基线](./0023-deployment-config-observability-baseline.md)（草案，待评审）
 - [0024 持久化备份、外挂工具与镜像基线](./0024-operations-tooling-image-baseline.md)（草案，待评审）
+- [0025 CryptoSuite 契约、私有装配与密钥轮换](./0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）
 
 新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。状态使用“草案（待评审）”或“已采纳（待负责人确认）”；未评审通过的记录不得标注为已采纳。

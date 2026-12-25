@@ -12,7 +12,7 @@
 
 - 链模型：每个服务器实例启动注册一条独立审计链 `chain_id`，链内 `chain_seq` 从 1 递增；行至少含 `chain_id`、`chain_seq`、`prev_hash`、`row_hash`。行哈希为 SHA-256 对规范序列化行内容与 `prev_hash` 串联；创世前驱为全零哈希。每副本单写者串行追加，避免全局链争用。
 - 锚点：leader 周期性封锚，默认每 5 分钟或每链 100 行（先到者），覆盖连续 `from_seq..to_seq`，记录 `head_hash`、活跃 `key_id`、HMAC-SHA256 `mac` 与前一个锚点的 MAC；关停让位前封锚。锚点连续覆盖缺失视为篡改或异常。
-- 密钥与轮换：签名密钥由配置/密钥环提供（变量与 CryptoSuite 接缝由 #37 定稿），至少 32 字节随机密钥；HMAC 输入包含 `key_id`；新锚点使用活跃密钥，历史密钥保留用于验签；未知 `key_id` 校验失败/不可验证，不得判为通过；密钥不得出现在日志、接口或审计行。未配置密钥：不写锚点、`GET /audit/attestation` 返回 `enabled=false`、`POST /audit/attestation/verify` 返回 403 `FEATURE_DISABLED`。
+- 密钥与轮换：签名密钥由 `CONTAINIX_KEYRING_FILE` 的 `audit_anchor` 用途密钥提供（格式、主用/次用/退役与两阶段轮换见[密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md)与 [ADR 0025](./0025-crypto-suite-private-assembly-and-key-rotation.md)，草案待评审），至少 32 字节随机密钥；HMAC 算法由密钥环条目 `alg` 决定（公开标准 profile 为 HMAC-SHA256），输入包含 `key_id`；新锚点使用当前 `primary` 主用密钥，`secondary` 历史密钥保留用于验签（不重签历史锚点）；`retired`/未知 `key_id` 校验失败/不可验证，不得判为通过；密钥不得出现在日志、接口或审计行。未配置密钥（无密钥环或无 `audit_anchor` 用途）：不写锚点、`GET /audit/attestation` 返回 `enabled=false`、`POST /audit/attestation/verify` 返回 403 `FEATURE_DISABLED`。
 - 保留清理：清理事务先写签名 `kind=prune` 标记（记录链、裁剪到的序号与边界哈希）并推进链裁剪水位，再删除过期行；校验把被 `prune` 覆盖的缺口视为合法删除。清理由单例（leader 或任务队列租约）执行，并写 `audit.retention_applied` 强制审计。
 - 校验接口：`GET /audit/attestation` 返回启用状态、活跃/历史 `key_id`（仅标识）、逐链摘要（首尾序号、已封锚、已裁剪、未封尾长度）与已知限制；`POST /audit/attestation/verify` 校验保留范围内行哈希、链序、锚点 MAC/连续覆盖与 `prune` 标记，默认全量保留数据（范围参数由 #66 在 [ADR 0019](./0019-api-contract-and-route-conventions.md)/API 契约规格内定稿并在 OpenAPI 声明），返回 `valid`、逐链结果与首个失败位置且不泄露敏感值。
 - 写入失败：变更操作审计行与业务变更同事务，失败整体回滚（fail-closed）；认证/拒绝等独立安全事件同步写入，失败返回 503 并记错误，不得静默成功。
