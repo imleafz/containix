@@ -6,11 +6,11 @@
 >
 > 范围：以旧实现（Rust 版）`SPEC` v0.10.0 与 `KNOWN_LIMITATIONS` v0.10.0 为输入，逐项列出 v0.1.0 目标能力面、页面/路由、API 资源与权限、验收方式，以及 API/API Key 保留项、旧兼容字段与延期/移出项处置。
 >
-> 来源快照：旧实现 `containix-rust`（私有仓库 `imleafz/containix-rust`）commit `150c43c4242d3807c7b3c49c5df5fcc0c1ebd30c`（2026-11-23，`docs(release): 回填 v0.11.0 验收记录`），在 issue #29 工作树以浅克隆查阅：`.tmp/containix-rust-old/`（不入库）。依据文件：`docs/SPEC.md`（声明版本 v0.10.0，更新 2026-11-23）、`docs/KNOWN_LIMITATIONS.md`（同版本/日期）、`docs/specs/01..28`、`contract/openapi-3.0.3.json`（366 path+method、244 条路径）、`crates/http/src/routes/access_surface.rs`、`crates/authz/src/catalog.rs`、`crates/http/src/settings.rs`。旧仓库不挂外链，快照仅作审阅输入。
+> 来源快照：旧实现（Rust 版）私有仓库的审阅快照（具体仓库位置与提交标识仅保存在评审归档，按[发布脱敏口径](../dev/release.md)不写入公开文档），在本次工作树以浅克隆查阅：`.tmp/containix-rust-old/`（不入库，仅作审阅输入）。依据文件：`docs/SPEC.md`（声明版本 v0.10.0，更新 2026-11-23）、`docs/KNOWN_LIMITATIONS.md`（同版本/日期）、`docs/specs/01..28`、`contract/openapi-3.0.3.json`（366 path+method、244 条路径）、`crates/http/src/routes/access_surface.rs`、`crates/authz/src/catalog.rs`、`crates/http/src/settings.rs`。
 >
 > 关系：产品范围见[产品规格](../spec.md)，非功能决策见 [ADR](../adr/README.md)，测试分层见[测试](../dev/testing.md)，人工界面验收见[人工界面验收清单](../dev/manual-ui-checklist.md)。具体 OpenAPI 契约、错误外壳与路由元数据由 #33/#43 定稿；权限目录与认证细节由 #32 定稿；schema 由 #31 定稿；本文只固定功能面映射与处置，不替代这些文档。
 >
-> 约定：页面路由写完整规范路径，不带 locale 前缀；本地化前缀/切换方式由 Web 工程规范（#34/#45）决定。API 路径统一省略 `/api/v1` 前缀后**完整书写**，不省略资源段、环境前缀或对象段（例：`/environments/{envId}/files/content`，而非 `/files/content`）；非 `/api/v1` 路由（`/health`、`/ready`、`/metrics`、`/events/stream`、`/internal/...`）写完整根路径。权限表达式沿用旧实现 `resource:action` 命名，最终目录与动作集以 #32/#57 为准。
+> 约定：页面路由写完整规范路径，不带 locale 前缀；本地化前缀/切换方式由 Web 工程规范（#34/#45）决定。API 路径统一省略 `/api/v1` 前缀后**完整书写**，不省略资源段、环境前缀或对象段（例：`/environments/{envId}/files/content`，而非 `/files/content`）；SSE 事件流同样位于 `/api/v1/events/stream`（表中按本约定写作 `/events/stream`）。非 `/api/v1` 路由（`/health`、`/ready`、`/metrics`、`/internal/...`）写完整根路径。权限表达式沿用旧实现 `resource:action` 命名，最终目录与动作集以 #32/#57 为准。
 
 ## 1. 图例与验收方式
 
@@ -53,7 +53,7 @@
 | ENV-03 | 环境标签与环境安全策略 | `/environments/{envId}` 安全策略区块 | `GET /environments/{envId}/tags`、`PUT /environments/{envId}/tags`、`GET /environments/{envId}/security-policy`、`PUT /environments/{envId}/security-policy` | 读 `environment:read`、写 `environment:update`；七个正向 `allow_*` 默认全放行，只约束新动作；拒绝 403 `OPERATION_NOT_ALLOWED` 带 `data.restriction`；`allow_node_file_write` 对平台管理员同样生效 | `U` `DB` `IT` `UI` | 目标（M3/M4）；`allow_devices` 见兼容字段处置 |
 | ENV-04 | 入网凭据、部署命令与轮换 | `/environments/{envId}/nodes`（部署命令复制对话框） | `GET /environments/{envId}/deployment`、`POST /environments/{envId}/enrollment/rotate` | 平台 `node:manage` + 环境可见性预检；响应含明文 enrollment secret；轮换使旧凭据失效；不得向只读角色返回 join token | `U` `IT` `E2E` `UI` | 目标（M3） |
 | ENV-05 | 环境节点/Agent 节点列表、能力、版本兼容、吊销 | `/environments/{envId}/nodes`（按环境模式/类型呈现 Agent 节点与 Swarm 节点视图） | `GET /environments/{envId}/nodes`、`GET /environments/{envId}/nodes/{nodeId}/capabilities`、`POST /environments/{envId}/nodes/{nodeId}/revoke` | `node:list` `node:read` `node:manage`；展示逐节点版本兼容、兼容窗口、版本分布、收敛度；吊销断隧道 | `U` `DB` `IT` `E2E` `UI` | 目标（M3）；兼容矩阵由 #35/#36 落 ADR |
-| ENV-06 | 单一 SSE 事件流、活动中心、长任务进度 | `/` 活动中心；`/environments/{envId}/events` 环境事件页 | `GET /events/stream`（SSE；JSON 事件与 HTML 片段流）；同源 outbox 事件与 `activity` 主题 | 已认证；按环境可见性 + 对象归属过滤；断线按单调游标补拉，截断先发 `reset`；SSE/WS 授权按 ADR 0004 重新校验 | `U` `DB` `IT` `E2E` `UI` | 目标（M3/M4/M6）；事件总线、游标与 outbox 细节 #44/#30 |
+| ENV-06 | 单一 SSE 事件流、活动中心、长任务进度 | `/` 活动中心；`/environments/{envId}/events` 环境事件页 | `GET /events/stream`（即全路径 `/api/v1/events/stream`；SSE，JSON 事件与 HTML 片段流）；同源 outbox 事件与 `activity` 主题 | 已认证；按环境可见性 + 对象归属过滤；断线按单调游标补拉，截断先发 `reset`；SSE/WS 授权按 ADR 0004 重新校验 | `U` `DB` `IT` `E2E` `UI` | 目标（M3/M4/M6）；事件总线、游标与 outbox 细节 #44/#30 |
 | ENV-07 | Docker daemon 事件流 | `/environments/{envId}/events`（环境事件/Docker 事件流） | `GET /docker/{envId}/events`（SSE） | `container:list`；订阅时可见性快照，按事件资源类型过滤；平台只读通道/break-glass 订阅写一条 allow 审计，不逐事件留痕 | `U` `IT` `E2E` `UI` | 目标（M4）；订阅快照与重连语义需与 #32 对齐 |
 | ENV-08 | Agent 注册、隧道、心跳与能力上报 | 无独立页面（`/environments/{envId}/nodes` 部署对话框展示接入命令） | 机器端点：`POST /agent/register`、`GET /agent/tunnel`（二者由旧 SPEC 明确、旧 OpenAPI 未收录）、`GET /agent/compatibility`、`GET /agent/desired-state`、`POST /agent/upgrade-status`、`POST /agent/audit-logs`、`POST /agent/incompatibility-report` | 入网 join token 换节点级凭据；节点凭据绑定 `(node_id, environment_id)` 并可独立吊销；能力定期刷新；yamux 反向代理；协议 v1 细节 #35 | `U` `IT`（真实跨进程 #81） `C` | 目标（M3）；隧道协议与能力名以 #35 为准 |
 | ENV-09 | 归属租约、副本心跳、内部转发与排空 | 无页面 | 内部转发与内部令牌；worker 租约/心跳/GC；内部导出 `POST /internal/scan/export`（根路径，不在 `/api/v1` 下） | 内部服务令牌；归属已变单次刷新重试；排空/退出释放在途连接；SQLite 需跨进程原语时 fail-closed | `U` `DB` `IT` | 目标（M1/M3）；实现决策 #30/#44 |
@@ -133,7 +133,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | API-01 | 版本化 JSON API、OpenAPI 契约、错误模型、分页/过滤与响应外壳 | 无页面 | 全部 `/api/v1` 路由；OpenAPI 3.2.1 契约生成并在 CI 校验；错误码、分页、过滤、校验与 HTML/JSON 映射 | 认证（API Key 或会话，按入口）、模块门控、授权、审计元数据统一声明；页面与 API 共用 service；错误码稳定且结构化 | `U` `C` `IT` | 保留（ADR 0003）；外壳/错误码全集/分页约定由 #33 定稿，路由注册表由 #43 落地 |
 | API-02 | 访问面元数据与菜单/路由守卫/后端门禁同源 | 全部页面导航与按钮显隐 | `GET /access-surface` | 已认证；按作用域返回 `allowed` 与有效权限；无消费方的访问面条目不得登记；HTML 路由在路由表声明认证/权限/CSRF/审计 | `U` `C` | 保留（API/UI 共用元数据）；#43 落地 |
-| API-03 | 健康检查、就绪、指标与可观测性 | 无页面 | `GET /health`、`GET /ready`（真实依赖与写探测，失败 503）、`GET /metrics`（受保护）、受限 pprof；`GET /version` 与现有 `/api/v1/version`（鉴权口径由 #33/#43 定稿） | `/health` 无需认证；`/ready` 无需认证但不泄露敏感细节；`/metrics`/pprof 需保护；结构化 slog JSON 带请求 ID 并脱敏密钥；安全头、CORS、恢复中间件 | `U` `IT` `C` | 目标（M1）；#36/#42 定稿 |
+| API-03 | 健康检查、就绪、指标与可观测性 | 无页面 | `GET /health`、`GET /ready`（真实依赖与写探测，失败 503）、`GET /metrics`（受保护）、受限 pprof；现有 `GET /api/v1/version`（鉴权口径与返回字段由 #33/#43 定稿；旧实现与现有骨架均无根 `/version`，如新增根 `/version` 属目标扩展，由 #36/#42 定稿） | `/health` 无需认证；`/ready` 无需认证但不泄露敏感细节；`/metrics`/pprof 需保护；结构化 slog JSON 带请求 ID 并脱敏密钥；安全头、CORS、恢复中间件 | `U` `IT` `C` | 目标（M1）；#36/#42 定稿 |
 | UI-01 | 通用资源列表数据源抽象与列配置 | `/environments/{envId}/containers`、`/environments/{envId}/images`、`/environments/{envId}/volumes`、`/environments/{envId}/networks` 四类资源列表 | 复用既有列表端点：`GET /docker/{envId}/containers`、`GET /docker/{envId}/images`、`GET /docker/{envId}/volumes`、`GET /docker/{envId}/networks`；无新增后端接口 | 沿用各资源 `list` 权限；不改变后端分页契约；四类列表共用分页/筛选/刷新/loading/error/空态数据源抽象与列显隐/顺序持久化（按列表类型）；本地存储版本不符/JSON 损坏整体回退默认列；新栈以 templ/htmx 组件实现，不照搬旧 React Hook | `U` `E2E` `UI` | 目标（M7）；承接 #45、#148（重交互岛统一收口含表格列配置） |
 
 ## 3. API 与 API Key 保留项
