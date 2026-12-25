@@ -146,7 +146,7 @@ CREATE TABLE child (
 	if child == nil {
 		t.Fatal("missing child table")
 	}
-	if len(child.ForeignKeys) != 1 || !strings.Contains(child.ForeignKeys[0].key(), "parent(id) on delete cascade") {
+	if len(child.ForeignKeys) != 1 || !strings.Contains(child.ForeignKeys[0].Key(), "parent(id) on delete cascade") {
 		t.Fatalf("unexpected foreign keys: %v", child.ForeignKeys)
 	}
 	if len(child.ForeignKeys[0].Columns) != 1 || child.ForeignKeys[0].Columns[0] != "parent_id" {

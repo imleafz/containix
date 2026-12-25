@@ -32,7 +32,7 @@
 
 ## PostgreSQL 与 Chrome
 
-`go`（CI）与 `nightly` 的 `test` job 启动 `postgres:18-alpine` service，健康检查为 `pg_isready -U containix -d containix_test`，并通过 `CONTAINIX_TEST_POSTGRES_DSN=postgres://containix:containix@localhost:55432/containix_test?sslmode=disable` 暴露给测试；尚未使用 PostgreSQL 的测试忽略该变量。该镜像与服务版本是 [PostgreSQL 备份/恢复基线](../specs/deployment-observability-baseline.md) 的验证基线；CI 不安装 Helm/Trivy CLI，外挂工具适配测试使用假二进制，镜像构建/发布校验由 #153/#156 接入 CI/发布流水线。
+`go`（CI）与 `nightly` 的 `test` job 启动 `postgres:18-alpine` service，健康检查为 `pg_isready -U containix -d containix_test`，并通过 `CONTAINIX_TEST_POSTGRES_DSN=postgres://containix:containix@localhost:55432/containix_test?sslmode=disable` 暴露给测试；`internal/store` 的 PostgreSQL 双方言测试读取该 DSN 并为每个测试创建/清理独立 schema，本地未设置该变量时这些用例跳过（`mise run db-up` 可启动 55432 的 dev PostgreSQL）。该镜像与服务版本是 [PostgreSQL 备份/恢复基线](../specs/deployment-observability-baseline.md) 的验证基线；CI 不安装 Helm/Trivy CLI，外挂工具适配测试使用假二进制，镜像构建/发布校验由 #153/#156 接入 CI/发布流水线。
 
 `e2e`（CI 与 nightly）在运行 `mise run test-e2e` 前检查 `google-chrome`/`google-chrome-stable`/`chromium`/`chromium-browser` 可执行文件并输出版本；`ubuntu-latest` 预装 Chrome，缺失时 job 明确失败而不是静默跳过。Ubuntu 24.04+ 的 AppArmor 限制要求测试浏览器关闭 sandbox，因此 CI 设置 `CONTAINIX_E2E_NO_SANDBOX=1`，测试据此给 chromedp 追加 `--no-sandbox`。
 

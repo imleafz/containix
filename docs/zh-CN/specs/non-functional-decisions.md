@@ -168,7 +168,7 @@
 | 代码 | 含义 | mise 任务 | 计划测试位置（下游 issue 落地） |
 | --- | --- | --- | --- |
 | `U` | 单元/规格测试：配置矩阵、状态机、令牌桶、哈希链、游标判定、围栏逻辑 | `mise run test` | `internal/config`、`internal/ha`、`internal/events`、`internal/worker`、`internal/tunnel`（含 `internal/tunnel/protocol` 协议常量/帧编解码规格测试）、`internal/audit`、`internal/httpx`、`internal/storage` |
-| `DB` | 双方言存储测试：SQLite 临时文件库 + PostgreSQL；租约 CAS、SKIP LOCKED、outbox 轮询与水位、审计链 | `mise run test`（PostgreSQL 用例按 `mise run db-up` 启动，由 #40/#47 提供隔离） | `internal/store` 双方言测试 |
+| `DB` | 双方言存储测试：SQLite 临时文件库 + PostgreSQL；schema 初始化/指纹/约束（#40 已落地），租约 CAS、SKIP LOCKED、outbox 轮询与水位、审计链（#44 后续补充） | `mise run test`（PostgreSQL 用例按 `mise run db-up` 启动并导出 `CONTAINIX_TEST_POSTGRES_DSN`，由 #40/#47 提供隔离） | `internal/store` 双方言测试（`internal/schemashape` 形状/指纹） |
 | `IT` | 集成测试：双副本 Server + 真实 Agent、LISTEN 断线与重连、排空/故障转移、共享存储写探测 | `mise run test-integration`（#47/#81 落地） | `internal/ha`、`internal/tunnel`、`internal/events`、`internal/worker` 集成测试 |
 | `E2E` | 关键浏览器流程：活动中心 SSE 断线恢复、`reset` 后刷新、终端/日志流断连提示 | `mise run test-e2e`（依赖 #47/#151） | `e2e/` |
 | `C` | 文档/契约检查：双语镜像、索引、语言切换与链接；限流错误码/枚举一致性 | `mise run docs-check`、`mise run verify` | `tools/docscheck`、契约/路由注册表测试（#33/#43） |
@@ -189,7 +189,7 @@
 - 与既有 ADR 一致：ADR 0001 的 Go 1.27/单模块/标准库优先决定不引入 Redis/etcd/消息队列；ADR 0002 决定 schema 仍为单初始 DDL（表列已由 #31 定稿并见[数据模型](../data-model.md)，本文只固定行为不变量）；ADR 0003 决定路由与契约边界；ADR 0004 决定服务端会话与 SSE/WS 重校验；ADR 0005 决定依赖锁定与 CI 门禁。
 - 与 #29 矩阵一致：SQLite 仅单进程 `ROLE=all`、共享存储默认路径 fail-closed、限流按副本本地、审计防篡改边界、Agent 代理纵深防御等均按矩阵第 5.3 节落实，并把“限流按副本本地（候选）”转为已决策。
 - 未决项（由下游定稿，本文给出约束）：
-  - schema 执行级初始化、Store 双方言驱动、SQLite 临时文件库与结构指纹（#40）；v1.0.0 前迁移框架与升级测试（#160–#162）。
+  - schema 执行级初始化、Store 双方言驱动、SQLite 临时文件库与结构指纹已由 #40 落地（[ADR 0026](../adr/0026-store-dual-dialect-drivers-and-schema-fingerprint.md)，草案待评审）；v1.0.0 前迁移框架与升级测试由 #160–#162 承接；服务层跨表环境一致性与最后 owner 校验由下游 service 测试承接（#99/#100/#101/#140/#125/#129）。
   - 错误外壳、错误码全集与分页/并发/幂等约定已由 #33 文档化为草案（待评审）：见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，实现由 #39/#43/#62 承接；配置项命名汇总与 `.env.example`（#36/#38）。（认证、授权与安全基线由 #32 形成草案（待评审）：见[安全基线](./security-baseline.md)与 ADR 0016–0018。）
   - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝已由 #37 形成草案（[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) 与[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)，待评审），标准实现/加载/轮换由 #41 承接；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
   - 内部转发令牌头名已由 #33 定为 `X-Containix-Internal-Token`；内部转发路由清单/流式细节与 Agent 隧道承载协议已由 #35 形成草案（见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 10 节与 ADR 0021/0022，待评审），实现由 #75/#76/#78 承接。

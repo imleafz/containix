@@ -2,7 +2,7 @@
 
 [English](../en/deployment.md)
 
-> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38 已落地配置加载、`.env.example`、角色组合根与 fail-closed；当前仅提供最小角色启动骨架，`DATA_DIR` 本地/共享路径判定与 `/ready` 写探测由 #122 落地，SQLite WAL/PRAGMA 与 Store 初始化由 #39/#40 落地，完整安全头/指标采集/脱敏中间件由 #42 落地；#42/#103/#117/#122/#153/#154/#155/#156/#157 落地前，其余运行时/镜像基线尚未实现。
+> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38 已落地配置加载、`.env.example`、角色组合根与 fail-closed；#40 已落地 `internal/store` 双方言驱动、SQLite WAL/PRAGMA/单连接/锁交接、PostgreSQL 连接池/超时、单初始 schema 初始化与结构指纹（不接线应用根或 `/ready`）；当前仅提供最小角色启动骨架，`DATA_DIR` 本地/共享路径判定与 `/ready` 写探测由 #122 落地，完整安全头/指标采集/脱敏中间件由 #42 落地；#42/#103/#117/#122/#153/#154/#155/#156/#157 落地前，其余运行时/镜像基线尚未实现。
 
 ## 交付物
 
