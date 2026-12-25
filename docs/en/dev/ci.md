@@ -4,7 +4,7 @@
 
 Workflows live in `.github/workflows/`. Every check job calls the same `mise run` tasks used locally; mise and tool versions come only from `mise.toml` and `mise.lock`.
 
-- `ci.yml`: change detection, web asset build (`web`), Go checks (`go`), docs check (`docs`), workflow lint (`actionlint`), critical E2E (`e2e`) and the `ci-ok` aggregator.
+- `ci.yml`: change detection, web asset build (`web`), Go checks (`go`, including `mise run fmt-check`, `lint`, `crypto-check`, `test` and the `build` binary no-SM check), docs check (`docs`), workflow lint (`actionlint`), critical E2E (`e2e`) and the `ci-ok` aggregator.
 - `release.yml`: tag-triggered `mise run verify`, migration gate, multi-arch image and release notes.
 - `nightly.yml`: `mise run audit-deps` (Go module verification and pnpm audit), `mise run vulncheck` (govulncheck 1.1.4), `mise run test-race` and `mise run test-e2e`.
 - Renovate updates Go modules, npm packages, mise tools, Actions and base images in grouped PRs.

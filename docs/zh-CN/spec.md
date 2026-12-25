@@ -32,4 +32,6 @@ Agent 与隧道协议 v1（草案，待评审）固定仅出站 Agent 单端口 
 
 部署、可观测性与外挂工具基线（草案，待评审；ADR 0023/0024）固定角色/端口/探针、`CONTAINIX_*` 配置与启动 fail-closed、日志/指标/pprof 保护、TLS/可信代理与客户端 IP 链、Helm `4.3.3`/Trivy `0.77.0`/kubectl 边界与离线策略、备份恢复/密钥环、镜像静态/非 root/只读根/SBOM/签名约束，见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)，可执行常量/端点表位于 `internal/opsbaseline`；当前运行时代码与镜像尚未按该基线实现（#38/#42/#103/#117/#153/#156 等承接）。
 
+CryptoSuite 契约、私有实现装配、密钥环与轮换及默认构建 no-SM 检查（草案，待评审）见[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)与 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md)；默认公开构建只使用标准密码（AES-256-GCM、HMAC-SHA256、SHA-256、Argon2id 等），公开仓库与二进制不得包含国密/私有实现，私有构建通过 `containix_private_crypto` 构建标签私有叠加层注入 provider，`mise run crypto-check` 与二进制检查纳入 verify/CI/镜像门禁。
+
 v1.0.0 之前不承诺数据库迁移；发布文档会明确说明。

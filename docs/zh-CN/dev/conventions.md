@@ -4,7 +4,7 @@
 
 ## Go
 
-- Go 1.27，单模块，禁用 CGO；公开二进制不得包含国密实现。
+- Go 1.27，单模块，禁用 CGO；公开二进制不得包含国密/私有实现。密码能力只经 `internal/crypto` 的 CryptoSuite 契约访问：默认构建使用标准密码（AES-256-GCM、HMAC-SHA256、SHA-256、HKDF-SHA256、Argon2id 等），私有构建通过 `containix_private_crypto` 私有叠加层注入 provider，禁止运行期开关或隐式回退。`*_encrypted` 仅使用 v1 JSON 信封（`v`/`alg`/`key_id`/`nonce`/`ciphertext`/`context`，AAD 上下文绑定/上限/错误语义见[密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md)与 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)，草案待评审）；密钥仅来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役），不得硬编码、落库、写日志或回退明文；`mise run crypto-check` 与构建/镜像二进制检查必须通过。
 - 优先标准库；引入外部依赖需落 ADR，记录官方文档与锁定版本。
 - 公开代码不使用 `unsafe`；错误显式传递；秘密类型需要打码输出。
 - service 层承载业务逻辑；HTTP handler 只负责绑定输入、调用 service 和渲染响应。

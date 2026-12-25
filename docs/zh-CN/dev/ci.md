@@ -4,7 +4,7 @@
 
 工作流位于 `.github/workflows/`。所有检查 job 调用与本地相同的 `mise run` 任务；mise 与工具版本只来自 `mise.toml` 与 `mise.lock`。
 
-- `ci.yml`：变更检测、Web 资源构建（`web`）、Go 检查（`go`）、文档检查（`docs`）、工作流校验（`actionlint`）、关键 E2E（`e2e`）与 `ci-ok` 聚合 job。
+- `ci.yml`：变更检测、Web 资源构建（`web`）、Go 检查（`go`，含 `mise run fmt-check`、`lint`、`crypto-check`、`test` 与 `build` 的二进制 no-SM 检查）、文档检查（`docs`）、工作流校验（`actionlint`）、关键 E2E（`e2e`）与 `ci-ok` 聚合 job。
 - `release.yml`：tag 触发，发布前执行 `mise run verify`、迁移门禁、多架构镜像与发布说明。
 - `nightly.yml`：`mise run audit-deps`（Go 模块校验与 pnpm 审计）、`mise run vulncheck`（govulncheck 1.1.4）、`mise run test-race` 与 `mise run test-e2e`。
 - Renovate 分组更新 Go 模块、npm 包、mise 工具、Actions 与基础镜像。

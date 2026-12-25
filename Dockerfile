@@ -16,11 +16,14 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY --link cmd/ ./cmd/
 COPY --link internal/ ./internal/
+COPY --link tools/cryptocheck/ ./tools/cryptocheck/
 COPY --link --from=assets /work/internal/ui/static/ ./internal/ui/static/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags="-s -w" -o /out/containix ./cmd/containix
 RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags="-s -w" -o /out/containix-agent ./cmd/containix-agent
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go run ./tools/cryptocheck -binary /out/containix -binary /out/containix-agent
 
 FROM gcr.io/distroless/static:nonroot AS runtime
 LABEL org.opencontainers.image.source="https://github.com/imleafz/containix"

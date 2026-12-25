@@ -30,6 +30,15 @@
 
 [部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md) 与 [ADR 0023/0024](../adr/README.md) 的可执行基线与端点声明位于 `internal/opsbaseline`，测试随 `mise run test`/`mise run verify` 运行（默认地址/端口、探针/指标/pprof 保护与 pprof 默认关闭、配置变量 `CONTAINIX_` 前缀与唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定与默认超时）。该包不实现配置加载、HTTP 中间件、指标采集、CLI 调用或镜像构建；#38 配置/启动矩阵、#42 可观测性/中间件、#122 存储探测、#103/#104 扫描适配、#117/#118 Helm 后端、#153 镜像、#154 部署资产、#156 发布/SBOM/签名、#157 许可/脱敏与 #155 运维文档必须在各自 issue 将规格 §6–§9 转化为单元/规格/集成/镜像检查并接入 `mise run verify` 与 CI。CLI 适配器测试使用假二进制，不要求本机安装 Helm/Trivy；在上述 issue 完成前，`mise run verify` 仅包含 `internal/opsbaseline` 的基线测试，不视为运维/镜像验收已实现。
 
+## Crypto 与 no-SM 门禁（#37 草案，待评审）
+
+[密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md)与 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）固定公开构建不得包含国密/私有实现，并提供纯 Go 检查工具 `tools/cryptocheck`：
+
+- `mise run crypto-check`（`go run ./tools/cryptocheck`）静态检查：模块路径 `github.com/imleafz/containix`、`go.mod`/`go.sum` 禁用模块前缀、公开 `go.mod` 禁止 `replace`、禁止 `go.work`/`vendor`；全部 `.go` 文件 AST import（禁用模块/包、`C`、`plugin`）；构建约束仅允许负向守卫 `!containix_private_crypto`、拒绝正向私有标签；`mise.toml` `CGO_ENABLED="0"`、`Dockerfile` `ENV CGO_ENABLED=0` 且运行 `tools/cryptocheck`、`ci.yml` 运行 `mise run crypto-check` 与 `mise run build`，构建配置不得出现 `-tags`/私有标签/私有模块/禁用模块。已纳入 `mise run verify` 与 CI `go` job。
+- `mise run build` 在构建 `dist/containix` 与 `dist/containix-agent` 后运行 `go run ./tools/cryptocheck -binary ...`：检查二进制 build info 主模块/依赖无禁用模块、`CGO_ENABLED=0`、无 `-tags`（含 `containix_private_crypto` 直接失败）；原始字节扫描禁用模块路径与 `internal/crypto/private`；未剥离符号时 `go tool nm` 检查符号路径（`-s -w` 剥离时跳过符号扫描不算失败）。`Dockerfile` 构建阶段同样运行该二进制检查，发布工作流先执行 `mise run verify`。
+- 退出码 `0` 通过、`1` 规则违规（逐条 `<path>[:line]: <rule>: <detail>`）、`2` 用法/IO 错误；无警告模式、无代码内忽略标记。防误报按 AST/模块指令/构建约束/指定构建配置与显式标记判定，不做 `SM`/`gmsm` 宽泛子串扫描，文档/注释/字符串内的标准名称不触发；例外仅通过 ADR/规格/工具清单评审变更。规则、禁用清单与例外见规格 §7。
+- 当前已落地：`internal/crypto` 契约常量/JSON/错误测试与 `tools/cryptocheck` 规则/防误报测试；标准 provider、v1 信封加解密、密钥环加载/轮换与所有下游集成测试为 #38/#41/#49/#51/#66/#76/#77 等的显式阻塞项，未完成前不得视为密码实现或私有构建验收通过。
+
 ## Web 与文档门禁（#34 草案，待评审）
 
 Web UI 工程规范（[ADR 0020](../adr/0020-web-ui-engineering-conventions.md)、[Web UI 工程规范](../specs/web-ui-conventions.md)）要求 #45/#46 将以下检查纳入 `mise run verify` 与 CI，并由 #150/#151 复审：i18n 文案目录缺键/多余键/占位符一致性；资源 manifest 与内容哈希确定性、`//go:embed` 清单完整性；静态规则禁止 CDN、内联脚本/样式、`style` 属性、`on*`/`hx-on`/`js:`/`javascript:`；页面/片段 `Vary`、`Cache-Control: no-store`、仅 2xx `HX-Trigger`、422/401 约定与 CSP nonce 响应测试；`templ generate` 生成代码漂移检查（`*_templ.go` 与 `.templ` 同步）；chromedp 关键 E2E（#151）。当前 `mise run verify` 只包含既有格式、lint、单测与 `docs-check`；上述 Web 检查在对应 issue 落地前不视为已存在。

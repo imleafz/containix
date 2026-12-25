@@ -35,5 +35,6 @@
 ## 备份、镜像与运维
 
 - 备份恢复、RPO/RTO 与密钥环单独备份见[运维](./operations.md)与基线 §7；密钥环丢失将导致加密列不可恢复。生产多副本需配套 PostgreSQL 原生备份/PITR 与 `STORAGE_DIR` 成对备份。
+- 密码与密钥环：默认公开构建只使用标准密码（AES-256-GCM v1 信封等），`CONTAINIX_KEYRING_FILE` 为只读 v1 JSON（主用/次用/退役，两阶段滚动重启轮换），详见[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)与 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）；公开仓库/二进制不含国密或私有实现，`mise run crypto-check`、`mise run build` 与 Dockerfile 的 `tools/cryptocheck` 检查二进制 build info/依赖/字符串/符号，私有构建仅经 `containix_private_crypto` 私有叠加层。
 - 镜像以只读根运行，可写白名单仅 `DATA_DIR`、`STORAGE_DIR`、`/tmp` 与 Agent 凭据目录；发布使用不可变 `vX.Y.Z` 标签 + digest + 多架构 + SBOM/签名（#156 落地），保留第三方许可证声明并脱敏（#157）。
 - 服务端单端口提供页面、API、SSE 与 WebSocket。健康检查、存储与备份见[运维文档](./operations.md)。

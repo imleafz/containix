@@ -4,7 +4,7 @@
 
 ## Go
 
-- Go 1.27, one module, CGO disabled. Public binaries must not contain SM implementations.
+- Go 1.27, one module, CGO disabled. Public binaries must not contain ShangMi/private implementations. Access cryptographic capabilities only through the `internal/crypto` CryptoSuite contract: default builds use standard cryptography (AES-256-GCM, HMAC-SHA256, SHA-256, HKDF-SHA256, Argon2id, etc.), private builds inject providers via a `containix_private_crypto` private overlay, and runtime switches or implicit fallback are forbidden. `*_encrypted` uses only v1 JSON envelopes (`v`/`alg`/`key_id`/`nonce`/`ciphertext`/`context`; AAD context binding/limits/error semantics in the [CryptoSuite, Private Assembly and Keyring Specification](../specs/crypto-suite-and-keyring.md) and [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md), draft pending review); keys come only from read-only `CONTAINIX_KEYRING_FILE` (primary/secondary/retired) and must never be hardcoded, stored in tables, logged or replaced with plaintext fallback; `mise run crypto-check` and build/image binary checks must pass.
 - Prefer the standard library; external dependencies require an ADR with the official source and pinned version.
 - No `unsafe` in public code; errors are explicit; secrets are types with redacted `String` output.
 - Services own business logic; HTTP handlers only bind input, call services and render responses.

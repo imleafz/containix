@@ -135,7 +135,7 @@
 
 - 链模型：每个服务器实例启动时注册一条独立审计链（`chain_id`），在链内按 `chain_seq` 从 1 递增追加；字段至少含 `chain_id`、`chain_seq`、`prev_hash`、`row_hash`；行哈希为 SHA-256 对规范序列化行内容与 `prev_hash` 的串联；创世前驱为全零哈希。每副本单写者保证链内串行。
 - 锚点：leader 周期性为各链未封段生成锚点，默认每 5 分钟或每链 100 行（先到者），锚点覆盖连续 `from_seq..to_seq` 并记录 `head_hash`、`key_id`、HMAC-SHA256 `mac` 以及前一个锚点的 MAC（用于发现锚点删除/重排）；关停让位前封锚。
-- 密钥与轮换：签名密钥来自配置/密钥环（具体变量与 CryptoSuite 接缝由 #37 定稿），至少 32 字节随机密钥；HMAC 计算输入包含 `key_id` 且使用当前活跃密钥；旧密钥保留用于校验历史锚点；未知 `key_id` 的锚点校验结果为失败/不可验证（不得当作通过）；密钥永不出现在日志/接口/审计行。未配置签名密钥：不写锚点、`GET /audit/attestation` 返回 `enabled=false`、`POST /audit/attestation/verify` 返回 403 `FEATURE_DISABLED`。
+- 密钥与轮换：签名密钥来自 `CONTAINIX_KEYRING_FILE` 的 `audit_anchor` 用途密钥（格式/状态/两阶段轮换与 CryptoSuite 接缝见[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)与 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)，草案待评审），至少 32 字节随机密钥；HMAC 算法由密钥环条目 `alg` 决定（公开标准 profile 为 HMAC-SHA256），输入包含 `key_id` 且使用 `primary` 主用密钥；`secondary` 旧密钥保留用于校验历史锚点（不重签）；`retired`/未知 `key_id` 的锚点校验结果为失败/不可验证（不得当作通过）；密钥永不出现在日志/接口/审计行。未配置签名密钥（密钥环缺失或无 `audit_anchor` 用途）：不写锚点、`GET /audit/attestation` 返回 `enabled=false`、`POST /audit/attestation/verify` 返回 403 `FEATURE_DISABLED`。
 - 保留期删除：清理事务必须为被删段写入签名 `kind=prune` 标记（记录链、删除到的序号与边界哈希）并推进链的已裁剪水位，再删除过期审计行；校验时被 `prune` 覆盖的缺口视为合法删除。清理只允许单例执行（leader 或任务队列租约），并写 `audit.retention_applied` 强制审计。
 - 校验接口：`GET /audit/attestation` 返回启用状态、活跃/历史 `key_id`（仅标识）、各链摘要（首尾序号、已封锚、已裁剪、未封尾长度）与已知限制；`POST /audit/attestation/verify` 校验保留范围内行哈希、链序、锚点 MAC 与连续覆盖、`prune` 标记；默认校验全部保留数据，范围参数由 #66 在 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)/API 契约规格内定稿并在 OpenAPI 声明；返回 `valid`、逐链结果与首个失败位置（不泄露敏感值）。
 - 写入失败语义：变更类操作的审计行必须与业务变更同事务写入，失败则整个事务回滚（fail-closed）；认证/拒绝等独立安全事件同步写入，写入失败返回 503 并记错误日志，不得静默成功。
@@ -191,7 +191,7 @@
 - 未决项（由下游定稿，本文给出约束）：
   - schema 执行级初始化、Store 双方言驱动、SQLite 临时文件库与结构指纹（#40）；v1.0.0 前迁移框架与升级测试（#160–#162）。
   - 错误外壳、错误码全集与分页/并发/幂等约定已由 #33 文档化为草案（待评审）：见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，实现由 #39/#43/#62 承接；配置项命名汇总与 `.env.example`（#36/#38）。（认证、授权与安全基线由 #32 形成草案（待评审）：见[安全基线](./security-baseline.md)与 ADR 0016–0018。）
-  - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝（#37/#41）；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
+  - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝已由 #37 形成草案（[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md) 与[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)，待评审），标准实现/加载/轮换由 #41 承接；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
   - 内部转发令牌头名已由 #33 定为 `X-Containix-Internal-Token`；内部转发路由清单/流式细节与 Agent 隧道承载协议已由 #35 形成草案（见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 10 节与 ADR 0021/0022，待评审），实现由 #75/#76/#78 承接。
   - SSE HTML 片段流格式、`reset` 的前端呈现与测试夹具已由 #34 形成草案（[Web UI 工程规范](./web-ui-conventions.md) 3.6、ADR 0020，待评审），实现与测试由 #45/#47/#151 落地。
 - 风险：
@@ -212,4 +212,5 @@
 - PostgreSQL 显式锁与 advisory locks（评估后未作为选主事实源）：https://www.postgresql.org/docs/current/explicit-locking.html
 - WHATWG HTML Server-sent events（`Last-Event-ID`、`id`/`retry`、15 秒注释建议）：https://html.spec.whatwg.org/multipage/server-sent-events.html
 - RFC 2104 HMAC：https://www.rfc-editor.org/rfc/rfc2104.html
+- CryptoSuite/密钥环/审计锚点密钥：[ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)、[密码套件、私有装配与密钥环规格](./crypto-suite-and-keyring.md)、[ADR 0013](../adr/0013-audit-hash-chain.md)（草案，待评审）。
 - OWASP Logging Cheat Sheet：https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html

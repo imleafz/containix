@@ -27,7 +27,7 @@
   - 冷备份：SIGTERM 优雅停机确认退出后复制整个 `DATA_DIR`（含 `-wal`/`-shm`）与 `STORAGE_DIR`；不能只复制运行中的 `.db` 文件。
   - 恢复：停服并确认无进程占用；在线单文件快照恢复必须删除旧 `containix.db-wal`/`-shm` 后再替换 `containix.db`；整目录冷备份整目录替换；先恢复 `STORAGE_DIR` 再启动；`PRAGMA integrity_check` 通过且 `/health`、`/ready`（写探测）、登录/加密列解密正常。
 - PostgreSQL 形态：应用不自动备份。使用原生逻辑备份（`pg_dump -Fc` + `pg_dumpall --globals-only`，`pg_restore` 恢复）或物理备份+WAL 归档/PITR（`pg_basebackup` + 持续归档，验证基线 PostgreSQL 18）；客户端主版本不得低于服务器（`pg_dump` 不能转储更高主版本服务器）；备份/恢复**不得把 DSN/口令放入命令行参数**，使用 0600 libpq service file（`PGSERVICEFILE`/`PGSERVICE`）与 `.pgpass`（`PGPASSFILE`）或受控文件/净化环境变量，命令行只出现非秘密 service 名；HA 副本不是备份。恢复时停写入/维护窗口，校验 `schema_meta`、`/ready`、密钥环与共享存储，并验证数据库引用的 `STORAGE_DIR` 对象键无缺失。
-- 密钥环 `CONTAINIX_KEYRING_FILE`：必须单独加密离线备份并保留所有历史 `key_id`，不与数据库/存储备份混放；丢失将导致加密列（TOTP、kubeconfig、入网/仓库/通知/转发凭据等）永久不可解密与审计锚点不可验证。轮换时保留旧密钥并再次备份完整密钥环。
+- 密钥环 `CONTAINIX_KEYRING_FILE`：v1 JSON 只读文件，格式/状态（主用/次用/退役）与启动校验见[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)与 ADR 0025（草案，待评审）；必须单独加密离线备份并保留所有历史 `key_id` 与材料（含次用密钥与锚点验证密钥），不与数据库/存储备份混放；丢失将导致加密列（TOTP、kubeconfig、入网/仓库/通知/转发凭据等）永久不可解密与审计锚点不可验证。轮换按两阶段滚动重启（先以 `secondary` 分发新密钥到全部副本，再提升 `primary`、旧密钥降 `secondary`，需要时执行 `Rotator` 双读单写 CAS 重加密，确认无引用且保留期结束后退役）并再次备份完整密钥环；无热加载。
 - 参考 RPO/RTO（运维目标非应用保证）：SQLite ≤1h/≤30m（异地 ≤24h）；PostgreSQL 逻辑 ≤24h/≤1h；物理+PITR 秒–分钟/≤30m。恢复演练必须验证成对恢复后的 `STORAGE_DIR` 无缺失引用（数据库引用文件全部存在/可读、`/ready` 写探测与公开读取正常）；定期监控备份成功率/新鲜度、Trivy DB 新鲜度、存储容量与写探测；详见基线规格 §7。
 
 ## 租约、排空与故障转移
@@ -45,7 +45,7 @@
 
 ## 镜像与发布
 
-- 镜像多阶段构建、`CGO_ENABLED=0` 静态二进制、distroless/静态非 root（UID/GID `65532:65532`）、**无 Node/nginx/shell**；只读根文件系统，可写白名单仅 `CONTAINIX_DATA_DIR`、`CONTAINIX_STORAGE_DIR`、`/tmp` 与 Agent 凭据目录；禁止默认挂载 Docker socket、特权与提权能力。
+- 镜像多阶段构建、`CGO_ENABLED=0` 静态二进制、distroless/静态非 root（UID/GID `65532:65532`）、**无 Node/nginx/shell**；只读根文件系统，可写白名单仅 `CONTAINIX_DATA_DIR`、`CONTAINIX_STORAGE_DIR`、`/tmp` 与 Agent 凭据目录；禁止默认挂载 Docker socket、特权与提权能力。公开二进制不得包含国密/私有实现：`mise run crypto-check`、`mise run build` 与 Dockerfile 的 `tools/cryptocheck` 检查静态源码/构建配置与二进制 build info/依赖/字符串/符号；私有国密构建仅走 `containix_private_crypto` 私有叠加层，不进入公开镜像。
 - 发布使用不可变 `vX.Y.Z` 标签 + digest、多架构 `linux/amd64`/`linux/arm64`、OCI 标签、SBOM（目标 CycloneDX JSON）、校验和与签名/来源证明（#156 落地），保留 Helm/Trivy/JS/CSS 等第三方许可声明并做脱敏检查（#157）。当前发布工作流尚未实现签名/SBOM/多架构摘要校验，不能声称已签名或已生成 SBOM。
 
 ## 限流
