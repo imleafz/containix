@@ -2,17 +2,17 @@
 
 [English](../en/data-model.md)
 
-> 状态：**#31 定稿**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go) 执行。本文不表示运行期 Store、驱动、DDL 执行、加密实现或 outbox/worker 已实现：这些分别由 #40、#41、#44 承接。ADR 0006–0025 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
+> 状态：**#31 定稿；#40 运行期初始化已落地**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go)（共享 `internal/schemashape`）执行。#40 已落地 `internal/store` 双方言驱动、DDL 执行、SQLite 临时文件库约束、`schema_meta` 初始化与结构指纹；#41 加密实现与 #44 outbox/worker 尚未实现，Store 不包含业务表 CRUD 或跨表 service 校验。ADR 0006–0026 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
 
 ## 1. 范围与状态
 
 - **单初始 schema**：v1.0.0 前每种方言只保留一份初始 DDL——`schema/sqlite.sql` 与 `schema/pg.sql`，无迁移链、无版本化迁移目录。开发期修改 schema 必须同时修改两份 DDL、运行 `tools/schemacheck` 并重建开发数据。
-- **`schema_meta`**：单行（`id = 1`）记录 `schema_name`（初始 schema 名为 `containix-initial`，由 #40 初始化写入）与 `applied_at`；它不是迁移账本。v1.0.0 前不存在 `schema_migrations` 一类版本表。
+- **`schema_meta`**：单行（`id = 1`）记录 `schema_name`（初始 schema 名为 `containix-initial`，由 #40 初始化写入）与 `applied_at`（UTC 毫秒）；它不是迁移账本。保持 #31 定的三列形状，不新增版本/指纹列；#40 在初始化与校验时对实际结构计算规范化指纹并与嵌入 DDL 比对。v1.0.0 前不存在 `schema_migrations` 一类版本表。
 - **事实源**：数据库与共享 `STORAGE_DIR` 是唯一权威状态；进程内缓存只可有界、非权威优化（ADR 0006）。文件内容不落数据库；共享存储只保存相对对象键（`users.avatar_key`、`system_settings` JSON 中的品牌/登录路径、`audit_exports.artifact_key` 等），管理员配置的节点本地路径（如 `environment_file_roots.root_path`）不在此列。
 - **下游承接**：
   - #38 配置与组合根：SQLite 本地数据目录/锁文件、WAL/PRAGMA、HA fail-closed；不新增表。
   - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型与字段错误；映射本文字段约定，API 响应外壳/错误码/分页/并发/幂等约定见 [API 契约规格](./specs/api-contract.md) 与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）。
-  - #40 Store 双方言与单初始 schema 初始化：pgx 与纯 Go SQLite 驱动、DDL 执行、SQLite 临时文件库（禁用 `:memory:`）、结构指纹、初始化 `schema_meta`。**显式阻塞项**：必须使用 SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN`）实际执行两份 DDL/初始化并覆盖第 6 节显式测试项，未完成不得视为 #40 完成；承接本文第 7 节中标注的执行级校验。
+  - #40 Store 双方言与单初始 schema 初始化：**已落地** `internal/store` 的纯 Go `modernc.org/sqlite` 与 `pgx/v5` 驱动、SQLite 临时文件库（拒绝 `:memory:`）与 WAL/PRAGMA/单连接/锁交接、PostgreSQL 连接池/超时、嵌入 DDL 的 `Initialize`/`VerifySchema`、`schema_meta` 单行初始化与结构指纹（ADR 0026，草案待评审）。#40 显式测试项已在 `internal/store`/`internal/schemashape` 落地：SQLite 临时文件库与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN` 独立 schema）执行两份 DDL/初始化，覆盖重复初始化、未知对象、`schema_meta` 缺失/篡改、指纹不一致、SQLite PRAGMA/单写约束、错误映射，以及第 6 节可由 schema 验证的唯一/外键/CHECK/级联；**服务层跨表环境一致性与最后 owner 校验仍未实现**，按第 6 节交接下游 service 测试。
   - #41 CryptoSuite：`*_encrypted` 列的信封加解密、密钥轮换；不改变表形状。
   - #44 outbox、事件总线与 worker：`event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期。
 
@@ -207,15 +207,15 @@
 | #37 国密接缝与私有装配 | 不新增表/列；`*_encrypted` 信封宽度保持 `TEXT`。 | 已交付 [ADR 0025](./adr/0025-crypto-suite-private-assembly-and-key-rotation.md) 与[密码套件、私有装配与密钥环规格](./specs/crypto-suite-and-keyring.md)（草案，待评审）、`internal/crypto` 契约骨架与 `tools/cryptocheck` 门禁；与 #41 对齐 v1 信封（`v`/`alg`/`key_id`/`nonce`/`ciphertext`/`context`）与 `key_id` 轮换；不得把密钥材料写入任何表。 |
 | #38 配置、组合根与角色启动 | 不新增表；实现 SQLite 本地目录/锁、WAL/PRAGMA、HA fail-closed、`ROLE`。 | 读取 DSN/数据目录/存储目录；不改变 DDL。 |
 | #39 领域基础类型 | 不新增表；UUIDv7、UTC 毫秒、Secret 类型、错误模型。 | 对应全局约定与 `*_encrypted` 信封；不生成替代主键格式。 |
-| #40 Store 双方言与单初始 schema 初始化 | 接入 pgx 与纯 Go SQLite 驱动；执行两份单初始 DDL；SQLite **临时文件库**（禁止 `:memory:`）与 WAL/单写多读/锁；PostgreSQL service/`CONTAINIX_TEST_POSTGRES_DSN`；结构指纹校验；`db-reset`。 | **#40 显式阻塞项**：必须补充实际执行测试——SQLite 使用**临时文件库（禁止 `:memory:`）**执行 DDL/初始化，PostgreSQL 通过 `CONTAINIX_TEST_POSTGRES_DSN` 实际执行 DDL/初始化，二者均通过后方可视为完成；同时覆盖下方“服务层跨表约束与显式测试项”。执行 DDL 并写入 `schema_meta` 单行（`schema_name='containix-initial'`），保持本形状；补充运行期初始化、双方言 Store 契约与结构指纹测试；不得在 v1.0.0 前引入迁移链。 |
+| #40 Store 双方言与单初始 schema 初始化 | **已落地**：`internal/store` 接入 `modernc.org/sqlite` 与 `pgx/v5` 纯 Go 驱动、双方言 `DB`/`Tx` 抽象、SQLite 单连接/PRAGMA/进程锁与 #38 配置锁交接、PG 连接池/超时；嵌入两份单初始 DDL 执行 `Initialize`/`VerifySchema`、校验 `schema_meta` 单行与规范化结构指纹；`db-reset` 同时清理默认 SQLite 开发库。 | **已实现**：执行 DDL 并写入 `schema_meta` 单行（`schema_name='containix-initial'`），保持 #31 形状；SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL 独立 schema 实际执行 DDL/初始化测试（`CONTAINIX_TEST_POSTGRES_DSN`）；覆盖重复初始化、未知表/视图、`schema_meta` 缺失/篡改/版本不符、指纹不一致（删索引/加列）、不完整 schema、事务/错误映射，以及下方可由 schema 验证的唯一/外键/CHECK/级联约束；不引入迁移链。**未实现部分**：下方跨表环境一致性与最后 owner 的服务层拒绝逻辑及对应 service 测试仍由下游承接（见下）。 |
 | #41 CryptoSuite 与密钥轮换 | 不新增表；按 ADR 0025/规格实现标准 provider、AES-256-GCM v1 信封、alg/key_id/context、密钥环加载与轮换/重加密接口。 | 读写全部 `*_encrypted` 列（含 `oidc_auth_states.code_verifier_encrypted`）；`audit_anchors.key_id`/`mac` 校验；密钥只来自只读 `CONTAINIX_KEYRING_FILE`（主用/次用/退役）。 |
 | #44 Outbox、事件总线与 worker | 实现 outbox/ LISTEN/NOTIFY/进程内广播、选主、任务生命周期与排空。 | 使用 `event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks`；PG 用 `FOR UPDATE SKIP LOCKED` 认领并以 `(id, lease_owner, lease_id)` 围栏更新；SQLite 用 `BEGIN IMMEDIATE` 与单进程事务。 |
 | 下游领域（#54–#146） | 按矩阵实现各 service/页面/worker；不新增跨入口授权缓存或重复事实源。 | 使用对应领域表；任何 schema 变更仍须走 #31 同规则（双方 DDL、形状校验、文档同步）并重建开发数据。 |
 
-**服务层跨表约束与显式测试项**：以下约束不由单列外键完全表达，必须由 service 事务校验，并列为 #40 Store/约束测试与对应下游领域测试的显式用例；未覆盖不得视为完成：
+**服务层跨表约束与显式测试项**：以下约束不由单列外键完全表达，必须由 service 事务校验，并列为 #40 Store/约束测试与对应下游领域测试的显式用例。**#40 落点与交接**：#40 的双方言测试（`internal/store/constraints_test.go`）已覆盖这些表组的 schema 级唯一、外键、CHECK、级联删除与身份源删除仅回收同步成员（手工成员保留）；跨表环境一致性与“不得移除最后 owner”的拒绝逻辑需要 service 事务校验，**尚未实现**，不得将 #40 的 schema 测试视为已完成服务层约束；下游 #99/#100/#101/#140/#125/#129 必须补充错配拒绝、最后 owner 拒绝与一致数据成功路径的服务层测试：
 
-- **跨表环境一致性**：`node_credentials` 与 `agent_registrations` 的 `(node_id, env_id)` 必须与 `nodes.env_id` 一致；`agent_upgrade_nodes.node_id` 所属节点的 `env_id` 必须等于 `agent_upgrade_batches.env_id`；`deployment_sagas (stack_id, env_id)` 与 `port_claims (env_id, stack_id)` 必须与 `stacks.env_id` 一致；`quota_reservations.env_id` 必须与其 stack/service/container 来源环境一致。服务层在写事务内校验并在不一致时拒绝（不能依赖跨表触发器）。测试必须覆盖跨环境错配被拒绝、级联删除行为与一致数据成功路径（**#40 显式测试项**；下游 #99/#100/#101/#140 补充领域用例）。
-- **身份源删除与最后 owner**：删除 `identity_providers` 会级联删除 `team_members` 中 `source IN ('identity', 'scim')` 且 `identity_provider_id` 指向该身份源的同步成员关系（手工成员保留）；service 必须在删除前/同事务检查不得使任一团队失去最后 `owner`（拒绝删除或要求先转移 owner），不能仅依赖 CASCADE。测试必须覆盖级联只回收同步成员、手工成员不受影响、删除导致最后 owner 被移除时被拒绝/需转移（**#40 显式测试项**；#125/#129 领域测试）。
+- **跨表环境一致性**：`node_credentials` 与 `agent_registrations` 的 `(node_id, env_id)` 必须与 `nodes.env_id` 一致；`agent_upgrade_nodes.node_id` 所属节点的 `env_id` 必须等于 `agent_upgrade_batches.env_id`；`deployment_sagas (stack_id, env_id)` 与 `port_claims (env_id, stack_id)` 必须与 `stacks.env_id` 一致；`quota_reservations.env_id` 必须与其 stack/service/container 来源环境一致。服务层在写事务内校验并在不一致时拒绝（不能依赖跨表触发器）。测试必须覆盖跨环境错配被拒绝、级联删除行为与一致数据成功路径（**#40 schema 级约束测试已覆盖级联/唯一/外键；服务层错配拒绝仍待 #99/#100/#101/#140 落地**）。
+- **身份源删除与最后 owner**：删除 `identity_providers` 会级联删除 `team_members` 中 `source IN ('identity', 'scim')` 且 `identity_provider_id` 指向该身份源的同步成员关系（手工成员保留）；service 必须在删除前/同事务检查不得使任一团队失去最后 `owner`（拒绝删除或要求先转移 owner），不能仅依赖 CASCADE。测试必须覆盖级联只回收同步成员、手工成员不受影响、删除导致最后 owner 被移除时被拒绝/需转移（**#40 schema 级测试已覆盖级联只回收同步成员与 `team_members` CHECK；最后 owner 拒绝仍待 #125/#129 落地**）。
 
 ## 7. 形状断言与 v1.0.0 迁移门禁
 
@@ -228,7 +228,7 @@
 - **索引**：索引名、所属表、`UNIQUE`、列顺序与部分索引 `WHERE` 归一化后必须一致。
 - **自增与宽整数**：SQLite `INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT` 与 PostgreSQL `BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` 归一化为同一自增属性；`event_outbox.seq` 必须为非空自增主键。PostgreSQL 中所有时间/序号/大数值列（`*_at`、`seq`、`*_seq`、`*_bytes`、`term`、`cpu_millis`、`row_count` 等）必须使用 `BIGINT`；SQLite 仅允许 `INTEGER`/`TEXT`。
 - **单初始 schema 约束**：DDL 只允许 `CREATE TABLE`/`CREATE INDEX`；`PRAGMA` 仅 SQLite 允许（PostgreSQL DDL 出现 `PRAGMA` 校验失败）；出现 `ALTER`、`DROP`、`INSERT` 等迁移/种数据语句时校验失败。必需表/列契约（下游 #40/#41/#44 依赖的 `replicas`、`leader_leases`、`event_outbox`、`event_outbox_state`、`agent_ownership`、`tasks`、`audit_*`、投递表、配额表、身份表等）由 `tools/schemacheck` 检查。
-- **运行期一致性（#40 显式阻塞项）**：形状解析仅是纯 Go 静态校验；#40 必须补充实际执行测试——SQLite 测试使用**临时文件数据库，禁止 `:memory:`**（WAL/共享内存/锁语义与文件库一致）实际执行两份 DDL/初始化，PostgreSQL 测试使用 CI/nightly 提供的 `CONTAINIX_TEST_POSTGRES_DSN` 实际执行两份 DDL/初始化，并覆盖第 6 节“服务层跨表约束与显式测试项”（跨表环境一致性、身份源删除与最后 owner）；#40 另实现结构指纹校验。**上述实际执行 DDL 测试为 #40 的显式阻塞项，未通过不得视为 Store 初始化完成。** 当前阶段测试状态：静态形状测试通过；驱动/DDL 执行/临时文件库集成测试尚未实现（#40 承接）。手动本地验证仅用于开发确认，记录在 PR 中。
+- **运行期一致性（#40 已落地）**：形状解析仅是纯 Go 静态校验；#40 已在 `internal/store` 补充实际执行测试——SQLite 测试使用**临时文件数据库，禁止 `:memory:`**（WAL/共享内存/锁语义与文件库一致）实际执行两份 DDL/初始化，PostgreSQL 测试使用 CI/nightly 提供的 `CONTAINIX_TEST_POSTGRES_DSN` 在独立 schema 实际执行两份 DDL/初始化；覆盖重复初始化幂等、未知表/视图、`schema_meta` 缺失/篡改/版本不符、指纹不一致、SQLite PRAGMA/单写约束、事务与错误映射，以及第 6 节可由 schema 验证的唯一/外键/CHECK/级联（跨表环境一致性与最后 owner 的服务层拒绝仍按第 6 节交接下游 service 测试，不声称已实现）。结构指纹（`internal/schemashape` 共享形状规则）由 `Initialize`/`VerifySchema` 对实际数据库结构与嵌入 DDL 比对，不一致 fail-closed 且不自动修复。测试随 `mise run test` 运行（本地可 `mise run db-up` 后导出 DSN 或运行 `mise run test-store`）；手动本地验证结果记录在 PR 中。
 
 ### 7.2 v1.0.0 迁移门禁
 

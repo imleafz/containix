@@ -2,7 +2,7 @@
 
 [English](../en/operations.md)
 
-> 状态：**基线草案（待评审）**。完整端点语义、配置表、备份步骤、RPO/RTO 与下游验收见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)。#38 已落地按角色启动、配置 fail-closed 与最小探针/保护骨架（`/ready` 在 store 接入前固定 503）；其余运行时实现（#42/#103/#117/#122/#153/#156/#155）落地前，下列能力仅部分存在或尚未实现。
+> 状态：**基线草案（待评审）**。完整端点语义、配置表、备份步骤、RPO/RTO 与下游验收见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)。#38 已落地按角色启动、配置 fail-closed 与最小探针/保护骨架；#40 已落地 `internal/store` 双方言 Store、SQLite WAL/PRAGMA/锁与 schema 初始化/指纹（尚未接线应用根，`/ready` 仍固定 503 直至 #42/#122 接入真实探测）；其余运行时实现（#42/#103/#117/#122/#153/#156/#155）落地前，下列能力仅部分存在或尚未实现。
 
 ## 健康与可观测性
 

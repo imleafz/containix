@@ -8,6 +8,7 @@
 - 优先标准库；引入外部依赖需落 ADR，记录官方文档与锁定版本。
 - 公开代码不使用 `unsafe`（`tools/cryptocheck` 将 `unsafe` 作为禁用 import 强制拒绝）；错误显式传递；秘密类型需要打码输出。密码/汇编（`.s`/`.syso`）/构建标签/密码依赖变更须经 CODEOWNERS/指定安全评审人工复核，检查器残余风险见[门禁](./gates.md)与[密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md) §7.5。
 - service 层承载业务逻辑；HTTP handler 只负责绑定输入、调用 service 和渲染响应。
+- 数据库访问统一经 `internal/store` 的 `DB`/`Tx` 抽象与错误归一化；驱动固定为纯 Go `modernc.org/sqlite` 与 `pgx/v5`（`CGO_ENABLED=0`），SQL 占位符统一写 `?`（PostgreSQL 自动重绑定 `$1..$n`）；SQLite 仅接受文件库、启用 WAL/PRAGMA/单连接与进程锁交接，schema 初始化/结构指纹仅通过嵌入 `schema` 包与 `internal/schemashape` 共享逻辑，不得绕过（[ADR 0026](../adr/0026-store-dual-dialect-drivers-and-schema-fingerprint.md)，草案待评审）。
 - 结构化日志使用 `slog` JSON 并带请求 ID；Prometheus 指标端点受保护。
 - 配置变量统一 `CONTAINIX_*`（Agent ENV-10 `AGENT_*` 由 ADR 0022 固定），启动校验 fail-closed 且错误不回显秘密；日志/指标/探针端点与字段、TLS/可信代理、外挂工具参数/退出码/离线策略、备份与镜像约束按[部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md)与 [ADR 0023/0024](../adr/README.md)（草案，待评审）执行；基线常量与端点表见 `internal/opsbaseline`。外部 CLI 必须参数数组直调、净化环境、禁止 shell 拼接。
 - Agent 与隧道协议常量/帧编解码由 `internal/tunnel/protocol` 固定并随 `mise run test` 验证；协议与策略默认值见 [Agent 与隧道协议 v1](../specs/agent-tunnel-protocol-v1.md) 与 [ADR 0021](../adr/0021-agent-tunnel-protocol-v1.md)、[ADR 0022](../adr/0022-agent-runtime-policy-and-version-compatibility.md)（草案，待评审）；禁止对隧道输入做 shell 拼接。

@@ -207,6 +207,10 @@ func (c *Config) Close() error {
 	return err
 }
 
+// SQLiteLockFile 返回 Prepare 获取的 SQLite 独占进程锁文件句柄（非 SQLite 或尚未 Prepare 时为 nil）。
+// 该句柄归 Config 所有并由 Close 释放，可交给 store.WithHeldLockFile 避免重复获取同一把锁。
+func (c Config) SQLiteLockFile() *os.File { return c.lockFile }
+
 // Load 从当前进程环境加载、校验并准备运行时配置。
 func Load() (Config, error) {
 	return LoadFromEnviron(os.Environ())

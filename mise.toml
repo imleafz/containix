@@ -49,11 +49,11 @@ run = "go run ./cmd/containix"
 
 [tasks.fmt]
 description = "Format Go code"
-run = "gofmt -w cmd internal tools e2e"
+run = "gofmt -w cmd internal schema tools e2e"
 
 [tasks.fmt-check]
 description = "Check Go formatting"
-run = "sh -c 'unformatted=$(gofmt -l cmd internal tools e2e); test -z \"$unformatted\" || { echo \"$unformatted\"; exit 1; }'"
+run = "sh -c 'unformatted=$(gofmt -l cmd internal schema tools e2e); test -z \"$unformatted\" || { echo \"$unformatted\"; exit 1; }'"
 
 [tasks.lint]
 description = "Static checks"
@@ -66,6 +66,10 @@ run = "actionlint"
 [tasks.test]
 description = "Unit and contract tests"
 run = "go test ./..."
+
+[tasks.test-store]
+description = "Run store/schema shape tests (PostgreSQL cases use CONTAINIX_TEST_POSTGRES_DSN; see docs/zh-CN/dev/testing.md)"
+run = "go test ./internal/schemashape ./internal/store ./tools/schemacheck"
 
 [tasks.test-race]
 description = "Full tests with race detector (requires CGO toolchain)"
@@ -104,8 +108,12 @@ description = "Stop development PostgreSQL"
 run = "docker compose -f deploy/docker-compose.dev.yml down"
 
 [tasks.db-reset]
-description = "Recreate development PostgreSQL"
-run = "docker compose -f deploy/docker-compose.dev.yml down -v && docker compose -f deploy/docker-compose.dev.yml up -d db"
+description = "Recreate development PostgreSQL and remove default SQLite dev database"
+run = [
+  "docker compose -f deploy/docker-compose.dev.yml down -v",
+  "docker compose -f deploy/docker-compose.dev.yml up -d db",
+  "sh -c 'rm -f .tmp/data/containix.db .tmp/data/containix.db-wal .tmp/data/containix.db-shm .tmp/data/containix.db-journal'",
+]
 
 [tasks.image-build]
 description = "Build the server image"

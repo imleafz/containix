@@ -8,7 +8,7 @@ services:
     ports:
       - "55432:5432"
     tmpfs:
-      - /var/lib/postgresql/data
+      - /var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U containix -d containix_test"]
       interval: 3s
