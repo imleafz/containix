@@ -107,7 +107,7 @@
 - **API Key 审计事件清单**（与矩阵 AUD-01/#66 对齐，不再有“逐请求认证成功审计”的歧义）：
   1. **密钥生命周期**（用户会话操作）：创建/吊销/团队删除批量吊销写审计；`actor_type=user`、`actor_id=操作用户 ID`、`resource_type=api_key`、`resource_id=api_keys.id`（批量吊销按密钥逐条或 #66 约定的批次+明细），详情含 scope、team_id、token_prefix、revoked_reason，不含明文/hash。
   2. **失败的 API Key 认证**：**仅当请求携带格式合法的 Bearer 凭据（`cnx_` + 43 字符 base64url）并到达凭证校验步骤时**，每次失败（未知、过期、已吊销、owner 停用/删除、团队密钥 owner 移出团队、混合凭据冲突）写一条 `auth.api_key.failed` 审计；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=''`、`resource_id=''`（空字符串，无目标资源；禁止写 NULL 以符合 `audit_logs.resource_type/resource_id NOT NULL DEFAULT ''`）；详情仅含原因分类与 `token_prefix`，绝不含完整 token/hash。**缺失 Authorization 头、scheme 或令牌格式非法（非 `cnx_` + 43 字符 base64url）不写逐次审计**，仅记结构化日志/指标（默认不采样；#66 若增加采样需回写本表）；受认证/API 预认证限流上限约束；模块 404、预认证限流 429、请求体校验/解析失败（尚未进入凭证校验）不写此审计；对格式合法凭据的相同失败不额外去重/采样（#66 若增加上限/去重不得丢失失败类别与计数，且须回写本表）。
-  3. **成功的 API Key 认证**：普通只读/成功请求**不**逐条写“认证成功”审计；仅当路由元数据声明 `audit=success`（变更类操作）或显式 `audit=auth` 时写审计；成功请求写 `actor_type=api_key`、`actor_id=api_keys.id`、`resource_type`/`resource_id` 为目标资源；认证事件自身无目标资源时写 `resource_type=''`、`resource_id=''`（空字符串，禁止 NULL），详情可含 scope/team_id/owner_user_id，不含明文/hash。
+  3. **成功的 API Key 认证**：普通只读/成功请求**不**逐条写“认证成功”审计；仅当路由元数据的 `audit` token 数组包含 `success`（变更类操作）或包含 `auth` 时写审计；成功请求写 `actor_type=api_key`、`actor_id=api_keys.id`、`resource_type`/`resource_id` 为目标资源；认证事件自身无目标资源时写 `resource_type=''`、`resource_id=''`（空字符串，禁止 NULL），详情可含 scope/team_id/owner_user_id，不含明文/hash。
   4. **拒绝与强制审计**：对象/权限拒绝按路由 `audit` 元数据写 `outcome=denied`（`actor_type=api_key`、`actor_id=api_keys.id`；失败对象不可解析时 `actor_id` 仍为已认证密钥 ID，`resource_type=''`、`resource_id=''` 空字符串而非 NULL）；无独立“每次成功认证都审计”的事件。
 - 限流：按 ADR 0012 与第 9 节两阶段执行；API 默认档/工具档按已认证主体（会话或 API Key ID）计数，预认证 IP 兜底未认证按 IP；超限 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`。限流拒绝不写审计日志。
 
@@ -211,7 +211,7 @@
 
 | 情形 | 状态 | 说明 |
 | --- | --- | --- |
-| 未认证 / 凭据缺失/无效/过期/吊销/owner 失效 | `401` | HTML 全页 GET 可 303 到 `/login`（`return_to` 仅允许站内相对路径，防开放重定向）；htmx 片段返回 401 片段 + `HX-Redirect: /login?return_to=...`；API 返回 `UNAUTHENTICATED` 外壳并带 `WWW-Authenticate: Bearer realm="containix"`（[API 契约规格](./api-contract.md)第 6.4 节）；**登出/全部登出无有效会话例外返回 204**（见下行） |
+| 未认证 / 凭据缺失/无效/过期/吊销/owner 失效 | `401` | HTML 全页 GET 可 303 到 `/login`（`return_to` 仅允许站内相对路径，防开放重定向）；htmx 片段返回 401 片段 + `HX-Redirect: /login?return_to=...`；API 返回 `UNAUTHENTICATED` 外壳，其中仅 Bearer API/机器端点带 `WWW-Authenticate: Bearer realm="containix"`，SSE（仅同源 Cookie 会话）与 Cookie 页面/片段不带（[API 契约规格](./api-contract.md)第 6.4 节）；**登出/全部登出无有效会话例外返回 204**（见下行） |
 | 登出/全部登出且无有效会话 | `204` | 无状态幂等，可清除残留 Cookie，不要求 CSRF；有有效会话时仍要求 CSRF/Origin，失败 `403` 且不吊销会话 |
 | 模块关闭或设置不可读 | `404` | 认证前返回，与未注册路由相同响应体 |
 | 已认证但权限/通道/平台专属/环境范围不足 | `403` | 范围层拒绝；团队密钥访问平台资源 `403` |

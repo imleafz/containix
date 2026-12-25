@@ -112,7 +112,7 @@
 
 - `data.fields` 为 `FieldError` 数组，元素固定字段：`field`（相对请求的路径：顶层字段 `endpoint`、嵌套 `security.allow_privileged`、数组 `items[0].id`、查询参数 `limit`、请求头 `If-Match` 等）、`code`、`message`（非契约）。`field` 路径不使用 JSON Pointer。
 - 字段错误 `code` 枚举：`required`、`invalid_format`、`invalid_type`、`out_of_range`、`too_short`、`too_long`、`unknown_field`、`unknown_parameter`、`not_allowed`、`unsupported_value`、`conflict`、`duplicate`。
-- 同一响应最多返回 100 条字段错误，按 `field` 升序、再按 `code` 升序稳定排序；服务端应尽量返回全部可判定错误，不在首个错误处提前泄露或截断结构。字段错误文案不包含用户秘密/原始密文。
+- 同一响应最多返回 100 条字段错误，按 `field` 升序、再按 `code` 升序稳定排序；服务端应尽量返回全部可判定错误，不在首个错误处提前截断结构。字段错误文案不包含用户秘密/原始密文。
 - `422 VALIDATION_ERROR` 用于字段级/语义级校验失败、未知请求字段/查询参数、数组重复/越界等；`data.fields` 必填（可为空数组仅当语义错误不属于具体字段时，但推荐给出字段）。域级 422 错误码（`GIT_SOURCE_DEFERRED`、`AGENT_UPGRADE_INCOMPATIBLE`、`RBAC_DANGEROUS_RULES`）可使用同一 `data.fields` 结构说明原因。
 - 权限/认证/对象拒绝不使用 `data.fields` 暴露内部原因；仅在文档允许的 `data` 细节（如 `restriction`、`reason`、`module`）出现。
 
@@ -138,7 +138,7 @@
 | 200 | `BATCH_PARTIAL_FAILURE` | 批量部分失败（`success=true`，`data.summary.failed > 0`） | `data` 为批量结果 |
 | 400 | `INVALID_REQUEST` | JSON 语法/编码/路径解码非法（`/audit/cleanup` 除外） | 可带 `data` |
 | 400 | `INVALID_CURSOR` | 列表游标格式非法、跨端点/跨过滤排序/跨 limit 复用或已失效 | — |
-| 401 | `UNAUTHENTICATED` | 未认证、凭据无效/过期/吊销/owner 失效、混合凭据；HTML 全页 GET 可 303 到登录页；登出无有效会话例外为 204 | API/机器 JSON 响应带 `WWW-Authenticate: Bearer realm="containix"` |
+| 401 | `UNAUTHENTICATED` | 未认证、凭据无效/过期/吊销/owner 失效、混合凭据；HTML 全页 GET 可 303 到登录页；登出无有效会话例外为 204 | 仅接受 Bearer 认证的 API/机器 JSON 响应（API Key、SCIM、Agent）带 `WWW-Authenticate: Bearer realm="containix"`；SSE（仅同源 Cookie 会话）与 Cookie 页面/htmx 片段不发 |
 | 403 | `FORBIDDEN` | 已认证但权限/通道/环境范围不足（含团队密钥访问平台资源）；不泄露原因 | — |
 | 403 | `CSRF_FAILED` | CSRF/Origin/Referer/Fetch Metadata 校验失败 | — |
 | 403 | `ELEVATION_REQUIRED` | 需要 break-glass 而缺失/非法/不含会话 | — |
@@ -153,7 +153,7 @@
 | 409 | `IDEMPOTENCY_KEY_REUSED` | 同一 `Idempotency-Key` 复用但请求负载指纹不同 | — |
 | 409 | `TOTP_ALREADY_ENABLED` | 已启用 TOTP 时重复 `POST /totp/setup` | — |
 | 409 | `AGENT_OWNERSHIP_CONFLICT` | 内部转发/隧道租约归属已变更（NF-06）；不返回给外部用户 API | 内部端点/Agent 协议使用 |
-| 412 | `PRECONDITION_FAILED` | `If-Match` 缺失格式非法、弱 ETag、`*`、多个或不匹配（ETag 路由） | — |
+| 412 | `PRECONDITION_FAILED` | `If-Match` 格式非法、弱 ETag、`*`、多个或不匹配（ETag 路由） | — |
 | 413 | `PAYLOAD_TOO_LARGE` | 请求体超过端点上限 | 可带 `data.max_bytes` |
 | 413 | `NODE_FILE_TOO_LARGE` | 节点文件内联预览超过 1 MiB | 可带 `data.max_bytes` |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` 缺失或不支持（无请求体操作除外） | — |
@@ -175,12 +175,15 @@
 - **403 与 404 的边界**：环境范围/角色动作/团队密钥平台通道不足 → `403 FORBIDDEN`；对象层缺少对象权限、对象不存在、模块关闭、跨租户隐藏 → `404 NOT_FOUND` 且响应体与不存在一致；批量任一对象对象层失败整批 `404 NOT_FOUND` 且不执行。
 - **401 与 403 的边界**：凭据缺失/无效/过期/吊销/owner 失效/混合凭据 → `401 UNAUTHENTICATED`；有效凭据权限/channel 不足 → `403 FORBIDDEN`。登录失败统一 `401 UNAUTHENTICATED`，不区分账户不存在/停用/口令错误。
 - **429**：必须带整数秒 `Retry-After`（≥1，向上取整）；响应仍为对应访问面的格式（JSON 外壳或 HTML 429 片段/页面），限流拒绝不写审计。
-- **401 响应头**：JSON API、SSE/机器端点的 `401` 带 `WWW-Authenticate: Bearer realm="containix"`；Cookie 页面/htmx 片段的 401 不输出 Bearer 挑战（见第 7 节）。
+- **401 响应头**：仅接受 Bearer 认证的 API/机器端点（API Key、SCIM、Agent 节点凭据）在 `401` 带 `WWW-Authenticate: Bearer realm="containix"`；SSE（安全基线 2.3 规定仅同源 Cookie 会话）、Cookie 页面与 htmx 片段的 `401` 不输出 Bearer 挑战（见第 6 节）。
 - **404 防枚举**：未知路由、模块关闭、对象缺失/无权使用相同 `code=NOT_FOUND`、相同 `message="Not found."` 与无 `data`；仅在 `request_id`/`timestamp` 上不同。
 
 ### 3.6 SCIM 例外
 
-`/api/v1/scim/v2/*` 按 RFC 7644 使用 `application/scim+json`：成功响应为 SCIM 资源/ListResponse，错误响应为 RFC 7644 错误体（`schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"]`、`status`、可选 `scimType`/`detail`），不使用通用外壳与 `data.fields`；路由元数据、认证（独立 `cnxt_` bearer token）、授权、限流、安全头与 `Cache-Control: no-store` 仍按本文与安全基线执行。
+`/api/v1/scim/v2/*` 按 RFC 7644 使用 `application/scim+json`：成功响应为 SCIM 资源/ListResponse，错误响应为 RFC 7644 错误体（`schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"]`、`status`、可选 `scimType`/`detail`），不使用通用外壳与 `data.fields`；路由元数据、认证（独立 `cnxt_` bearer token）、授权、限流、安全头与 `Cache-Control: no-store` 仍按本文与安全基线执行。OpenAPI 检查器对 SCIM 端点的错误响应豁免通用 `ErrorEnvelope`，要求其引用 RFC 7644 Error schema（见 7.2）。
+
+- **SCIM 列表查询**：`/api/v1/scim/v2/Users` 与 `/Groups` 列表遵循 RFC 7644 参数：`startIndex`（整数，1 起，默认 1）、`count`（整数，默认 100、最大 200，`0` 仅返回总数）、`filter`（最小 `eq` 子集，按矩阵 IDN-05；非法 filter 返回 SCIM 400，`scimType=invalidFilter`）、`sortBy`、`sortOrder`（`ascending`/`descending`）、`attributes`/`excludedAttributes`（响应字段投影）；响应为 SCIM `ListResponse`（`schemas`、`totalResults`、`startIndex`、`itemsPerPage`、`Resources`），不使用通用外壳。
+- **SCIM 分页例外**：SCIM 列表端点**豁免第 4 节**（不使用 `limit`/`offset`/`cursor`、`data.items`/`data.pagination` 与 `INVALID_CURSOR`）；OpenAPI 以 `x-containix-pagination: "scim"` 显式声明，参数/上限/错误体按 RFC 7644 与端点 schema 校验；`startIndex`/`count` 越界或非法按 SCIM 400 错误体返回。
 
 ## 4. 分页、过滤、排序与字段选择
 
@@ -191,9 +194,10 @@
 | 模式 | 请求参数 | 响应 `data.pagination` | 边界与语义 |
 | --- | --- | --- | --- |
 | 偏移分页（默认，适用于有界列表） | `limit`（整数，默认 50，最小 1，最大 200；端点可声明更低默认/上限）、`offset`（整数，默认 0，最小 0） | `{mode: "offset", limit, offset, total, has_more}` | `offset + limit <= 10000`，超过返回 `422 VALIDATION_ERROR`（字段 `offset`，`code=out_of_range`）；`total` 为满足过滤的总数（精确计数）；`has_more = offset + len(items) < total`；超出末尾返回空 `items`；数据集可能超过 10,000 行的端点必须使用游标模式 |
-| 游标分页（大体量/追加型列表） | `limit`（同上）、`cursor`（不透明字符串，base64url，`1..512` 字符） | `{mode: "cursor", limit, next_cursor, has_more}` | 无 `total`；`next_cursor` 在无下一页时为 `null`；游标绑定 `operationId + 规范化过滤/排序参数 + limit`，任一变化或格式非法返回 `400 INVALID_CURSOR`；排序必须带稳定唯一 tiebreaker（默认追加 `id` 升序）；游标由服务端编码，客户端不得解析或构造 |
+| 游标分页（大体量/追加型列表） | `limit`（同上）、`cursor`（服务端签名的不透明字符串，base64url，`1..512` 字符） | `{mode: "cursor", limit, next_cursor, has_more}` | 无 `total`；`next_cursor` 在无下一页时为 `null`；游标由服务端签发并绑定主体/授权范围/`operationId`/规范化过滤与排序/`limit`/有效期（见下条），任一变化、过期、篡改或格式非法返回 `400 INVALID_CURSOR`；排序必须带稳定唯一 tiebreaker（默认追加 `id` 升序）；客户端不得解析或构造游标 |
 
-- 必须使用游标模式的端点（至少）：`GET /api/v1/audit`、`GET /api/v1/audit/exports`、`GET /api/v1/audit/forwarders/{id}/deliveries`、`GET /api/v1/notifications/channels/{id}/deliveries`；其余集合默认偏移分页，新增大体量集合按本表规则声明。
+- **游标签名与绑定**：游标由服务端使用 HMAC-SHA256 签名防伪造/篡改，签名密钥为服务端配置/密钥环中的至少 32 字节随机密钥（不落库、不进入日志/响应，常量时间校验）；载荷仅包含定位所需的排序键/最后 `id`、绑定摘要与过期时间，不含秘密或敏感过滤值。签名绑定：稳定主体（`users.id` 或 `api_keys.id`，不使用会话 ID/token）、授权范围（平台/`team_id`/`env_id` 等作用域选择器与可见范围指纹）、`operationId`、规范化过滤/排序参数、`limit` 与过期时间（默认 15 分钟，端点可在 OpenAPI 声明更短/更长 TTL，但必须明确且有界）。任一绑定不匹配、签名无效或过期返回 `400 INVALID_CURSOR`；每页仍按当前数据库事实重新认证/授权，不因游标有效而放宽权限。
+- 必须使用游标模式的端点（至少）：`GET /api/v1/audit`、`GET /api/v1/audit/exports`、`GET /api/v1/audit/forwarders/{id}/deliveries`、`GET /api/v1/notifications/channels/{id}/deliveries`；其余集合默认偏移分页，新增大体量集合按本表规则声明。SCIM 列表端点按 3.6 豁免本节（RFC 7644 `startIndex`/`count` + `x-containix-pagination: "scim"`）。
 - `/api/v1/events/stream` 的 SSE 游标遵循 ADR 0010/非功能决策 NF-05（`Last-Event-ID`/`cursor`、`reset`），不使用 HTTP 列表分页。
 - `limit`/`offset` 非整数或越界返回 `422 VALIDATION_ERROR`（字段对应参数名）。
 
@@ -231,15 +235,16 @@
 
 ### 5.2 幂等键（任务型异步操作）
 
-- 仅路由元数据声明 `idempotency=idempotency_key` 的 `POST` 端点支持请求头 `Idempotency-Key`（典型为入队任务：镜像拉取/构建、审计导出、Stack 部署类异步动作；OpenAPI 显式声明该头）。非任务型创建端点不承诺幂等，客户端不得盲目重试；唯一约束冲突返回 `409 CONFLICT`。
-- 格式：`8..128` 字符，`^[A-Za-z0-9._:-]+$`；非法格式返回 `422 VALIDATION_ERROR`（字段 `Idempotency-Key`，`code=invalid_format`）。
-- 作用域：按 `(生效主体 ID/哈希, operationId, 客户端 key)` 独立，不跨主体/端点共享；服务端将组合键哈希/命名空间化后写入 `tasks.idempotency_key`（schema 既有列与唯一索引；不新增表/列）。不将明文 API Key/token 作为键。
-- 语义：
-  - 首次请求创建任务并返回 `202` + 任务快照与 `Location`；
-  - 相同主体 + 相同 operationId + 相同 key 且规范化请求体 SHA-256 指纹相同：不创建新任务、不写重复审计/事件，返回 `202` + 现有任务当前快照，并带响应头 `Idempotent-Replayed: true`；
-  - 相同 key 但请求体指纹不同：`409 IDEMPOTENCY_KEY_REUSED`；
-  - 并发相同 key 请求由数据库唯一约束保证至多一个任务创建，竞争失败方读取已有任务按重放返回；任务已被保留策略清理后 key 可再次使用（客户端重试窗口与任务保留期一致）。
-- 幂等键不影响业务授权/审计：重放请求仍须通过认证、授权、模块门控与请求校验。
+- 仅路由元数据声明 `idempotency=idempotency_key` 的 `POST` 端点支持请求头 `Idempotency-Key`（典型为入队任务：镜像拉取/构建、审计导出、Stack 部署类异步动作；OpenAPI 显式声明该头）。端点必须使用 JSON 请求体（空体视为 `null`）；不对 multipart/非 JSON 请求体承诺幂等键支持。非任务型创建端点不承诺幂等，客户端不得盲目重试；唯一约束冲突返回 `409 CONFLICT`。
+- 格式：`8..128` 字符，`^[A-Za-z0-9._:-]+$`；非法格式返回 `422 VALIDATION_ERROR`（字段 `Idempotency-Key`，`code=invalid_format`）。`Idempotency-Key` 本身不得包含秘密。
+- **幂等主体与键哈希**：主体使用稳定身份：Cookie 会话取 `users.id`（`principal_kind=user`），Bearer API Key 取 `api_keys.id`（`principal_kind=api_key`），**绝不使用会话 ID、会话令牌或 API Key 明文/哈希**。记录键为 `key_hash = hex(SHA-256("containix-idempotency-key-v1\n" + principal_kind + "\n" + principal_id + "\n" + operation_id + "\n" + client_key))`，并以 `idem:v1:<key_hash>` 写入既有列 `tasks.idempotency_key`（schema 既有列与部分唯一索引；不新增表/列）。同一客户端 key 跨主体/端点相互独立；任务被保留策略清理后该键可再次使用（客户端重试窗口与任务保留期一致）。
+- **请求指纹与规范化**：对请求语义计算指纹（`canonical_version=1`），算法采用 RFC 8785 JSON Canonicalization Scheme（JCS）：构造规范化 JSON 对象 `{"domain":"containix-idempotency-fingerprint-v1","method":"POST","path":"<路由模板>","path_params":{...},"query":[[k,v],...],"body":<请求体>}`，其中：`method` 大写；`path` 为规范化路由模板（如 `/api/v1/docker/{envId}/images/pull`，无尾斜杠）；`path_params` 为按路由参数名排序的实际解码值；`query` 为解码后的查询参数 `[key, value]` 对按 key、value 升序排序（无查询参数为 `[]`）；`body` 为严格解码并拒绝未知字段后的请求体 JSON（无请求体为 `null`；对象键/数字等按 JCS 规范化，重复键/非法 UTF-8 在校验阶段拒绝）。传输头（`Authorization`、`Cookie`、`X-CSRF-Token`、`X-Request-Id`、`Accept`、`Accept-Encoding`、`User-Agent` 等）、`Idempotency-Key` 本身、`Content-Type` 以及主体/`operationId`/客户端 key 不进入指纹（主体/`operationId`/客户端 key 已由 `key_hash` 绑定）；`fingerprint = hex(SHA-256(canonical_bytes))`（JCS 输出的 UTF-8 字节，小写十六进制）。请求校验失败（格式/未知字段/业务校验）不创建幂等记录。
+- **指纹持久化（复用既有列，不新增列）**：服务在创建任务时把幂等元数据写入既有 `tasks.payload` JSON 对象的保留顶层成员 `_containix_idempotency`：`{"version":1,"key_hash":"<64 hex>","fingerprint":"<64 hex>","canonical_version":1}`。不写入原始请求体快照、认证头或任何秘密；`tasks.payload` 其余业务字段仍按任务类型 schema 保存并遵循数据模型脱敏要求。平台保留 `tasks.payload` 顶层 `_containix_*` 前缀键：任务处理器/worker **必须忽略**保留键，仅读取端点任务输入字段；幂等服务是 `_containix_idempotency` 的唯一消费者（重放/冲突比较）。不新增列/表。
+- 语义与并发：
+  - 首次请求：预检/授权/校验通过后，以 `tasks.idempotency_key=idem:v1:<key_hash>` 与 `tasks.payload._containix_idempotency.fingerprint` 在同一事务内创建任务与 outbox/审计，返回 `202` + 任务快照 + `Location: <该任务资源 URL>`；
+  - 先按 `tasks.idempotency_key` 查找既有任务；若存在：读取 `tasks.payload._containix_idempotency`，`version=1` 且 `fingerprint` 与本次计算值相同 → 不创建新任务/事件/审计，返回 `202` + 现有任务当前快照 + 同一 `Location` + 响应头 `Idempotent-Replayed: true`；若 `fingerprint` 不同或保留元数据缺失/损坏/版本不符 → `409 IDEMPOTENCY_KEY_REUSED`；
+  - 并发相同 key：由 `tasks.idempotency_key` 唯一约束保证至多一个任务创建；插入遇到唯一冲突（PostgreSQL `23505` / SQLite 唯一约束）时，**必须重新读取既有任务并比较持久化指纹**后再决定重放（同指纹 `202` + 同一 `Location` + `Idempotent-Replayed: true`）或 `409 IDEMPOTENCY_KEY_REUSED`（异指纹/元数据不符）；若读取前任务已被保留策略清理（行不存在），至多重试插入一次；不得仅凭唯一冲突直接重放；
+  - 重放请求仍须通过认证、授权、模块门控与请求校验；幂等只跳过重复副作用，不放宽鉴权/限流/审计（重复请求不写成功变更审计/事件，拒绝仍按规则审计）。
 
 ### 5.3 乐观并发（ETag/If-Match 与 version）
 
@@ -250,6 +255,7 @@
   - 校验与写入在同一事务内完成，防 TOCTOU；失败不产生审计成功事件。
 - **version 路由**（`system_settings.version`）：`GET /api/v1/settings` 返回 `data.version` 与 ETag；`PATCH /api/v1/settings` 声明 `concurrency=version_required`，缺失 `If-Match` → `428 PRECONDITION_REQUIRED`；ETag 不匹配或条件更新 `WHERE version=?` 影响 0 行 → `409 VERSION_CONFLICT`（可带 `data.current_version`）；成功更新递增 `version` 并返回新值。Kubernetes `resourceVersion` 冲突同样返回 `409 VERSION_CONFLICT`。
 - `etag_required`/`version_required` 路由至少包括：`PATCH /api/v1/settings`（version）、`PUT /api/v1/environments/{envId}/tags`、`PUT /api/v1/environments/{envId}/security-policy`、`PUT /api/v1/environments/{envId}/file-roots`、`PUT /api/v1/environments/{envId}/scan-policy`、`DELETE /api/v1/environments/{envId}/scan-policy`、`PUT /api/v1/teams/{id}/quota`、`DELETE /api/v1/teams/{id}/quota`（etag）。其他单资源 `PATCH`/`PUT`/`DELETE` 默认 `etag_optional`，批量端点 `concurrency=none`。
+- **If-Match 语义收紧与 version 例外**：RFC 9110 允许 `If-Match: *` 匹配任意现存表示并允许多个 ETag 列表；本 API 刻意收紧为仅接受单个强 ETag 精确匹配（`*`、弱标签、多值或格式非法均返回 `412 PRECONDITION_FAILED`），这是本契约的明示限制，客户端必须使用响应返回的单一强 ETag。`version_required` 路由（当前仅 `system_settings`）是显式例外：`If-Match` 不匹配或条件写 `WHERE version=?` 影响 0 行统一返回 `409 VERSION_CONFLICT`（与数据模型一致），仅缺失 `If-Match` 返回 `428 PRECONDITION_REQUIRED`。
 - 不要求 `If-None-Match`/`304` 语义；API `Cache-Control: no-store`。
 
 ### 5.4 批量操作
@@ -268,7 +274,7 @@
 ### 6.1 检测与基本响应
 
 - 页面与片段路由使用 `surface=page`/`fragment`；不进入 JSON OpenAPI，但必须登记路由元数据。片段响应均为 `text/html; charset=utf-8` 的完整 HTML 片段（带稳定根元素/目标 id），不使用 JSON 外壳。
-- 同一路由同时服务整页与片段时，按请求头 `HX-Request: true` 区分，并设置 `Vary: HX-Request`；所有认证/敏感页面与片段响应带 `Cache-Control: no-store` 与安全基线 CSP/安全头。
+- 同一路由同时服务整页与片段时，不能只凭 `HX-Request: true` 判断：所有 htmx 请求都会发送 `HX-Request: true`，整页导航（目标为 `body` 或带 `hx-select`）同样如此。必须用请求头 `HX-Request-Type` 区分表示：`full` 为整页、`partial` 为定向交换片段；仅当 `HX-Request: true` 且 `HX-Request-Type: partial` 时返回片段，`HX-Request-Type: full`、缺失或未知值一律按整页返回（不得仅凭 `HX-Request` 返回片段）。响应设置 `Vary: HX-Request, HX-Request-Type`（如行为按 `HX-Boosted` 或其他请求头区分，须一并加入 `Vary`）；所有认证/敏感页面与片段响应带 `Cache-Control: no-store` 与安全基线 CSP/安全头。
 - 非 htmx 整页 GET 未认证：`303 See Other` 到 `/login?return_to=<url-encoded 校验后的站内相对路径>`；`return_to` 校验沿用安全基线 2.3（单前导 `/`，拒绝 `//host`、反斜杠、控制字符、绝对 URI）。
 - 非 htmx 表单 POST 成功：`303 See Other`  PRG 重定向到结果页；校验失败返回 `422` 整页或片段并保留用户输入；非 htmx 的普通请求不得使用 `HX-*` 头作为唯一跳转手段。
 
@@ -276,18 +282,18 @@
 
 - 表单/触发元素在模板中声明 `hx-status:422="target:#<error-target>"`（htmx 4 响应码模式属性，按“精确码 > 两位通配 > 一位通配”匹配；缺省 htmx 4 会交换除 `204`/`304` 外所有响应，因此必须用 `hx-status:422` 将 422 导向独立错误容器，避免覆盖主目标）。服务端返回 HTTP `422` 与只包含错误块（字段错误、表单级错误、保留原输入的必要上下文）的 HTML 片段；不得返回 JSON 外壳，也不得把 422 改成 200。
 - 422 片段根元素与目标 id 对齐；字段错误通过 `name`/字段路径关联，文案本地化由模板负责；错误块不得包含秘密/原始密文/堆栈；不得回显未转义用户输入（使用 templ 自动转义）。
-- 422 响应仍带 `Vary: HX-Request`、`Cache-Control: no-store`、安全头；状态码保持 422，使 htmx `htmx:response:error` 可观测并按 `hx-status` 交换。
+- 422 响应仍带 `Vary: HX-Request, HX-Request-Type`（如按 `HX-Boosted` 等请求头区分则追加）、`Cache-Control: no-store`、安全头；状态码保持 422，使 htmx `htmx:response:error` 可观测并按 `hx-status` 交换。
 
 ### 6.3 多区域更新：`<hx-partial>` 与 `HX-Trigger`
 
 - htmx 4.0.2 **没有** `HX-Partial` 响应头；多区域服务端渲染更新使用响应体中的 `<hx-partial hx-target="#id" hx-swap="...">...</hx-partial>` 元素（或供模板引擎使用的 `<template hx type="partial" hx-target="#id" hx-swap="...">...</template>`）。仅含 `<hx-partial>` 而无主内容的响应会跳过主交换；需要清空主目标时由触发元素声明 `swapEmpty:true`，不改变本约定。
 - 简单一对一替换可使用 out-of-band swap（`hx-swap-oob`）；复杂多区域/多顶层节点优先 `<hx-partial>`。
-- `HX-Trigger` 响应头仅在 `2xx` 响应上用于触发客户端事件（htmx 4 已把 `HX-Trigger`/`HX-Trigger-After-Swap`/`HX-Trigger-After-Settle` 合并为单一 `HX-Trigger`，在交换完成后触发；`3xx` 不处理响应头）；值可为逗号分隔事件名或 JSON 对象（事件名→详情/目标选择器），用于更新 JS 岛/提示等客户端状态，不用于传输主要 HTML 内容。服务端不得在 3xx/4xx/5xx 依赖 `HX-Trigger` 完成业务效果。
+- **`HX-Trigger` 事实与契约**：htmx 4.0.2 实际在 `#extractHxHeaders` 对所有响应提取 `HX-*` 头，并在 `finally` 块只要 `ctx.hx?.trigger` 存在即调用 `#handleTriggerHeader`——因此 4xx/5xx 响应（即使 `HX-Redirect` 已提前返回）也会处理 `HX-Trigger`；官方文档只说明 3xx 不处理响应头并建议在 2xx 上使用。为保持行为确定与安全，**本规范要求服务端仅在 2xx 响应发送 `HX-Trigger`，不得在 3xx/4xx/5xx 响应发送或依赖 `HX-Trigger`**；测试断言非 2xx 响应不得携带 `HX-Trigger`。值可为逗号分隔事件名或 JSON 对象（事件名→详情/目标选择器），用于更新 JS 岛/提示等客户端状态，不用于传输主要 HTML 内容；htmx 4 已把 `HX-Trigger`/`HX-Trigger-After-Swap`/`HX-Trigger-After-Settle` 合并为单一 `HX-Trigger`，在响应交换完成后触发（若响应被 `HX-Redirect` 等提前处理，仍在 finally 中处理）。
 
 ### 6.4 重定向与未认证
 
 - htmx 在 `3xx` 上不处理 htmx 响应头；因此 htmx 请求的业务跳转使用 `2xx`（如 `200`）响应加 `HX-Redirect: <同源 URL>`（整页重新加载：登录完成、登出、权限变化后强制刷新）或 `HX-Location: <同源路径>`（htmx 站内导航，参数可为 JSON/HCON；默认 push）；跳转目标必须是同源相对路径并沿用 `return_to` 校验，禁止开放重定向。
-- htmx 请求遇到认证失效（401）返回 `401` HTML 片段/空体并带 `HX-Redirect: /login?return_to=<安全编码的当前相对路径>`（htmx 4.0.2 在状态码处理前解析 `HX-Redirect`；#34/#45 必须以浏览器测试确认）；非 htmx 整页 GET 使用 `303` 跳转登录页；JSON API/SSE/机器端点返回 `401 UNAUTHENTICATED` 外壳（第 3.5 节），不使用 `HX-Redirect`。
+- htmx 请求遇到认证失效（401）返回 `401` HTML 片段/空体并带 `HX-Redirect: /login?return_to=<安全编码的当前相对路径>` 与（若路由同时服务整页与片段）`Vary: HX-Request, HX-Request-Type`（htmx 4.0.2 在状态码处理前解析 `HX-Redirect`；#34/#45 必须以浏览器测试确认）；非 htmx 整页 GET 使用 `303` 跳转登录页；JSON API/SSE 预连接/机器端点返回 `401 UNAUTHENTICATED` 外壳（第 3.5 节），不使用 `HX-Redirect`；SSE 与 Cookie 页面/片段不发 `WWW-Authenticate`（仅 Bearer API/机器端点发）。
 - 登出 `POST /api/v1/auth/logout`、`logout-all` 保持安全基线语义：有效会话要求 CSRF/Origin，成功 `204` 并 `Clear-Site-Data`；无有效会话幂等 `204`、清除残留 Cookie、不要求 CSRF。htmx 登出后可用 `HX-Redirect` 或 `Clear-Site-Data` 后整页跳转，由 #34/#45 选定并浏览器测试。
 
 ## 7. OpenAPI 3.2.1 契约生成与校验
@@ -297,9 +303,9 @@
 - **事实源是 Go 代码**：`internal/contract`（#62 实现）定义响应外壳、错误模型、分页/批量 schema、路由契约描述符与 DTO 注册；`internal/httpx` 路由注册表（#43）持有 `RouteMeta`；请求/响应 DTO 与其 schema 元数据位于 API 包并由 `internal/contract` 通过类型注册（`reflect` + 显式约束描述，如最小/最大/枚举/格式/必填）。描述符与路由使用同一 Go 类型/常量，不维护第二份手写 YAML/JSON 事实源。
 - **生成产物**：`docs/openapi/openapi-v1.json`（提交入库的只读生成物，禁止手改）。生成器必须输出确定性 JSON（字段顺序固定、schema 名称稳定排序、两空格缩进 + 末尾换行、UTF-8、无时间戳），便于 diff 审查。
 - 顶层字段：`openapi: "3.2.1"`、`info: {title: "Containix API", version: "1.0.0"}`、`jsonSchemaDialect: "https://spec.openapis.org/oas/3.2/dialect/2026-02-26"`、`servers: [{url: "/"}]`、`paths` 使用完整路径（含 `/api/v1` 前缀）。Schema 使用 JSON Schema Draft 2020-12（OpenAPI 3.2 Schema Object 基线）：可空用 `type: ["string","null"]`，不使用 OAS 3.0 的 `nullable`；`$ref` 仅使用文档内 `#/components/...`（不依赖外部文件/网络）。
-- 组件：`components.schemas` 至少包含 `SuccessEnvelope`、`ErrorEnvelope`、`FieldError`、`ValidationErrorData`、`OffsetPagination`、`CursorPagination`、`BatchItemResult`、`BatchResult` 与各资源 DTO；`components.responses` 包含通用错误响应（401/403/404/405/409/412/413/415/422/428/429/500/502/503/507）；`components.headers` 包含 `X-Request-Id`、`Retry-After`、`ETag`、`Location`、`Idempotent-Replayed`；`components.securitySchemes` 包含 `cookieSession`（`apiKey` in `cookie`，`__Host-containix_session`）、`bearerApiKey`（`http` bearer）、`bearerMachine`（Agent 节点凭据）、`bearerScim`（SCIM token）；`security` 按路由元数据 `auth` 映射：`public` → `[]`、`session` → `cookieSession`、`api_key` → `bearerApiKey`、`session_or_api_key` → 两者可选、`machine_token` → `bearerMachine`（SCIM 为 `bearerScim`）、`internal_token` 不进公开契约。
-- SSE 端点 `GET /api/v1/events/stream` 使用 OpenAPI 3.2 顺序媒体类型：`content: {"text/event-stream": {itemSchema: {$ref: "#/components/schemas/StreamEvent"}}}`（`itemSchema` 描述每个解析后的 SSE 事件）；WebSocket 握手端点以 `101` 响应描述并注明帧协议由 #35 定义；SCIM 使用 `application/scim+json` 与 RFC 7644 schema。
-- 路由元数据无法表达的约束通过 Operation/Object 级规范扩展记录（`x-` 扩展，OpenAPI 3.2 允许）：`x-containix-route-id`、`x-containix-operation-id`、`x-containix-surface`、`x-containix-module`、`x-containix-permission`、`x-containix-scope`、`x-containix-csrf`、`x-containix-elevation`、`x-containix-audit`（数组）、`x-containix-rate-limit`、`x-containix-concurrency`、`x-containix-idempotency`、`x-containix-pagination`（`none`/`offset`/`cursor`）、`x-containix-batch`（`none`/`atomic`/`best_effort`）、`x-containix-max-body-bytes`。检查器要求这些扩展与 Go 路由元数据/契约描述符逐字段一致。
+- 组件：`components.schemas` 至少包含 `SuccessEnvelope`、`ErrorEnvelope`、`FieldError`、`ValidationErrorData`、`OffsetPagination`、`CursorPagination`、`BatchItemResult`、`BatchResult`、SCIM RFC 7644 Error schema 与各资源 DTO；`components.responses` 包含通用错误响应（400/401/403/404/405/409/412/413/415/422/428/429/500/502/503/507）；`components.headers` 包含 `X-Request-Id`、`Retry-After`、`ETag`、`Location`、`Idempotent-Replayed`；`components.securitySchemes` 包含 `cookieSession`（`apiKey` in `cookie`，`__Host-containix_session`）、`bearerApiKey`（`http` bearer）、`bearerMachine`（Agent 节点凭据）、`bearerScim`（SCIM token）；`security` 按路由元数据 `auth` 映射：`public` → `[]`、`session` → `cookieSession`、`api_key` → `bearerApiKey`、`session_or_api_key` → 两者可选、`machine_token` → `bearerMachine`（SCIM 为 `bearerScim`）、`internal_token` 不进公开契约。
+- SSE 端点 `GET /api/v1/events/stream` 使用 OpenAPI 3.2 顺序媒体类型：`content: {"text/event-stream": {itemSchema: {$ref: "#/components/schemas/StreamEvent"}}}`（`itemSchema` 描述每个解析后的 SSE 事件）；WebSocket 握手端点以 `101` 响应描述并注明帧协议由 #35 定义；SCIM 使用 `application/scim+json` 与 RFC 7644 schema（成功资源/ListResponse 与 Error 均按 RFC 7644，错误响应引用 SCIM Error schema 而非 `ErrorEnvelope`）。
+- 路由元数据无法表达的约束通过 Operation/Object 级规范扩展记录（`x-` 扩展，OpenAPI 3.2 允许）：`x-containix-route-id`、`x-containix-operation-id`、`x-containix-surface`、`x-containix-module`、`x-containix-permission`、`x-containix-scope`、`x-containix-csrf`、`x-containix-elevation`、`x-containix-audit`（数组）、`x-containix-rate-limit`、`x-containix-concurrency`、`x-containix-idempotency`、`x-containix-pagination`（`none`/`offset`/`cursor`/`scim`；SCIM 列表必须声明 `scim`）、`x-containix-batch`（`none`/`atomic`/`best_effort`）、`x-containix-max-body-bytes`。检查器要求这些扩展与 Go 路由元数据/契约描述符逐字段一致。
 
 ### 7.2 生成器、检查器与命令（#62 落地，当前为规范）
 
@@ -313,10 +319,10 @@
 检查器必须失败（非零退出并输出可定位差异）当且仅当：
 
 1. 重新生成的内存文档与 `docs/openapi/openapi-v1.json` 字节不一致（含缺失/多余文件）；
-2. `openapi != "3.2.1"`、`jsonSchemaDialect` 不是上述固定 URI、`info.version` 非法、`operationId` 不唯一、路径模板参数未声明或声明了不存在的参数、`$ref` 无法解析、非 `204` 响应缺少 content、媒体类型缺失/重复、`text/event-stream` 未用 `itemSchema`、包含 `nullable` 等 OAS 3.0 遗留关键字；
+2. `openapi != "3.2.1"`、`jsonSchemaDialect` 不是上述固定 URI、`info.version` 非法、`operationId` 不唯一、路径模板参数未声明或声明了不存在的参数、`$ref` 无法解析、**有响应体的状态码**（豁免无响应体状态码 `101`/`204`/`304` 以及 `HEAD` 响应）缺少 content、媒体类型缺失/重复、`text/event-stream` 未用 `itemSchema`、包含 `nullable` 等 OAS 3.0 遗留关键字；
 3. 路由注册表 `surface ∈ {api, sse, ws, machine}` 的路由与 OpenAPI 操作（method + path 模板归一化后）不是双向一一对应（页面/片段/内部/探针不得出现在公开契约，API 路由缺失或多余均失败）；
-4. OpenAPI `security`、`x-containix-*` 与路由元数据（`auth`、`module`、`permission`、`scope`、`csrf`、`elevation`、`audit`、`rate_limit`、`concurrency`、`idempotency` 等）或契约描述符（分页/批量/请求体上限）不一致；
-5. 所有响应引用通用错误组件；所有失败响应符合第 3 节外壳 schema；校验错误使用 `ValidationErrorData`。
+4. OpenAPI `security`、`x-containix-*` 与路由元数据（`auth`、`module`、`permission`、`scope`、`csrf`、`elevation`、`audit`、`rate_limit`、`concurrency`、`idempotency` 等）或契约描述符（分页/批量/请求体上限）不一致；SCIM 列表操作必须声明 `x-containix-pagination: "scim"`；
+5. 除 SCIM 例外外，所有错误响应引用通用错误组件并符合第 3 节 `ErrorEnvelope` schema；`ValidationErrorData` 用于 `VALIDATION_ERROR`；**SCIM `/api/v1/scim/v2/*` 错误响应豁免通用外壳/`ErrorEnvelope`**，但必须引用 `application/scim+json` 的 RFC 7644 Error schema 并在 OpenAPI 中声明。
 
 工具使用纯 Go 标准库实现（生成器 `encoding/json`/`reflect`；检查器自实现 OpenAPI 3.2 结构校验与规范一致性检查）；不新增运行时依赖、不依赖 npm/CLI 外部校验器或网络。若未来引入外部 JSON Schema/OpenAPI 校验库，必须先落 ADR 并锁定版本（开发规范）。
 
@@ -324,7 +330,7 @@
 
 - 本地与 CI 门禁：`mise run verify` 必须包含 `openapi-check`（#62 将其加入 `mise.toml` `verify` 数组）；CI `go` job 在带 Go 工具链的路径（`internal/contract`、`internal/api`、`internal/httpx`、`tools/openapigen*`、`tools/openapicheck*`、`docs/openapi/`）运行 `mise run openapi-check`；路径矩阵由 #62 更新 `ci.yml` 并确保 `ci-ok` 汇总纳入。
 - 运行时一致性：#43 提供 `httpx.Registry` 作为唯一注册入口（生产代码不得直接调用 `http.ServeMux.Handle*` 注册业务路由）；`RouteMeta.Validate()` 在注册时同步校验，非法/重复/缺字段立即失败（启动 fail-closed），测试遍历注册表断言覆盖与元数据完整。
-- 响应契约测试：#62 编写通用契约断言辅助（将实际响应 JSON 对照生成 schema 的必填字段/类型/枚举/错误码/头校验，使用纯 Go 最小校验器或按 schema 生成的断言，不依赖网络）；#62 对通用外壳、分页、错误码、批量、并发做表驱动单测；#47/#81 集成测试对代表性端点（至少每个错误家族与分页/批量/幂等/并发）校验实际响应与契约一致；任何 `success=false` 响应必须能通过 `ErrorEnvelope` schema，`2xx` 有体响应必须通过对应成功 schema。
+- 响应契约测试：#62 编写通用契约断言辅助（将实际响应 JSON 对照生成 schema 的必填字段/类型/枚举/错误码/头校验，使用纯 Go 最小校验器或按 schema 生成的断言，不依赖网络）；#62 对通用外壳、分页、错误码、批量、并发做表驱动单测；#47/#81 集成测试对代表性端点（至少每个错误家族与分页/批量/幂等/并发）校验实际响应与契约一致；除 SCIM RFC 7644 错误体外，任何 `success=false` 响应必须能通过 `ErrorEnvelope` schema，`2xx` 有体响应必须通过对应成功 schema。
 - 服务层共用校验：#43/#60 的覆盖测试断言页面/片段/API 路由调用同一 service 接口/授权判定与审计路径；`internal/api`、`internal/web` handler 包不得直接导入 `database/sql`/驱动/`internal/store` 具体实现或复制 SQL/授权规则（测试或 `go list` 依赖检查 + 代码评审）。静态检查失败时门禁失败。
 
 ### 7.4 版本化、兼容与破坏性变更规则
@@ -410,12 +416,12 @@
 
 | 范围 | 必测断言 | 承接 |
 | --- | --- | --- |
-| 外壳/错误码 | 成功/失败外壳字段与顺序约束；`request_id`/`X-Request-Id` 一致；错误码全集与状态映射表；404 防枚举统一响应；401 不泄露凭据原因；`data.fields` 校验格式/排序/上限；未知字段/查询参数 422；非清理端点非法 JSON 400 与 `/audit/cleanup` 422 兼容；SCIM 错误体例外 | #39/#62 |
-| 分页/过滤/排序/字段 | `limit` 越界 422；offset 边界 `offset+limit<=10000`；`total`/`has_more`；cursor 绑定与非法/跨过滤/跨 limit 复用 400；`INVALID_CURSOR`；排序 tiebreaker；未知过滤/排序/字段 422；`fields` 始终含 `id` | #62 |
-| 幂等/并发/批量 | `Idempotency-Key` 首次 202、重放 `Idempotent-Replayed: true` 不重复任务/事件/审计、不同指纹 409、非法格式 422、跨主体隔离；ETag 强标签、缺失 428、不匹配/弱/`*` 412；`system_settings` 缺失 428、CAS 冲突 409 `VERSION_CONFLICT`；批量预检整批 404/422/403 不执行；原子批回滚；尽力批部分失败 `BATCH_PARTIAL_FAILURE` 与逐项结果 | #39/#43/#62/#47 |
-| 路由元数据/中间件 | `RouteMeta.Validate()` 覆盖全部枚举/组合/重复/非法路径；全部注册路由元数据完整；页面/片段/API/机器/内部/探针全登记；注册表与 OpenAPI 操作双向一致；元数据扩展与注册表一致；中间件顺序（模块关闭认证前 404 同未知路由、混合凭据 401、CSRF 403、限流先于/后于认证的 429、授权 403/404）；`/access-surface` 互斥作用域与同源校验 | #43/#57/#58/#60 |
-| OpenAPI 生成/门禁 | 生成物确定性（重复生成字节一致）；`mise run openapi-check` 在漂移/非法 OpenAPI/缺路由/多余路由/安全与元数据不一致时失败；`openapi-check` 纳入 `verify` 与 CI；响应契约测试覆盖每个错误家族与代表性端点；ENV/矩阵错误码（`GIT_SOURCE_DEFERRED`、`RBAC_DANGEROUS_RULES`、`AGENT_UPGRADE_INCOMPATIBLE`、`NODE_FILE_TOO_LARGE`、`OPERATION_NOT_ALLOWED`、`FEATURE_DISABLED`、`HELM_AGENT_MODE_UNSUPPORTED` 等）在触发路径断言 | #62/#43/#47 |
-| htmx 页面/片段 | 422 使用 `hx-status:422` 交换到错误容器且保持 422 状态、非 JSON；`<hx-partial>` 纯片段不主交换；`HX-Trigger` 仅 2xx；`HX-Redirect`/`HX-Location` 仅 2xx 且目标同源相对路径；401 htmx 片段跳转登录；非 htmx 表单 303 PRG；`Vary: HX-Request`；CSP/安全头与 `no-store` | #34/#45/#150/#151 |
+| 外壳/错误码 | 成功/失败外壳字段与顺序约束；`request_id`/`X-Request-Id` 一致；错误码全集与状态映射表；404 防枚举统一响应；401 不泄露凭据原因且仅 Bearer API/机器端点发送 `WWW-Authenticate: Bearer realm="containix"`（SSE/Cookie 页面/片段不发）；`data.fields` 校验格式/排序/上限；未知字段/查询参数 422；非清理端点非法 JSON 400 与 `/audit/cleanup` 422 兼容；SCIM ListResponse（`startIndex`/`count`/`filter`/`sortBy`/`sortOrder`/`attributes`）、无效 filter 的 SCIM 400 错误体与 RFC 7644 Error 例外 | #39/#62 |
+| 分页/过滤/排序/字段 | `limit` 越界 422；offset 边界 `offset+limit<=10000`；`total`/`has_more`；cursor HMAC 签名/篡改/过期/主体/授权范围/`operationId`/过滤/排序/limit 不匹配均 400 `INVALID_CURSOR`；每页重新授权；SCIM 列表豁免第 4 节并声明 `x-containix-pagination: "scim"`；排序 tiebreaker；未知过滤/排序/字段 422；`fields` 始终含 `id` | #62 |
+| 幂等/并发/批量 | `Idempotency-Key` 首次 202 + `Location`、重放 `202` + 同一 `Location` + `Idempotent-Replayed: true` 不重复任务/事件/审计；JCS 规范化指纹黄金向量（方法/路径模板/路径参数/排序查询/体；排除传输头与主体等）、`tasks.idempotency_key=idem:v1:<key_hash>`、`tasks.payload._containix_idempotency` 持久化、worker 忽略 `_containix_*` 保留键、唯一冲突后比较持久化指纹再重放或 409 `IDEMPOTENCY_KEY_REUSED`、缺失/损坏元数据 409、非法格式 422、稳定主体（`users.id`/`api_keys.id` 而非会话 ID/token）隔离；ETag 强标签、缺失 428、不匹配/弱/`*`/多值/非法 412、`version_required` 不匹配 409 `VERSION_CONFLICT` 例外；`system_settings` 缺失 428；批量预检整批 404/422/403 不执行；原子批回滚；尽力批部分失败 `BATCH_PARTIAL_FAILURE` 与逐项结果 | #39/#43/#62/#47 |
+| 路由元数据/中间件 | `RouteMeta.Validate()` 覆盖全部枚举/组合/重复/非法路径；全部注册路由元数据完整；页面/片段/API/机器/内部/探针全登记；注册表与 OpenAPI 操作双向一致；元数据扩展与注册表一致；中间件顺序（模块关闭认证前 404 同未知路由、混合凭据 401、CSRF 403、限流先于/后于认证的 429、授权 403/404）；`/access-surface` 互斥作用域 422（字段 `team_id`，`code=required`/`conflict`）与同源校验 | #43/#57/#58/#60 |
+| OpenAPI 生成/门禁 | 生成物确定性（重复生成字节一致）；`mise run openapi-check` 在漂移/非法 OpenAPI/缺路由/多余路由/安全与元数据不一致时失败；无响应体状态码（101/204/304、HEAD）豁免 content 校验；通用 400 响应组件存在；SCIM 错误响应引用 RFC 7644 Error schema 并豁免 `ErrorEnvelope`；`openapi-check` 纳入 `verify` 与 CI；响应契约测试覆盖每个错误家族与代表性端点；ENV/矩阵错误码（`GIT_SOURCE_DEFERRED`、`RBAC_DANGEROUS_RULES`、`AGENT_UPGRADE_INCOMPATIBLE`、`NODE_FILE_TOO_LARGE`、`OPERATION_NOT_ALLOWED`、`FEATURE_DISABLED`、`HELM_AGENT_MODE_UNSUPPORTED` 等）在触发路径断言 | #62/#43/#47 |
+| htmx 页面/片段 | 422 使用 `hx-status:422` 交换到错误容器且保持 422 状态、非 JSON；`<hx-partial>` 纯片段不主交换；服务端**非 2xx 响应不得携带 `HX-Trigger`**（htmx 4.0.2 实际在 finally 处理存在的 `HX-Trigger`，仅 3xx 不处理头）；`HX-Redirect`/`HX-Location` 仅 2xx 且目标同源相对路径；401 htmx 片段跳转登录；非 htmx 表单 303 PRG；整页/片段按 `HX-Request-Type: full|partial` 区分（`HX-Request` 仅判断 htmx），`full`/缺失/未知按整页；422/401 及双表示响应带 `Vary: HX-Request, HX-Request-Type`（使用 `HX-Boosted` 等时追加）；CSP/安全头与 `no-store` | #34/#45/#150/#151 |
 | 共用 service 边界 | 页面/片段/API 共用 service/授权/审计路径；handler 包无 SQL/存储驱动/授权复制；校验错误在 API 与片段一致字段集合；`/api/v1/version` 匿名外壳响应 | #43/#60/#62 |
 
 - 实现顺序与依赖：#38 配置/组合根承载中间件装配；#39 提供 UUIDv7/UTC 毫秒/错误类型/字段错误/信封原语；#43 实现 `RouteMeta`/注册表/中间件顺序/访问面；#62 实现 `internal/contract`、`tools/openapigen`、`tools/openapicheck`、`mise run openapi-generate|openapi-check`、CI/`verify` 接入、分页/校验/幂等/并发/批量公共组件与契约测试；#49/#54/#57/#58/#60 等按本文码表与响应约定实现领域错误。
@@ -423,12 +429,12 @@
 
 ## 10. 未决、边界与风险
 
-- 本文状态为草案（待评审）；评审通过前不得标记为已采纳或已实现。评审需确认：错误码覆盖与命名、分页/字段选择细节、幂等键与 `tasks.idempotency_key` 的唯一约束命名空间、ETag 计算与并发事务实现、OpenAPI 扩展字段名。
+- 本文状态为草案（待评审）；评审通过前不得标记为已采纳或已实现。评审需确认：错误码覆盖与命名、分页/字段选择细节、幂等键指纹规范化/JCS 黄金向量与 `tasks.payload._containix_idempotency` 保留成员、游标签名密钥配置（#36/#38 汇总变量）、ETag 计算与并发事务实现、OpenAPI 扩展字段名及 SCIM 分页/错误体例外。
 - 当前仓库骨架 `internal/api/router.go` 的 `GET /api/v1/version` 仍返回裸 `{"version": ...}`；#43/#62 必须按本文改为外壳响应并登记元数据，同时保证匿名与只读。
 - OpenAPI 3.2.1 为 2026-09-10 发布的较新规范；部分第三方工具可能只支持 3.1/3.0，因此门禁采用纯 Go 自实现检查器，不以外部 linter 作为唯一校验。
 - ETag 计算成本与一致性依赖各领域 service 在事务内基于持久化状态求值；若个别资源无法安全计算强 ETag，必须在端点 OpenAPI 与本文评审中显式改为 `concurrency=none` 并记录理由，不得伪称并发保护。
 - 事件/审计名与路由 `audit` token 的映射由 #66 定稿；若 #66 增加/调整元数据 token，必须同步本文与 ADR 0019 并更新测试。
-- htmx 4.0.2 的 `hx-status:422`、`HX-Redirect` 在 401 上的行为、纯 `<hx-partial>` 响应与 `HX-Trigger` 时点需由 #34/#45 在真实浏览器中验证（官方文档与 4.0.2 源码已核对）；若发现版本差异，以升级/锁定 htmx 版本或补充 ADR 解决，不静默偏离本文约定。
+- htmx 4.0.2 的 `hx-status:422`、`HX-Redirect` 在 401 上的行为、纯 `<hx-partial>` 响应及 `HX-Request-Type` 整页/片段语义需由 #34/#45 在真实浏览器中验证；`HX-Trigger` 在所有响应 finally 处理（仅 3xx 不处理响应头）与 `HX-Request-Type`/`HX-*` 提取逻辑已按 4.0.2 源码核对。若发现版本差异，以升级/锁定 htmx 版本或补充 ADR 解决，不静默偏离本文约定。
 - 矩阵中旧表述（如 K8S-01 模块关闭 403 `FEATURE_DISABLED`、FILE-01 `node_required`）已在相应条目同步为与 ADR 0017/本文一致；未逐项复核的下游领域错误细节由对应实现 issue 在 OpenAPI schema/`data` 中补充并经本文评审。
 
 ## 11. 来源
@@ -436,16 +442,16 @@
 - OpenAPI Specification v3.2.1（2026-09-10 发布，2026-12-25 查阅）：[https://spec.openapis.org/oas/v3.2.1.html](https://spec.openapis.org/oas/v3.2.1.html)。依据：OpenAPI Object 与 `jsonSchemaDialect`（§4.1）、Operation Object/`operationId`（§4.10）、Media Type Object/`itemSchema` 与 `text/event-stream` SSE 约定（§4.14.3、§4.14.4）、Responses Object（§4.16）、Schema Object 基于 JSON Schema Draft 2020-12（§4.24）、Specification Extensions `x-`（§5）。
 - OpenAPI 3.2 当前 schema/方言迭代（2026-12-25 查阅）：[https://spec.openapis.org/oas/](https://spec.openapis.org/oas/)，方言固定为 `https://spec.openapis.org/oas/3.2/dialect/2026-02-26`（结构参考 schema `https://spec.openapis.org/oas/3.2/schema/2026-11-12`）。
 - htmx 4.0.2 文档（2026-12-25 查阅）：
-  - 文档与响应码处理、`hx-status`、`<hx-partial>`、请求/响应头、`Vary: HX-Request`：[https://four.htmx.org/docs](https://four.htmx.org/docs)（及 Markdown 版 `https://four.htmx.org/docs.md`）
+  - 文档与响应码处理、`hx-status`、`<hx-partial>`、请求/响应头、`Vary: HX-Request, HX-Request-Type`：[https://four.htmx.org/docs](https://four.htmx.org/docs)（及 Markdown 版 `https://four.htmx.org/docs.md`）
   - `HX-Trigger`：[https://four.htmx.org/reference/headers/HX-Trigger](https://four.htmx.org/reference/headers/HX-Trigger)
   - `HX-Redirect`：[https://four.htmx.org/reference/headers/HX-Redirect](https://four.htmx.org/reference/headers/HX-Redirect)
   - `hx-status`：[https://four.htmx.org/reference/attributes/hx-status](https://four.htmx.org/reference/attributes/hx-status)
   - `hx-partial`/`<hx-partial>`：[https://four.htmx.org/docs#partials-hx-partial](https://four.htmx.org/docs#partials-hx-partial)
-  - 版本核对：`htmx.org@4.0.2` 资源与 `dist/htmx.js` 源码（2026-12-25 查阅，确认 `HX-*` 响应头在状态码处理前解析且 `HX-Trigger` 在交换后触发）。
+  - 版本核对：`htmx.org@4.0.2` 资源与 `dist/htmx.js` 源码（2026-12-25 查阅：`#extractHxHeaders` 对所有响应提取 `HX-*`；`#handleHeadersAndMaybeReturnEarly` 在状态处理前执行 `HX-Redirect`；`HX-Trigger` 在 `finally` 块只要存在即处理，4xx/5xx 与提前返回同样执行；仅 `3xx` 响应头不处理，官方文档建议在 2xx 上使用）。
 - RFC 9110 HTTP Semantics：[https://www.rfc-editor.org/rfc/rfc9110.html](https://www.rfc-editor.org/rfc/rfc9110.html)（方法、状态码、ETag/If-Match、Retry-After、WWW-Authenticate、Allow）。
 - RFC 9111 HTTP Caching：[https://www.rfc-editor.org/rfc/rfc9111.html](https://www.rfc-editor.org/rfc/rfc9111.html)（`no-store` 与缓存语义）。
 - RFC 9745 The Deprecation HTTP Response Header Field（2025-03）：[https://www.rfc-editor.org/rfc/rfc9745.html](https://www.rfc-editor.org/rfc/rfc9745.html)；RFC 8594 The Sunset HTTP Header Field（2019-05）：[https://www.rfc-editor.org/rfc/rfc8594.html](https://www.rfc-editor.org/rfc/rfc8594.html)。
 - RFC 9457 Problem Details for HTTP APIs（已评估并否决作为外壳）：[https://www.rfc-editor.org/rfc/rfc9457.html](https://www.rfc-editor.org/rfc/rfc9457.html)。
-- RFC 8259 JSON：[https://www.rfc-editor.org/rfc/rfc8259.html](https://www.rfc-editor.org/rfc/rfc8259.html)；RFC 7643/7644 SCIM：[https://www.rfc-editor.org/rfc/rfc7643.html](https://www.rfc-editor.org/rfc/rfc7643.html) · [https://www.rfc-editor.org/rfc/rfc7644.html](https://www.rfc-editor.org/rfc/rfc7644.html)。
+- RFC 8259 JSON：[https://www.rfc-editor.org/rfc/rfc8259.html](https://www.rfc-editor.org/rfc/rfc8259.html)；RFC 8785 JSON Canonicalization Scheme（JCS，2020-06，2026-12-25 查阅）：[https://www.rfc-editor.org/rfc/rfc8785.html](https://www.rfc-editor.org/rfc/rfc8785.html)；RFC 7643/7644 SCIM：[https://www.rfc-editor.org/rfc/rfc7643.html](https://www.rfc-editor.org/rfc/rfc7643.html) · [https://www.rfc-editor.org/rfc/rfc7644.html](https://www.rfc-editor.org/rfc/rfc7644.html)。
 - WHATWG HTML Server-Sent Events（`text/event-stream` 解析）：[https://html.spec.whatwg.org/multipage/server-sent-events.html](https://html.spec.whatwg.org/multipage/server-sent-events.html)。
 - Go 1.27.5 `net/http`（`ServeMux` 路由模式）：[https://pkg.go.dev/net/http@go1.27.5#ServeMux](https://pkg.go.dev/net/http@go1.27.5#ServeMux)。
