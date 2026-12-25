@@ -143,3 +143,69 @@ func TestMetricsMiddlewareRecordsPanicAs500AndNilBaselineSafe(t *testing.T) {
 		t.Fatalf("nil metrics status = %d", rec.Code)
 	}
 }
+
+func TestMetricsStreamingHandlerReleasesInFlightWhileBlocked(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	base := testBaseline(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := New(Options{Logger: logger, Metrics: base, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := StateFromContext(r.Context())
+		st.SetRoute("api.events.stream", "/api/v1/events/stream")
+		if got := base.HTTPInFlight.Value(); got != 1 {
+			t.Errorf("in-flight before SetStreaming = %v, want 1", got)
+		}
+		st.SetStreaming(true)
+		if got := base.HTTPInFlight.Value(); got != 0 {
+			t.Errorf("in-flight immediately after SetStreaming = %v, want 0", got)
+		}
+		close(entered)
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(": ping\n\n"))
+	}))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/events/stream", nil)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-entered
+	// 流式 handler 阻塞期间在途 gauge 必须为 0。
+	if got := base.HTTPInFlight.Value(); got != 0 {
+		t.Fatalf("in-flight during blocked streaming handler = %v, want 0", got)
+	}
+	close(release)
+	<-done
+	if got := base.HTTPInFlight.Value(); got != 0 {
+		t.Fatalf("in-flight after streaming handler = %v, want 0", got)
+	}
+	out := base.Registry.Expose()
+	if strings.Contains(out, "containix_http_requests_total{") {
+		t.Fatalf("streaming request must not be counted:\n%s", out)
+	}
+	if strings.Contains(out, `containix_http_request_duration_seconds_count{method="GET",route="api.events.stream"}`) {
+		t.Fatalf("streaming request duration must not be recorded:\n%s", out)
+	}
+}
+
+func TestMetricsSetSkipMetricsReleasesInFlightAndSkips(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	base := testBaseline(t)
+	h := New(Options{Logger: logger, Metrics: base, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := StateFromContext(r.Context())
+		st.SetSkipMetrics(true)
+		if got := base.HTTPInFlight.Value(); got != 0 {
+			t.Errorf("in-flight after SetSkipMetrics = %v, want 0", got)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	doRequest(h, http.MethodGet, "http://example.test/api/v1/skip", nil, nil)
+	if got := base.HTTPInFlight.Value(); got != 0 {
+		t.Fatalf("in-flight leaked: %v", got)
+	}
+	if strings.Contains(base.Registry.Expose(), "containix_http_requests_total{") {
+		t.Fatalf("skip-metrics request counted:\n%s", base.Registry.Expose())
+	}
+}

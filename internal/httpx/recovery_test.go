@@ -1,11 +1,16 @@
 package httpx
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imleafz/containix/internal/core"
 )
@@ -87,24 +92,27 @@ func TestRecoveryAPIReturnsEnvelopeWithoutLeaks(t *testing.T) {
 
 func TestRecoveryHTMLPageFragmentAndProbe(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		method     string
-		target     string
-		headers    map[string]string
-		wantPrefix string
-		wantHTML   bool
-		wantPlain  bool
+		name         string
+		path         string
+		headers      map[string]string
+		wantFragment bool
+		wantPlain    bool
 	}{
-		{"html page", http.MethodGet, "http://example.test/", nil, "<!DOCTYPE html>", true, false},
-		{"htmx fragment", http.MethodGet, "http://example.test/partials/x", map[string]string{"HX-Request": "true"}, "<div role=\"alert\"", true, false},
-		{"probe plain", http.MethodGet, "http://example.test/health", nil, "", false, true},
+		{"html page", "/", nil, false, false},
+		{"htmx partial fragment", "/partials/x", map[string]string{"HX-Request": "true", "HX-Request-Type": "partial"}, true, false},
+		{"htmx partial mixed case", "/partials/x", map[string]string{"HX-Request": "TRUE", "HX-Request-Type": "Partial"}, true, false},
+		{"htmx full falls back to full page", "/partials/x", map[string]string{"HX-Request": "true", "HX-Request-Type": "full"}, false, false},
+		{"htmx missing type falls back to full page", "/partials/x", map[string]string{"HX-Request": "true"}, false, false},
+		{"htmx unknown type falls back to full page", "/partials/x", map[string]string{"HX-Request": "true", "HX-Request-Type": "morph"}, false, false},
+		{"HX-Request-Type partial without HX-Request falls back", "/partials/x", map[string]string{"HX-Request-Type": "partial"}, false, false},
+		{"probe plain", "/health", nil, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger, _ := newTestLogger(t)
 			h := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				panic("internal detail /secret/path")
 			}))
-			req := httptest.NewRequest(tc.method, tc.target, nil)
+			req := httptest.NewRequest(http.MethodGet, "http://example.test"+tc.path, nil)
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
@@ -118,14 +126,6 @@ func TestRecoveryHTMLPageFragmentAndProbe(t *testing.T) {
 				t.Fatalf("response leaked internal panic details: %s", body)
 			}
 			assertStaticSecurityHeaders(t, rec.Header())
-			if tc.wantHTML {
-				if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") || !strings.HasPrefix(body, tc.wantPrefix) {
-					t.Fatalf("unexpected HTML response: ct=%q body=%q", rec.Header().Get("Content-Type"), body)
-				}
-				if tc.name == "htmx fragment" && strings.Contains(body, "<!DOCTYPE html>") {
-					t.Fatalf("htmx fragment response must not be full page: %s", body)
-				}
-			}
 			if tc.wantPlain {
 				if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
 					t.Fatalf("probe content type = %q", rec.Header().Get("Content-Type"))
@@ -136,27 +136,90 @@ func TestRecoveryHTMLPageFragmentAndProbe(t *testing.T) {
 				if rec.Header().Get("WWW-Authenticate") != "" {
 					t.Fatal("probe 500 must not send WWW-Authenticate")
 				}
+				return
+			}
+			if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
+				t.Fatalf("content type = %q", rec.Header().Get("Content-Type"))
+			}
+			if got := rec.Header().Get("Vary"); got != "HX-Request, HX-Request-Type" {
+				t.Fatalf("Vary = %q", got)
+			}
+			if tc.wantFragment {
+				if !strings.HasPrefix(body, "<div role=\"alert\"") || strings.Contains(body, "<!DOCTYPE html>") {
+					t.Fatalf("expected HTML fragment, got %q", body)
+				}
+			} else {
+				if !strings.HasPrefix(body, "<!DOCTYPE html>") {
+					t.Fatalf("expected full HTML page, got %q", body)
+				}
 			}
 		})
 	}
 }
 
-func TestRecoveryDoesNotWriteAfterPartialResponse(t *testing.T) {
+func TestRecoveryAbortsConnectionAfterPartialResponse(t *testing.T) {
 	logger, buf := newTestLogger(t)
-	h := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	base := testBaseline(t)
+	handlerDone := make(chan struct{})
+	h := New(Options{Logger: logger, Metrics: base, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if st := StateFromContext(r.Context()); st != nil {
+			st.SetRoute("api.partial.get", "/api/v1/partial")
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("partial"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(handlerDone)
 		panic("late panic")
 	}))
-	rec := doRequest(h, http.MethodGet, "http://example.test/api/v1/partial", nil, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 after partial response", rec.Code)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
 	}
-	if rec.Body.String() != "partial" {
-		t.Fatalf("body = %q, want partial only", rec.Body.String())
+	defer func() { _ = conn.Close() }()
+	if _, err := fmt.Fprintf(conn, "GET /api/v1/partial HTTP/1.1\r\nHost: example.test\r\n\r\n"); err != nil {
+		t.Fatalf("write request: %v", err)
 	}
-	if findLogEvent(parseJSONLines(t, buf.String()), "http.panic") == nil {
-		t.Fatal("panic after partial response was not logged")
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read response headers: %v", err)
+	}
+	data, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatalf("aborted response must not look complete: status=%d body=%q", resp.StatusCode, data)
+	}
+	if resp.StatusCode == http.StatusOK && string(data) == "partial" && readErr == nil {
+		t.Fatalf("truncated response treated as complete 200 partial")
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+
+	// 外层 AccessLog/Metrics defer 在中止 panic 传播期间仍必须记录统计。
+	lines := parseJSONLines(t, buf.String())
+	panicLog := findLogEvent(lines, "http.panic")
+	if panicLog == nil || panicLog["level"] != "ERROR" {
+		t.Fatalf("missing panic log: %s", buf.String())
+	}
+	access := findLogEvent(lines, "http.request")
+	if access == nil || access["level"] != "ERROR" || int(access["status"].(float64)) != 500 ||
+		access["outcome"] != "panic" || access["error_code"] != "INTERNAL_ERROR" {
+		t.Fatalf("outer access log did not record aborted response: %#v", access)
+	}
+	if got := base.HTTPRequests.Value("GET", "api.partial.get", "500"); got != 1 {
+		t.Fatalf("outer metrics did not record aborted response: %v", got)
+	}
+	if got := base.HTTPInFlight.Value(); got != 0 {
+		t.Fatalf("in-flight gauge leaked after abort: %v", got)
 	}
 }
 

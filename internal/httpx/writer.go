@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"net/http"
 )
@@ -58,4 +59,23 @@ func (w *responseCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, http.ErrNotSupported
 	}
 	return h.Hijack()
+}
+
+func (w *responseCapture) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+func (w *responseCapture) ReadFrom(src io.Reader) (int64, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(src)
+		w.bytes += n
+		return n, err
+	}
+	return io.Copy(struct{ io.Writer }{w}, src)
 }

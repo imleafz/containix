@@ -21,7 +21,7 @@ func TestBodyLimitContentLengthExceeded(t *testing.T) {
 	}{
 		{"api json", "http://example.test/api/v1/upload", nil, true, false},
 		{"html page", "http://example.test/page", nil, false, true},
-		{"htmx fragment", "http://example.test/partials/form", map[string]string{"HX-Request": "true"}, false, true},
+		{"htmx fragment", "http://example.test/partials/form", map[string]string{"HX-Request": "true", "HX-Request-Type": "partial"}, false, true},
 		{"probe plain", "http://example.test/metrics", nil, false, false},
 	}
 	for _, tc := range cases {

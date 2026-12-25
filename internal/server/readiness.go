@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
 )
@@ -86,10 +87,15 @@ func (r *readinessChecker) SetDraining(draining bool) bool {
 }
 
 // Check 返回就绪判定：结果（含失败）缓存 5s；draining 时恒为 false 且不探测。
-// 首次请求执行真实数据库/存储探测；探测失败不触发进程重启。
+// 首次请求执行真实数据库/存储探测；探测失败不触发进程重启。调用方主动取消
+// （context.Canceled/父上下文结束）不写入失败缓存也不计入失败指标，与探测自身
+// 2s 超时（context.DeadlineExceeded）明确区分。
 func (r *readinessChecker) Check(ctx context.Context) bool {
 	if r == nil {
 		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if r.draining.Load() {
 		if r.opts.metrics != nil {
@@ -97,8 +103,10 @@ func (r *readinessChecker) Check(ctx context.Context) bool {
 		}
 		return false
 	}
-	now := r.opts.now()
-	if ready, ok := r.cache(now); ok {
+	if ctx.Err() != nil {
+		return false
+	}
+	if ready, ok := r.cache(r.opts.now()); ok {
 		return ready
 	}
 
@@ -110,18 +118,31 @@ func (r *readinessChecker) Check(ctx context.Context) bool {
 		}
 		return false
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 	if ready, ok := r.cache(r.opts.now()); ok {
 		return ready
 	}
 
-	dbOK := r.probeDatabase(ctx)
-	storageOK := r.probeStorage(ctx)
+	dbOK, dbAborted := r.probeDatabase(ctx)
+	if dbAborted {
+		return false
+	}
+	storageOK, storageAborted := r.probeStorage(ctx)
+	if storageAborted {
+		return false
+	}
 	ready := dbOK && storageOK
 	r.mu.Lock()
 	if r.draining.Load() {
 		if r.opts.metrics != nil {
 			r.opts.metrics.Ready.Set(0)
 		}
+		r.mu.Unlock()
+		return false
+	}
+	if ctx.Err() != nil {
 		r.mu.Unlock()
 		return false
 	}
@@ -150,20 +171,26 @@ func (r *readinessChecker) cache(now time.Time) (bool, bool) {
 	return r.cached.ready, true
 }
 
-func (r *readinessChecker) probeDatabase(ctx context.Context) bool {
+func (r *readinessChecker) probeDatabase(ctx context.Context) (bool, bool) {
 	start := r.opts.now()
+	if ctx.Err() != nil {
+		return false, true
+	}
 	if r.opts.db == nil {
 		if r.opts.metrics != nil {
 			r.opts.metrics.ReadyProbeFailures.Inc("database")
 			r.opts.metrics.DBUp.Set(0)
 		}
-		r.logProbeFailure("database", "not_configured", 0)
-		return false
+		r.logProbeFailure(ctx, "database", "not_configured", 0)
+		return false, false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, r.opts.timeout)
 	err := r.opts.db.Ping(probeCtx)
 	cancel()
 	elapsed := r.opts.now().Sub(start)
+	if ctx.Err() != nil {
+		return false, true
+	}
 	if r.opts.metrics != nil {
 		r.opts.metrics.ReadyProbeDuration.Observe([]string{"database"}, elapsed.Seconds())
 	}
@@ -173,17 +200,20 @@ func (r *readinessChecker) probeDatabase(ctx context.Context) bool {
 			r.opts.metrics.DBUp.Set(0)
 			r.opts.metrics.DBErrors.Inc("ping")
 		}
-		r.logProbeFailure("database", classifyProbeError(err), elapsed)
-		return false
+		r.logProbeFailure(ctx, "database", classifyProbeError(err), elapsed)
+		return false, false
 	}
 	if r.opts.metrics != nil {
 		r.opts.metrics.DBUp.Set(1)
 	}
-	return true
+	return true, false
 }
 
-func (r *readinessChecker) probeStorage(ctx context.Context) bool {
+func (r *readinessChecker) probeStorage(ctx context.Context) (bool, bool) {
 	start := r.opts.now()
+	if ctx.Err() != nil {
+		return false, true
+	}
 	probe := r.opts.storageProbe
 	if probe == nil {
 		probe = probeStorageDir
@@ -192,6 +222,9 @@ func (r *readinessChecker) probeStorage(ctx context.Context) bool {
 	err := probe(probeCtx, r.opts.storageDir)
 	cancel()
 	elapsed := r.opts.now().Sub(start)
+	if ctx.Err() != nil {
+		return false, true
+	}
 	if r.opts.metrics != nil {
 		r.opts.metrics.ReadyProbeDuration.Observe([]string{"storage"}, elapsed.Seconds())
 	}
@@ -199,15 +232,18 @@ func (r *readinessChecker) probeStorage(ctx context.Context) bool {
 		if r.opts.metrics != nil {
 			r.opts.metrics.ReadyProbeFailures.Inc("storage")
 		}
-		r.logProbeFailure("storage", classifyProbeError(err), elapsed)
-		return false
+		r.logProbeFailure(ctx, "storage", classifyProbeError(err), elapsed)
+		return false, false
 	}
-	return true
+	return true, false
 }
 
-func (r *readinessChecker) logProbeFailure(check, reason string, elapsed time.Duration) {
-	// 不记录内部路径、SQL、主机名或错误原文；仅固定 check/reason 与耗时。
+func (r *readinessChecker) logProbeFailure(ctx context.Context, check, reason string, elapsed time.Duration) {
+	// 不记录内部路径、SQL、主机名或错误原文；仅固定 check/reason、请求 ID 与耗时。
 	args := []any{"event", "ready.probe_failed", "check", check, "reason", reason}
+	if id := httpx.RequestID(ctx); id != "" {
+		args = append(args, "request_id", id)
+	}
 	if elapsed > 0 {
 		args = append(args, "duration_ms", float64(elapsed)/float64(time.Millisecond))
 	}
@@ -228,46 +264,56 @@ func classifyProbeError(err error) string {
 }
 
 // probeStorageDir 在 dir 下创建唯一临时文件、写入并 fsync、读回校验、删除；
-// 不覆盖业务文件，任何失败路径都清理临时文件；受 ctx 超时约束。
+// 不覆盖业务文件，任何失败/取消路径都清理临时文件；通过步骤间 ctx 检查实现
+// 可取消探测，不遗留后台 goroutine 或临时文件。
 func probeStorageDir(ctx context.Context, dir string) error {
 	if dir == "" {
 		return errors.New("storage dir is empty")
 	}
+	return writeReadDeleteProbe(ctx, dir)
+}
+
+func writeReadDeleteProbe(ctx context.Context, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	result := make(chan error, 1)
-	go func() { result <- writeReadDeleteProbe(dir) }()
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func writeReadDeleteProbe(dir string) error {
 	f, err := os.CreateTemp(dir, ".containix-ready-*")
 	if err != nil {
 		return err
 	}
 	name := f.Name()
-	cleanup := true
+	closed := false
+	removed := false
 	defer func() {
-		if cleanup {
+		if !closed {
+			_ = f.Close()
+		}
+		if !removed {
 			_ = os.Remove(name)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	payload := []byte("containix-ready-probe\n")
 	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		closed = true
+		return err
+	}
+	closed = true
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	got, err := os.ReadFile(name)
@@ -280,6 +326,6 @@ func writeReadDeleteProbe(dir string) error {
 	if err := os.Remove(name); err != nil {
 		return err
 	}
-	cleanup = false
+	removed = true
 	return nil
 }

@@ -262,3 +262,29 @@ func TestAccessLogRateHalfIsStable(t *testing.T) {
 		t.Fatalf("unexpected deterministic sampling distribution: %d/40", rawCount)
 	}
 }
+
+func TestAccessLogOutcomeSanitizedAndBounded(t *testing.T) {
+	logger, buf := newTestLogger(t)
+	h := New(Options{Logger: logger, LogSampleRate: 1}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := StateFromContext(r.Context())
+		st.SetOutcome("denied\r\n email user@example.com token cnx_0123456789abcdef0123456789abcdef0123456789 " + strings.Repeat("x", 200))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	doRequest(h, http.MethodGet, "http://example.test/api/v1/denied", nil, nil)
+	lines := parseJSONLines(t, buf.String())
+	if len(lines) != 1 {
+		t.Fatalf("expected one log line, got %#v", lines)
+	}
+	outcome, _ := lines[0]["outcome"].(string)
+	if len(outcome) > 64 {
+		t.Fatalf("outcome length = %d, want <=64: %q", len(outcome), outcome)
+	}
+	for _, bad := range []string{"\r", "\n", "\t", "user@example.com", "cnx_0123456789"} {
+		if strings.Contains(outcome, bad) {
+			t.Fatalf("outcome contains %q: %q", bad, outcome)
+		}
+	}
+	if lines[0]["level"] != "WARN" {
+		t.Fatalf("level = %v, want WARN", lines[0]["level"])
+	}
+}

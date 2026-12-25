@@ -23,87 +23,97 @@ func accessLog(env *middlewareEnv) Middleware {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := env.now()
 			capture := &responseCapture{ResponseWriter: w}
+			defer func() {
+				// defer 确保 panic 中止连接（ErrAbortHandler）向外传播时仍写访问日志。
+				duration := env.now().Sub(start)
+				status := capture.Status()
+				state := StateFromContext(r.Context())
+				requestID := RequestID(r.Context())
+				if state.outcomeValue() == "panic" && status < 500 {
+					status = http.StatusInternalServerError
+				}
+
+				nonRoutine := status >= 400 || state.nonRoutineValue() || state.outcomeValue() == "panic" ||
+					state.errorCodeValue() != ""
+				slow := duration >= env.opts.SlowRequestThreshold
+				quiet := isQuietPath(r.URL.Path) || state.skipAccessLogValue()
+				if quiet && status < 400 && !nonRoutine {
+					// 探针/指标/pprof/静态资源成功（含慢成功）不写常规访问 INFO 日志。
+					return
+				}
+
+				outcome := state.outcomeValue()
+				if outcome == "" {
+					outcome = defaultOutcome(status)
+				}
+				outcome = SanitizeText(outcome, 64)
+				if strings.TrimSpace(outcome) == "" {
+					outcome = defaultOutcome(status)
+				}
+				level := accessLogLevel(status, nonRoutine, slow, state)
+				if level == "info" && !sampleAccessLog(env.opts.LogSampleRate, requestID) {
+					return
+				}
+
+				method := SanitizeText(r.Method, 16)
+				routeID := normalizeLogRouteID(state.RouteID())
+				routePath := normalizeLogRoutePath(state.RoutePath())
+				if routePath == "unmatched" && routeID != "unmatched" {
+					routePath = routeID
+				}
+				clientIP := ""
+				if info, ok := ClientInfoFromContext(r.Context()); ok {
+					clientIP = info.IPString()
+				}
+				durationMS := math.Round(float64(duration)/float64(time.Microsecond)) / 1000
+
+				args := make([]any, 0, 30)
+				args = append(args,
+					"event", "http.request",
+					"method", method,
+					"route_id", routeID,
+					"path", routePath,
+					"status", status,
+					"bytes", capture.bytes,
+					"duration_ms", durationMS,
+					"outcome", outcome,
+					"user_agent", SanitizeField(r.UserAgent()),
+				)
+				if clientIP != "" {
+					args = append(args, "client_ip", clientIP)
+				}
+				if code := state.errorCodeValue(); code != "" {
+					args = append(args, "error_code", SanitizeText(code, 64))
+				}
+				if actorType, actorID := state.actorValues(); actorType != "" || actorID != "" {
+					if actorType != "" {
+						args = append(args, "actor_type", SanitizeText(actorType, 32))
+					}
+					if actorID != "" {
+						args = append(args, "actor_id", SanitizeText(actorID, 128))
+					}
+				}
+				if module := state.moduleValue(); module != "" {
+					args = append(args, "module", SanitizeText(module, 64))
+				}
+				if slow {
+					args = append(args, "slow", true)
+				}
+
+				log := env.opts.Logger
+				if requestID != "" {
+					log = log.With("request_id", requestID)
+				}
+				switch level {
+				case "error":
+					log.Error("http request completed", args...)
+				case "warn":
+					log.Warn("http request completed", args...)
+				default:
+					log.Info("http request completed", args...)
+				}
+			}()
 			next.ServeHTTP(capture, r)
-			duration := env.now().Sub(start)
-			status := capture.Status()
-			state := StateFromContext(r.Context())
-			requestID := RequestID(r.Context())
-
-			nonRoutine := status >= 400 || state.nonRoutineValue() || state.outcomeValue() == "panic" ||
-				state.errorCodeValue() != ""
-			slow := duration >= env.opts.SlowRequestThreshold
-			quiet := isQuietPath(r.URL.Path) || state.skipAccessLogValue()
-			if quiet && status < 400 && !nonRoutine {
-				// 探针/指标/pprof/静态资源成功（含慢成功）不写常规访问 INFO 日志。
-				return
-			}
-
-			outcome := state.outcomeValue()
-			if outcome == "" {
-				outcome = defaultOutcome(status)
-			}
-			level := accessLogLevel(status, nonRoutine, slow, state)
-			if level == "info" && !sampleAccessLog(env.opts.LogSampleRate, requestID) {
-				return
-			}
-
-			method := SanitizeText(r.Method, 16)
-			routeID := normalizeLogRouteID(state.RouteID())
-			routePath := normalizeLogRoutePath(state.RoutePath())
-			if routePath == "unmatched" && routeID != "unmatched" {
-				routePath = routeID
-			}
-			clientIP := ""
-			if info, ok := ClientInfoFromContext(r.Context()); ok {
-				clientIP = info.IPString()
-			}
-			durationMS := math.Round(float64(duration)/float64(time.Microsecond)) / 1000
-
-			args := make([]any, 0, 30)
-			args = append(args,
-				"event", "http.request",
-				"method", method,
-				"route_id", routeID,
-				"path", routePath,
-				"status", status,
-				"bytes", capture.bytes,
-				"duration_ms", durationMS,
-				"outcome", outcome,
-				"user_agent", SanitizeField(r.UserAgent()),
-			)
-			if clientIP != "" {
-				args = append(args, "client_ip", clientIP)
-			}
-			if code := state.errorCodeValue(); code != "" {
-				args = append(args, "error_code", SanitizeText(code, 64))
-			}
-			if actorType, actorID := state.actorValues(); actorType != "" || actorID != "" {
-				if actorType != "" {
-					args = append(args, "actor_type", SanitizeText(actorType, 32))
-				}
-				if actorID != "" {
-					args = append(args, "actor_id", SanitizeText(actorID, 128))
-				}
-			}
-			if module := state.moduleValue(); module != "" {
-				args = append(args, "module", SanitizeText(module, 64))
-			}
-			if slow {
-				args = append(args, "slow", true)
-			}
-
-			log := env.opts.Logger
-			if requestID != "" {
-				log = log.With("request_id", requestID)
-			}
-			switch level {
-			case "error":
-				log.Error("http request completed", args...)
-			case "warn":
-				log.Warn("http request completed", args...)
-			default:
-				log.Info("http request completed", args...)
-			}
 		})
 	}
 }

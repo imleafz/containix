@@ -17,10 +17,12 @@ import (
 )
 
 type fakePinger struct {
-	mu    sync.Mutex
-	err   error
-	calls int
-	delay time.Duration
+	mu        sync.Mutex
+	err       error
+	calls     int
+	delay     time.Duration
+	started   chan struct{}
+	startOnce sync.Once
 }
 
 func (p *fakePinger) Ping(ctx context.Context) error {
@@ -28,7 +30,11 @@ func (p *fakePinger) Ping(ctx context.Context) error {
 	p.calls++
 	err := p.err
 	delay := p.delay
+	started := p.started
 	p.mu.Unlock()
+	if started != nil {
+		p.startOnce.Do(func() { close(started) })
+	}
 	if delay > 0 {
 		select {
 		case <-time.After(delay):
@@ -37,6 +43,12 @@ func (p *fakePinger) Ping(ctx context.Context) error {
 		}
 	}
 	return err
+}
+
+func (p *fakePinger) SetDelay(delay time.Duration) {
+	p.mu.Lock()
+	p.delay = delay
+	p.mu.Unlock()
 }
 
 func (p *fakePinger) Calls() int {
@@ -303,5 +315,61 @@ func TestServerShutdownDrainsReadinessImmediately(t *testing.T) {
 	}
 	if s.http.ReadHeaderTimeout == 0 || s.http.ReadTimeout == 0 || s.http.IdleTimeout == 0 || s.http.MaxHeaderBytes == 0 {
 		t.Fatalf("server timeouts not configured: %+v", s.http)
+	}
+}
+
+func TestReadinessCallerCanceledDoesNotCacheFailure(t *testing.T) {
+	dir := t.TempDir()
+	started := make(chan struct{})
+	pinger := &fakePinger{delay: time.Second, started: started}
+	now := time.Unix(1700000000, 0).UTC()
+	base := metrics.NewBaseline("test", "all", "go")
+	checker := newReadinessChecker(readinessOptions{
+		db:         pinger,
+		storageDir: dir,
+		metrics:    base,
+		logger:     slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		now:        func() time.Time { return now },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	if checker.Check(ctx) {
+		t.Fatal("canceled caller must not report ready")
+	}
+	if base.ReadyProbeFailures.Value("database") != 0 || base.ReadyProbeFailures.Value("storage") != 0 {
+		t.Fatalf("canceled caller counted as failure: db=%v storage=%v",
+			base.ReadyProbeFailures.Value("database"), base.ReadyProbeFailures.Value("storage"))
+	}
+	checker.mu.Lock()
+	cached := checker.cached
+	checker.mu.Unlock()
+	if cached != nil {
+		t.Fatalf("canceled probe wrote cache: %+v", cached)
+	}
+	pinger.SetDelay(0)
+	if !checker.Check(context.Background()) {
+		t.Fatal("canceled caller poisoned readiness cache")
+	}
+	if base.Ready.Value() != 1 || base.DBUp.Value() != 1 {
+		t.Fatalf("recovery gauges ready=%v db_up=%v", base.Ready.Value(), base.DBUp.Value())
+	}
+}
+
+func TestProbeStorageDirCanceledCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := probeStorageDir(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("probeStorageDir canceled err = %v, want context.Canceled", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("canceled probe left files: %v", entries)
 	}
 }

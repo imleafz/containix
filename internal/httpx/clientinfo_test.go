@@ -329,6 +329,72 @@ func TestResolveClientInfoForwardedAndXFFPriority(t *testing.T) {
 			wantHost:   "app.example.com",
 		},
 		{
+			name: "XFF internal space before port rejected",
+			peer: "10.0.0.5:1234",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"198.51.100.7 :80"},
+			},
+			wantIP:     "10.0.0.5",
+			wantScheme: "http",
+			wantHost:   "direct.example",
+			wantIssues: 1,
+		},
+		{
+			name: "XFF internal space before IPv6 port rejected",
+			peer: "10.0.0.5:1234",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"[2001:4860:4860::9] :443"},
+			},
+			wantIP:     "10.0.0.5",
+			wantScheme: "http",
+			wantHost:   "direct.example",
+			wantIssues: 1,
+		},
+		{
+			name: "XFF internal tab rejected",
+			peer: "10.0.0.5:1234",
+			headers: map[string][]string{
+				"X-Forwarded-For": {"198.51.100.7\t:80"},
+			},
+			wantIP:     "10.0.0.5",
+			wantScheme: "http",
+			wantHost:   "direct.example",
+			wantIssues: 1,
+		},
+		{
+			name: "Forwarded quoted leading space rejected",
+			peer: "10.0.0.5:1234",
+			headers: map[string][]string{
+				"Forwarded": {`for=" 203.0.113.9"`},
+			},
+			wantIP:     "10.0.0.5",
+			wantScheme: "http",
+			wantHost:   "direct.example",
+			wantIssues: 1,
+		},
+		{
+			name: "Forwarded internal space before port rejected",
+			peer: "10.0.0.5:1234",
+			headers: map[string][]string{
+				"Forwarded": {`for="203.0.113.9 :80"`},
+			},
+			wantIP:     "10.0.0.5",
+			wantScheme: "http",
+			wantHost:   "direct.example",
+			wantIssues: 1,
+		},
+		{
+			name: "Forwarded quoted trailing space proto rejected",
+			peer: "10.0.0.5:1234",
+			headers: map[string][]string{
+				"Forwarded": {`for=203.0.113.9;proto="https "`},
+			},
+			wantIP:     "10.0.0.5",
+			wantScheme: "http",
+			wantHost:   "direct.example",
+			wantIssues: 1,
+		},
+		{
 			name: "XFP http falls back to local TLS scheme? no: trusted header wins http",
 			peer: "10.0.0.5:1234",
 			headers: map[string][]string{

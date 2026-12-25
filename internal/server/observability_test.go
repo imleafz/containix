@@ -629,4 +629,7 @@ func TestReadyStorageProbeFailureDoesNotLeakPath(t *testing.T) {
 	if entry == nil || entry["check"] != "storage" || entry["reason"] != "timeout" {
 		t.Fatalf("expected sanitized storage probe failure log, got %#v", lines)
 	}
+	if entry["request_id"] == nil || entry["request_id"] != rec.Header().Get(httpx.RequestIDHeader) {
+		t.Fatalf("ready probe failure log must carry request_id %q, got %#v", rec.Header().Get(httpx.RequestIDHeader), entry)
+	}
 }

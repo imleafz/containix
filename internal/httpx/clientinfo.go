@@ -288,11 +288,10 @@ func parseForwarded(raw string) (forwardedHeader, error) {
 			if key == "" {
 				return out, errMalformedForwarded
 			}
-			val, quoted, err := unquoteForwardedValue(strings.TrimSpace(rawVal))
-			if err != nil {
+			val, _, err := unquoteForwardedValue(strings.TrimSpace(rawVal))
+			if err != nil || val != strings.TrimSpace(val) {
 				return out, errMalformedForwarded
 			}
-			_ = quoted
 			switch key {
 			case "for":
 				ip, err := parseForwardedIP(val)
@@ -401,8 +400,7 @@ func unquoteForwardedValue(v string) (string, bool, error) {
 }
 
 func parseForwardedIP(v string) (net.IP, error) {
-	v = strings.TrimSpace(v)
-	if v == "" || strings.ContainsAny(v, " \t\r\n\u0000") || strings.HasPrefix(v, "_") ||
+	if v == "" || v != strings.TrimSpace(v) || strings.ContainsAny(v, " \t\r\n\u0000") || strings.HasPrefix(v, "_") ||
 		strings.EqualFold(v, "unknown") || strings.Contains(v, "%") {
 		return nil, errMalformedForwarded
 	}
@@ -526,7 +524,7 @@ func parseXFF(raw string, trusted []*net.IPNet) (net.IP, bool) {
 	chain := make([]net.IP, 0, len(parts))
 	for _, part := range parts {
 		entry := strings.TrimSpace(part)
-		if entry == "" || strings.ContainsAny(entry, "\r\n\t\x00") {
+		if entry == "" || strings.ContainsAny(entry, " \t\r\n\v\f\x00") {
 			return nil, false
 		}
 		ip, ok := parseXFFEntry(entry)

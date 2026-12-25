@@ -55,6 +55,8 @@ type RequestState struct {
 	skipMetrics   bool
 	streaming     bool
 	nonRoutine    bool
+
+	inFlightRelease func()
 }
 
 func newRequestState(requestID string, surface Surface) *RequestState {
@@ -223,6 +225,7 @@ func (s *RequestState) skipAccessLogValue() bool {
 }
 
 // SetSkipMetrics 将请求排除出 HTTP 指标（探针、静态资源、SSE/WS/日志流等）。
+// 置 true 时同步释放已计入的在途请求数（幂等）。
 func (s *RequestState) SetSkipMetrics(skip bool) {
 	if s == nil {
 		return
@@ -230,6 +233,9 @@ func (s *RequestState) SetSkipMetrics(skip bool) {
 	s.mu.Lock()
 	s.skipMetrics = skip
 	s.mu.Unlock()
+	if skip {
+		s.releaseInFlight()
+	}
 }
 
 func (s *RequestState) skipMetricsValue() bool {
@@ -242,6 +248,7 @@ func (s *RequestState) skipMetricsValue() bool {
 }
 
 // SetStreaming 标记长连接（SSE/WS/日志流）：不计请求计数/时延/在途指标。
+// 置 true 时立即幂等释放在途计数，确保长连接阻塞期间 gauge 不保持为 1。
 func (s *RequestState) SetStreaming(streaming bool) {
 	if s == nil {
 		return
@@ -249,6 +256,33 @@ func (s *RequestState) SetStreaming(streaming bool) {
 	s.mu.Lock()
 	s.streaming = streaming
 	s.mu.Unlock()
+	if streaming {
+		s.releaseInFlight()
+	}
+}
+
+// attachInFlight 记录释放回调（由 Metrics 中间件在 Inc 后登记）。
+func (s *RequestState) attachInFlight(release func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.inFlightRelease = release
+	s.mu.Unlock()
+}
+
+// releaseInFlight 幂等释放已计入的在途请求计数。
+func (s *RequestState) releaseInFlight() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	fn := s.inFlightRelease
+	s.inFlightRelease = nil
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (s *RequestState) streamingValue() bool {
