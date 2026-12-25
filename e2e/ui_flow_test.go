@@ -122,6 +122,10 @@ func TestUIFlow(t *testing.T) {
 	if err := chromedp.Do(actCtx, chromedp.WaitVisible(chromedp.CSS("h1"))); err != nil {
 		t.Fatalf("wait for h1 failed: %v", err)
 	}
+	// 等待本地 app.ts 小助手装载完成，避免 change 事件早于监听器注册。
+	if err := waitPredicate(actCtx, `document.documentElement.dataset.uiReady === 'true'`); err != nil {
+		t.Fatalf("ui helpers not ready: %v", err)
+	}
 	nonce, err := chromedp.Run(actCtx, chromedp.Evaluate[string](`document.querySelector('script[nonce]')?.nonce || ''`))
 	if err != nil {
 		t.Fatal(err)

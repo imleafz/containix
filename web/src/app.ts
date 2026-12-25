@@ -128,5 +128,7 @@ if (document.readyState === "loading") {
   init(document);
 }
 setupToastListener();
+// 标记本地小助手已装载，供 E2E 等待就绪（非业务状态，不写入 URL/日志）。
+document.documentElement.dataset.uiReady = "true";
 // htmx 4 的 htmx:after:swap 事件 detail 为 { ctx }；小助手幂等扫描整个文档。
 htmx.on("htmx:after:swap", () => init(document, true));
