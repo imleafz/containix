@@ -24,4 +24,4 @@ mise run dev
 - [中文文档索引](./docs/zh-CN/README.md)
 - [语言选择页](./docs/README.md)
 
-Web 界面由 templ 与 htmx 4 服务端渲染；同时提供版本化 JSON API 供自动化与 API Key 使用。两者共用同一 service 层。
+Web 界面由 templ 与 htmx 4 服务端渲染；`/` 当前提供系统总览与组件示例页，演示公共布局、locale/主题切换、CSRF、`hx-status:422` 校验片段、`<hx-partial>` 多区域更新与 `HX-Trigger` 约定（#45），业务页面由后续 issue 实现。同时提供版本化 JSON API 供自动化与 API Key 使用，两者共用同一 service 层。

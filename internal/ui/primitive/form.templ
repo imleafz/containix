@@ -1,0 +1,294 @@
+package primitive
+
+import (
+	"strings"
+
+	"github.com/imleafz/containix/internal/i18n"
+)
+
+// InputProps 是单个表单字段的强类型 Props；错误/帮助文本通过 ID 显式关联。
+type InputProps struct {
+	ID           string
+	Name         string
+	Label        string
+	Type         string // text / email / password / search / number / hidden ...
+	Value        string
+	Placeholder  string
+	Help         string
+	Error        string
+	Required     bool
+	Invalid      bool
+	Disabled     bool
+	Autocomplete string
+	MaxLength    int
+	MinLength    int
+	Rows         int // >0 时渲染 textarea
+}
+
+templ InputField(p InputProps) {
+	<div class="cx-field">
+		<label class="cx-label" for={ p.ID }>
+			{ p.Label }
+			if p.Required {
+				<span class="cx-required"> (*)</span>
+			}
+		</label>
+		if p.Type == "textarea" || p.Rows > 0 {
+			<textarea
+				id={ p.ID }
+				name={ p.Name }
+				rows={ p.Rows }
+				class="cx-input"
+				if p.Required {
+					required
+				}
+				if p.Disabled {
+					disabled
+				}
+				if p.Placeholder != "" {
+					placeholder={ p.Placeholder }
+				}
+				if p.Error != "" || p.Invalid {
+					aria-invalid="true"
+				}
+				if p.Help != "" || p.Error != "" {
+					aria-describedby={ describedBy(p.ID, p.Help != "", p.Error != "") }
+				}
+			>{ p.Value }</textarea>
+		} else {
+			<input
+				id={ p.ID }
+				name={ p.Name }
+				type={ inputType(p.Type) }
+				value={ p.Value }
+				class="cx-input"
+				if p.Required {
+					required
+				}
+				if p.Disabled {
+					disabled
+				}
+				if p.MaxLength > 0 {
+					maxlength={ p.MaxLength }
+				}
+				if p.MinLength > 0 {
+					minlength={ p.MinLength }
+				}
+				if p.Autocomplete != "" {
+					autocomplete={ p.Autocomplete }
+				}
+				if p.Placeholder != "" {
+					placeholder={ p.Placeholder }
+				}
+				if p.Error != "" || p.Invalid {
+					aria-invalid="true"
+				}
+				if p.Help != "" || p.Error != "" {
+					aria-describedby={ describedBy(p.ID, p.Help != "", p.Error != "") }
+				}
+			/>
+		}
+		if p.Help != "" {
+			<p id={ p.ID + "-help" } class="cx-help">{ p.Help }</p>
+		}
+		if p.Error != "" {
+			<p id={ p.ID + "-error" } class="cx-field-error">{ p.Error }</p>
+		}
+	</div>
+}
+
+func inputType(t string) string {
+	if t == "" {
+		return "text"
+	}
+	return t
+}
+
+func describedBy(id string, hasHelp, hasError bool) string {
+	var parts []string
+	if hasHelp {
+		parts = append(parts, id+"-help")
+	}
+	if hasError {
+		parts = append(parts, id+"-error")
+	}
+	return strings.Join(parts, " ")
+}
+
+// SelectProps 是下拉选择字段。
+type SelectProps struct {
+	ID       string
+	Name     string
+	Label    string
+	Options  []SelectOption
+	Help     string
+	Error    string
+	Required bool
+	Disabled bool
+}
+
+templ SelectField(p SelectProps) {
+	<div class="cx-field">
+		<label class="cx-label" for={ p.ID }>{ p.Label }</label>
+		<select
+			id={ p.ID }
+			name={ p.Name }
+			class="cx-input"
+			if p.Required {
+				required
+			}
+			if p.Disabled {
+				disabled
+			}
+			if p.Error != "" {
+				aria-invalid="true"
+			}
+			if p.Help != "" || p.Error != "" {
+				aria-describedby={ describedBy(p.ID, p.Help != "", p.Error != "") }
+			}
+		>
+			for _, opt := range p.Options {
+				<option value={ opt.Value } selected?={ opt.Selected } disabled?={ opt.Disabled }>{ opt.Label }</option>
+			}
+		</select>
+		if p.Help != "" {
+			<p id={ p.ID + "-help" } class="cx-help">{ p.Help }</p>
+		}
+		if p.Error != "" {
+			<p id={ p.ID + "-error" } class="cx-field-error">{ p.Error }</p>
+		}
+	</div>
+}
+
+// CheckboxProps 是复选框字段。
+type CheckboxProps struct {
+	ID      string
+	Name    string
+	Label   string
+	Checked bool
+	Help    string
+	Error   string
+}
+
+templ CheckboxField(p CheckboxProps) {
+	<div class="cx-field cx-checkbox-field">
+		<input
+			id={ p.ID }
+			name={ p.Name }
+			type="checkbox"
+			value="true"
+			checked?={ p.Checked }
+			if p.Error != "" {
+				aria-invalid="true"
+			}
+			if p.Help != "" || p.Error != "" {
+				aria-describedby={ describedBy(p.ID, p.Help != "", p.Error != "") }
+			}
+		/>
+		<label class="cx-label" for={ p.ID }>{ p.Label }</label>
+		if p.Help != "" {
+			<p id={ p.ID + "-help" } class="cx-help">{ p.Help }</p>
+		}
+		if p.Error != "" {
+			<p id={ p.ID + "-error" } class="cx-field-error">{ p.Error }</p>
+		}
+	</div>
+}
+
+// HiddenCSRF 渲染非 htmx 与无 JS 表单均可用的 CSRF 隐藏字段。
+templ HiddenCSRF(token string) {
+	if token != "" {
+		<input type="hidden" name="_csrf" value={ token }/>
+	}
+}
+
+// FormProps 固定 htmx 4 表单约定：422 定向错误容器、防重复提交、指示器与非 htmx POST 回退。
+type FormProps struct {
+	ID      string
+	Action  string
+	CSRF    string
+	Method  string // 默认 post
+	HXPost  string // 默认与 Action 相同
+	Class   string
+	Errors  *FormErrorsProps // 非 htmx 422 整页回退时预渲染错误汇总
+}
+
+templ Form(p FormProps, children templ.Component) {
+	if action := SafePath(p.Action); action != "" {
+		<form
+			id={ p.ID }
+			method="post"
+			action={ action }
+			class={ "cx-form " + p.Class }
+			hx-post={ SafePath(hxAction(p.HXPost, action)) }
+			hx-target={ "#" + p.ID }
+			hx-swap="outerHTML"
+			hx-status:422={ "swap:outerHTML target:#" + p.ID + "-errors" }
+			hx-disable="findAll button[type=submit], findAll input[type=submit]"
+			hx-sync="this:drop"
+			hx-indicator={ "#" + p.ID + "-indicator" }
+		>
+			@HiddenCSRF(p.CSRF)
+			if p.Errors != nil {
+				@FormErrors(*p.Errors)
+			} else {
+				<div
+					id={ p.ID + "-errors" }
+					class="cx-form-errors"
+					role="alert"
+					aria-live="assertive"
+					aria-atomic="true"
+				></div>
+			}
+			@children
+			<div id={ p.ID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+				@Spinner()
+				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+			</div>
+		</form>
+	}
+}
+
+func hxAction(explicit, action string) string {
+	if explicit != "" {
+		return explicit
+	}
+	return action
+}
+
+// FormErrorsProps 对应 422 htmx 片段与非 htmx 整页错误汇总；根 id 为 <FormID>-errors。
+type FormErrorsProps struct {
+	FormID    string
+	ErrorCode string
+	Title     string
+	Fields    []FieldErrorView
+}
+
+templ FormErrors(p FormErrorsProps) {
+	<div
+		id={ p.FormID + "-errors" }
+		class="cx-form-errors"
+		role="alert"
+		aria-live="assertive"
+		aria-atomic="true"
+		tabindex="-1"
+		if p.ErrorCode != "" {
+			data-error-code={ p.ErrorCode }
+		}
+	>
+		<p class="cx-form-errors-title">{ p.Title }</p>
+		if len(p.Fields) > 0 {
+			<ul data-error-fields>
+				for _, f := range p.Fields {
+					<li data-field={ f.Field } data-code={ f.Code }>
+						if f.Anchor != "" {
+							<a href={ "#" + f.Anchor }>{ f.Message }</a>
+						} else {
+							{ f.Message }
+						}
+					</li>
+				}
+			</ul>
+		}
+	</div>
+}

@@ -45,6 +45,10 @@ type Options struct {
 
 	// MaxBodyBytes <= 0 时使用 DefaultMaxBodyBytes。
 	MaxBodyBytes int64
+
+	// HTMLErrorRenderer 可选覆盖 HTML/htmx 错误页渲染（#45 templ 布局接入）；
+	// 未设置时保持原有的最小安全 HTML 渲染，不改变既有中间件语义。
+	HTMLErrorRenderer HTMLErrorRenderer
 }
 
 func (o Options) withDefaults() Options {

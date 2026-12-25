@@ -1,0 +1,220 @@
+package layout
+
+import (
+	"context"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+templ appShellDocument(p ShellProps, children templ.Component) {
+	<!DOCTYPE html>
+	<html lang={ p.Locale } data-theme={ string(p.Theme) }>
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>{ titleOrDefault(p) }</title>
+			if p.Assets.CSS != "" {
+				<link rel="stylesheet" href={ p.Assets.CSS }/>
+			}
+			if style := BrandTokensStyle(p.Nonce, p.Brand); style != nil {
+				@style
+			}
+			if p.Assets.JS != "" {
+				if p.Nonce != "" {
+					<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
+				} else {
+					<script src={ p.Assets.JS } defer></script>
+				}
+			}
+		</head>
+		<body
+			class="cx-app"
+			if headers := HXHeadersJSON(p.CSRF); headers != "" {
+				hx-headers:inherited={ headers }
+			}
+		>
+			<a class="cx-skip-link" href="#main">{ i18n.T(ctx, "common.skip_to_main") }</a>
+			@topbar(p)
+			<div class="cx-layout">
+				@sidebar(p)
+				<div class="cx-content">
+					@breadcrumbs(p.Breadcrumbs)
+					<main id="main" tabindex="-1" class="cx-main">
+						@children
+					</main>
+					<footer class="cx-footer">
+						<p>{ i18n.T(ctx, "nav.footer") }</p>
+					</footer>
+				</div>
+			</div>
+			@primitive.ToastRegion(primitive.ToastRegionProps{ID: "toast-region"})
+			if p.InitialToast != nil {
+				<div id="system-toast">
+					@primitive.Toast(*p.InitialToast)
+				</div>
+			}
+		</body>
+	</html>
+}
+
+templ authShellDocument(p ShellProps, children templ.Component) {
+	<!DOCTYPE html>
+	<html lang={ p.Locale } data-theme={ string(p.Theme) }>
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>{ titleOrDefault(p) }</title>
+			if p.Assets.CSS != "" {
+				<link rel="stylesheet" href={ p.Assets.CSS }/>
+			}
+			if style := BrandTokensStyle(p.Nonce, p.Brand); style != nil {
+				@style
+			}
+			if p.Assets.JS != "" {
+				if p.Nonce != "" {
+					<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
+				} else {
+					<script src={ p.Assets.JS } defer></script>
+				}
+			}
+		</head>
+		<body
+			class="cx-auth"
+			if headers := HXHeadersJSON(p.CSRF); headers != "" {
+				hx-headers:inherited={ headers }
+			}
+		>
+			<a class="cx-skip-link" href="#main">{ i18n.T(ctx, "common.skip_to_main") }</a>
+			<main id="main" tabindex="-1" class="cx-auth-main">
+				<section class="cx-auth-card">
+					<div class="cx-brand">
+						if logo := p.Brand.LogoURL; logo != "" {
+							<img class="cx-logo" src={ logo } alt={ p.Brand.SystemName }/>
+						}
+						<span class="cx-brand-name">{ p.Brand.SystemName }</span>
+					</div>
+					@children
+					<footer class="cx-auth-footer">{ p.Brand.Login.Footer }</footer>
+				</section>
+			</main>
+			@primitive.ToastRegion(primitive.ToastRegionProps{ID: "toast-region"})
+		</body>
+	</html>
+}
+
+templ topbar(p ShellProps) {
+	<header class="cx-topbar">
+		<div class="cx-brand">
+			if logo := p.Brand.LogoURL; logo != "" {
+				<img class="cx-logo" src={ logo } alt={ p.Brand.SystemName }/>
+			}
+			<a class="cx-brand-name" href="/">{ p.Brand.SystemName }</a>
+		</div>
+		<div class="cx-topbar-actions">
+			@preferencesForm("/preferences/theme", "theme", p, themeOptions(ctx, p.Theme), "theme.label", "theme.switch")
+			@preferencesForm("/preferences/locale", "locale", p, localeOptions(ctx, p.Locale), "locale.label", "locale.switch")
+			if p.User != nil {
+				<details class="cx-user-menu">
+					<summary aria-label={ i18n.T(ctx, "nav.user_menu") }>{ p.User.DisplayName }</summary>
+					<ul class="cx-menu-list">
+						if u := primitive.SafePath(p.User.ProfileHref); u != "" {
+							<li><a href={ u }>{ i18n.T(ctx, "nav.overview") }</a></li>
+						}
+						if action := primitive.SafePath(p.User.LogoutAction); action != "" {
+							<li>
+								<form method="post" action={ action } class="cx-inline-form">
+									@primitive.HiddenCSRF(p.CSRF)
+									<button type="submit" class="cx-btn cx-btn-ghost">{ i18n.T(ctx, "common.back") }</button>
+								</form>
+							</li>
+						}
+					</ul>
+				</details>
+			}
+		</div>
+	</header>
+}
+
+templ preferencesForm(action, name string, p ShellProps, options []primitive.SelectOption, labelKey, submitKey string) {
+	<form method="post" action={ action } class="cx-inline-form cx-pref-form" data-pref-form>
+		@primitive.HiddenCSRF(p.CSRF)
+		<input type="hidden" name="return_to" value={ p.CurrentPath }/>
+		<label class="cx-sr-only" for={ "pref-" + name }>{ i18n.T(ctx, labelKey) }</label>
+		<select id={ "pref-" + name } name={ name } class="cx-input cx-input-sm" aria-label={ i18n.T(ctx, labelKey) }>
+			for _, opt := range options {
+				<option value={ opt.Value } selected?={ opt.Selected }>{ opt.Label }</option>
+			}
+		</select>
+		<button type="submit" class="cx-btn cx-btn-ghost cx-btn-sm" title={ i18n.T(ctx, submitKey) }>{ i18n.T(ctx, submitKey) }</button>
+	</form>
+}
+
+func themeOptions(ctx context.Context, current Theme) []primitive.SelectOption {
+	return []primitive.SelectOption{
+		{Value: "system", Label: i18n.T(ctx, "theme.system"), Selected: current == ThemeSystem},
+		{Value: "light", Label: i18n.T(ctx, "theme.light"), Selected: current == ThemeLight},
+		{Value: "dark", Label: i18n.T(ctx, "theme.dark"), Selected: current == ThemeDark},
+	}
+}
+
+func localeOptions(ctx context.Context, current string) []primitive.SelectOption {
+	return []primitive.SelectOption{
+		{Value: "en", Label: i18n.T(ctx, "locale.en"), Selected: current == "en"},
+		{Value: "zh-CN", Label: i18n.T(ctx, "locale.zh_cn"), Selected: current == "zh-CN"},
+	}
+}
+
+templ sidebar(p ShellProps) {
+	<aside class="cx-sidebar">
+		<nav aria-label={ i18n.T(ctx, "nav.main") }>
+			for _, section := range p.NavSections {
+				<div class="cx-nav-section">
+					if section.Title != "" {
+						<h2 class="cx-nav-heading">{ section.Title }</h2>
+					}
+					<ul class="cx-nav-list">
+						for _, item := range section.Items {
+							<li>
+								if u := primitive.SafePath(item.Href); u != "" {
+									<a
+										href={ u }
+										class={ "cx-nav-link" + ternary(item.Active, " cx-nav-active", "") }
+										if item.Active {
+											aria-current="page"
+										}
+									>{ item.Label }</a>
+								}
+							</li>
+						}
+					</ul>
+				</div>
+			}
+		</nav>
+	</aside>
+}
+
+func ternary(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+templ breadcrumbs(items []BreadcrumbItem) {
+	if len(items) > 0 {
+		<nav class="cx-breadcrumbs" aria-label={ i18n.T(ctx, "nav.breadcrumb") }>
+			<ol>
+				for i, item := range items {
+					<li>
+						if i < len(items)-1 && primitive.SafePath(item.Href) != "" {
+							<a href={ primitive.SafePath(item.Href) }>{ item.Label }</a>
+						} else {
+							<span aria-current="page">{ item.Label }</span>
+						}
+					</li>
+				}
+			</ol>
+		</nav>
+	}
+}

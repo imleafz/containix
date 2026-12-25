@@ -1,0 +1,105 @@
+package page
+
+import (
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+templ systemContent(vm SystemViewModel) {
+	<div id="system-content" class="cx-stack">
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "system.heading") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "system.subtitle") }</p>
+		</header>
+		@primitive.Tabs(vm.Tabs, i18n.T(ctx, "nav.main"))
+		<section class="cx-panel" aria-labelledby="system-status-title">
+			<h2 id="system-status-title">{ i18n.T(ctx, "system.status") }</h2>
+			<dl class="cx-kv">
+				<dt>{ i18n.T(ctx, "system.version") }</dt>
+				<dd>{ vm.Version }</dd>
+				<dt>{ i18n.T(ctx, "system.theme") }</dt>
+				<dd>{ i18n.T(ctx, "theme." + string(vm.Shell.Theme)) }</dd>
+				<dt>{ i18n.T(ctx, "system.locale") }</dt>
+				<dd>{ i18n.T(ctx, localeKey(vm.Shell.Locale)) }</dd>
+			</dl>
+			@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "status.ready"), Tone: primitive.ToneSuccess})
+			<div id="demo-last-submission" class="cx-muted" role="status" aria-live="polite"></div>
+		</section>
+		<section id="components" class="cx-panel" aria-labelledby="components-title">
+			<h2 id="components-title">{ i18n.T(ctx, "system.components") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "system.gallery_intro") }</p>
+			<div class="cx-gallery-row">
+				@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "common.save"), Variant: primitive.VariantPrimary})
+				@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "common.cancel"), Variant: primitive.VariantSecondary})
+				@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "dialog.delete"), Variant: primitive.VariantDanger, DialogOpen: vm.Modal.ID})
+				@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "common.refresh"), Variant: primitive.VariantGhost, Disabled: true})
+				@primitive.Button(vm.ModalOpen)
+			</div>
+			<div class="cx-gallery-row">
+				@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "status.success"), Tone: primitive.ToneSuccess})
+				@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "status.warning"), Tone: primitive.ToneWarning})
+				@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "status.danger"), Tone: primitive.ToneDanger})
+				@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "status.info"), Tone: primitive.ToneInfo})
+			</div>
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelInfo, Title: i18n.T(ctx, "status.info"), Message: i18n.T(ctx, "system.gallery_intro")})
+			@primitive.FilterBar(vm.Filter)
+			@primitive.Table(vm.Table)
+			@primitive.Pagination(vm.Pagination)
+			@primitive.Accordion(accordionItems(ctx))
+			@primitive.LoadingState(primitive.LoadingStateProps{Message: i18n.T(ctx, "state.loading")})
+			@primitive.Skeleton(primitive.SkeletonProps{Rows: 2})
+			@primitive.EmptyState(primitive.EmptyStateProps{Title: i18n.T(ctx, "state.empty_title"), Description: i18n.T(ctx, "state.empty_description")})
+		</section>
+		<section class="cx-panel" aria-labelledby="demo-form-title">
+			<h2 id="demo-form-title">{ i18n.T(ctx, "form.demo_title") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "system.demo_intro") }</p>
+			@demoForm(vm)
+			if vm.DemoResult != "" {
+				<section id="demo-result" class="cx-panel" role="status" aria-live="polite">
+					<h3>{ i18n.T(ctx, "form.demo_result") }</h3>
+					<p>{ vm.DemoResult }</p>
+				</section>
+			} else {
+				<section id="demo-result" class="cx-panel" role="status" aria-live="polite"></section>
+			}
+		</section>
+		@primitive.ConfirmDialog(vm.Modal)
+	</div>
+}
+
+templ demoForm(vm SystemViewModel) {
+	@primitive.Form(vm.Form, demoFields(vm))
+}
+
+templ demoFields(vm SystemViewModel) {
+	<div class="cx-form-grid">
+		@primitive.InputField(vm.NameField)
+		@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "common.submit"), Type: "submit", Variant: primitive.VariantPrimary})
+	</div>
+}
+
+func localeKey(locale string) string {
+	if locale == "zh-CN" {
+		return "locale.zh_cn"
+	}
+	return "locale.en"
+}
+
+templ accordionBody(text string) {
+	<p>{ text }</p>
+}
+
+// DemoResultFragment 是 POST /demo/form 成功时 <hx-partial> 的主结果片段。
+templ DemoResultFragment(text string) {
+	<section id="demo-result" class="cx-panel" role="status" aria-live="polite">
+		<h3>{ i18n.T(ctx, "form.demo_result") }</h3>
+		<p>{ text }</p>
+	</section>
+}
+
+// DemoLastSubmissionFragment 是第二个 <hx-partial> 区域，演示多区域更新。
+templ DemoLastSubmissionFragment(text string) {
+	<div id="demo-last-submission" class="cx-muted" role="status" aria-live="polite">
+		{ i18n.T(ctx, "form.demo_result") }: { text }
+	</div>
+}

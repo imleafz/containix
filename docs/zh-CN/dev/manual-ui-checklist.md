@@ -4,6 +4,8 @@
 
 使用 OpenChamber Web 检查可选或边缘页面；截图放 `.tmp/screenshots/`，不进入 CI。
 
+- #45 基线已用 OpenChamber Web（Chrome 156）与 chromedp（Chrome 159）检查根路径系统/组件示例页：主题与 locale 切换、示例表单 422 交换与焦点、`<hx-partial>` 多区域更新、`HX-Trigger` Toast、原生 `<dialog>`，控制台无错误/CSP 零违规证据见 `.tmp/screenshots/`（不入库）；其余条目继续由 #147–#152 逐项核对。
+
 - 登录、登出、会话过期与 CSRF 表单
 - 导航、语言切换、主题与白标
 - 列表：筛选、分页、列配置、空态与错误态（含未知与已知 0 的区分）

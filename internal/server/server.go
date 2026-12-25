@@ -34,6 +34,8 @@ import (
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/ui"
+	"github.com/imleafz/containix/internal/ui/csrf"
+	"github.com/imleafz/containix/internal/ui/layout"
 	"github.com/imleafz/containix/internal/version"
 )
 
@@ -195,6 +197,15 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	// RateLimiter 未注入是 #54 落地前的临时占位（不计数）；#54 上线后生产组合根必须在
 	// 启动时强制校验 gateServices.RateLimiter != nil（未配置则 fail-closed）并注入真实限流器。
 	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator}
+	// 过渡期公开表单 double-submit CSRF 校验（仅放行 #45 注册页面动作，其余 fail-closed）；
+	// #50/#55 落地会话后由组合根注入会话派生 HMAC 校验器替换。
+	if gateServices.CSRFValidator == nil {
+		gateServices.CSRFValidator = csrf.Validator{}
+	}
+	uiDeps := uiDeps{
+		brand:  layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
+		assets: ui.DefaultAssets(),
+	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
 		PublicOrigin: cfg.PublicOrigin,
@@ -231,7 +242,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		if err := api.Register(reg); err != nil {
 			return nil, err
 		}
-		if err := reg.Register(homeRouteMeta, homeHandler(log)); err != nil {
+		if err := registerUIRoutes(reg, uiDeps, log); err != nil {
 			return nil, err
 		}
 		staticFS, err := fs.Sub(ui.Static, "static")
@@ -264,6 +275,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		PublicOrigin:         cfg.PublicOrigin,
 		Now:                  so.now,
 		MaxBodyBytes:         opsbaseline.DefaultMaxBodyBytes,
+		HTMLErrorRenderer:    uiDeps.errorRenderer(),
 	})
 	return &runtimeDeps{
 		cfg:      cfg,
@@ -362,24 +374,6 @@ func pprofHandler(cfg config.Config) http.HandlerFunc {
 				return
 			}
 			pprof.Handler(name).ServeHTTP(w, r)
-		}
-	}
-}
-
-func homeHandler(log *slog.Logger) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			notFound(w, r)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		if err := ui.Page("Containix", ui.Home()).Render(r.Context(), w); err != nil {
-			log.Error("render home page failed", "event", "page.render_failed", "error_class", "render_failed")
 		}
 	}
 }

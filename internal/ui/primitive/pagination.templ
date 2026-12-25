@@ -1,0 +1,149 @@
+package primitive
+
+import (
+	"net/url"
+	"strconv"
+
+	"github.com/imleafz/containix/internal/i18n"
+)
+
+// FilterField 是筛选栏中的强类型控件描述；GET 表单提供无 JS 回退。
+type FilterField struct {
+	Name     string
+	Label    string
+	Type     string // text / select
+	Value    string
+	Options  []SelectOption
+	Width    string // cx-field-sm / cx-field-md，仅语义 class，不用内联样式
+}
+
+type FilterBarProps struct {
+	ID          string
+	Action      string
+	Fields      []FilterField
+	SubmitLabel string
+	ResetHref   string
+	Legend      string
+}
+
+templ FilterBar(p FilterBarProps) {
+	if action := SafePath(p.Action); action != "" {
+		<form id={ p.ID } method="get" action={ action } class="cx-filter-bar">
+			if p.Legend != "" {
+				<fieldset>
+					<legend class="cx-sr-only">{ p.Legend }</legend>
+					<div class="cx-filter-grid">
+						for _, f := range p.Fields {
+							<div class={ "cx-field " + f.Width }>
+								<label class="cx-label" for={ p.ID + "-" + f.Name }>{ f.Label }</label>
+								if f.Type == "select" {
+									<select id={ p.ID + "-" + f.Name } name={ f.Name } class="cx-input">
+										for _, opt := range f.Options {
+											<option value={ opt.Value } selected?={ opt.Selected }>{ opt.Label }</option>
+										}
+									</select>
+								} else {
+									<input id={ p.ID + "-" + f.Name } name={ f.Name } type="text" value={ f.Value } class="cx-input"/>
+								}
+							</div>
+						}
+						<div class="cx-filter-actions">
+							<button type="submit" class="cx-btn cx-btn-primary">{ p.SubmitLabel }</button>
+							if u := SafePath(p.ResetHref); u != "" {
+								<a href={ u } class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "common.reset") }</a>
+							}
+						</div>
+					</div>
+				</fieldset>
+			} else {
+				<div class="cx-filter-grid">
+					for _, f := range p.Fields {
+						<div class={ "cx-field " + f.Width }>
+							<label class="cx-label" for={ p.ID + "-" + f.Name }>{ f.Label }</label>
+							if f.Type == "select" {
+								<select id={ p.ID + "-" + f.Name } name={ f.Name } class="cx-input">
+									for _, opt := range f.Options {
+										<option value={ opt.Value } selected?={ opt.Selected }>{ opt.Label }</option>
+									}
+								</select>
+							} else {
+								<input id={ p.ID + "-" + f.Name } name={ f.Name } type="text" value={ f.Value } class="cx-input"/>
+							}
+						</div>
+					}
+					<div class="cx-filter-actions">
+						<button type="submit" class="cx-btn cx-btn-primary">{ p.SubmitLabel }</button>
+						if u := SafePath(p.ResetHref); u != "" {
+							<a href={ u } class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "common.reset") }</a>
+						}
+					</div>
+				</div>
+			}
+		</form>
+	}
+}
+
+// PaginationProps 同时支持 offset 与 cursor 模式（同一端点二选一，由 ViewModel 固定）。
+type PaginationProps struct {
+	Mode       PaginationMode
+	BasePath   string
+	Query      url.Values
+	Limit      int
+	Offset     int
+	Total      int64
+	HasMore    bool
+	NextCursor string
+	PrevCursor string
+	Page       int
+	Pages      int
+}
+
+templ Pagination(p PaginationProps) {
+	if base := SafePath(p.BasePath); base != "" {
+		<nav class="cx-pagination" aria-label={ i18n.T(ctx, "pagination.status", i18n.Vars{"page": strconv.Itoa(max(p.Page, 1)), "pages": strconv.Itoa(max(p.Pages, 1))}) }>
+			if p.Mode == PaginationCursor {
+				if p.PrevCursor != "" {
+					<a class="cx-btn cx-btn-secondary" href={ cursorURL(base, p.Query, p.PrevCursor) }>{ i18n.T(ctx, "pagination.previous") }</a>
+				}
+				if p.HasMore && p.NextCursor != "" {
+					<a class="cx-btn cx-btn-secondary" href={ cursorURL(base, p.Query, p.NextCursor) }>{ i18n.T(ctx, "pagination.next") }</a>
+				}
+			} else {
+				if p.Offset > 0 {
+					<a class="cx-btn cx-btn-secondary" href={ offsetURL(base, p.Query, p.Limit, max(p.Offset-p.Limit, 0)) }>{ i18n.T(ctx, "pagination.previous") }</a>
+				}
+				if p.HasMore {
+					<a class="cx-btn cx-btn-secondary" href={ offsetURL(base, p.Query, p.Limit, p.Offset+p.Limit) }>{ i18n.T(ctx, "pagination.next") }</a>
+				}
+			}
+			<span class="cx-pagination-info">
+				if p.Mode == PaginationOffset && p.Total >= 0 {
+					{ i18n.T(ctx, "pagination.total", i18n.Vars{"count": strconv.FormatInt(p.Total, 10)}) }
+				}
+			</span>
+		</nav>
+	}
+}
+
+func cloneQuery(q url.Values) url.Values {
+	out := make(url.Values, len(q)+1)
+	for k, vals := range q {
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+func cursorURL(base string, q url.Values, cursor string) string {
+	nq := cloneQuery(q)
+	nq.Set("cursor", cursor)
+	nq.Del("offset")
+	return JoinQuery(base, nq)
+}
+
+func offsetURL(base string, q url.Values, limit, offset int) string {
+	nq := cloneQuery(q)
+	nq.Set("limit", strconv.Itoa(max(limit, 1)))
+	nq.Set("offset", strconv.Itoa(max(offset, 0)))
+	nq.Del("cursor")
+	return JoinQuery(base, nq)
+}
