@@ -130,6 +130,17 @@ func TestRouteMetaValidateAcceptsAllSurfaces(t *testing.T) {
 	if err := frag.Validate(); err != nil {
 		t.Fatalf("fragment with operation_id rejected: %v", err)
 	}
+	// 页面/片段写路由不能使用 exempt，使用 auth/api_default 合法。
+	pageWrite := validMeta(MetaSurfacePage)
+	pageWrite.ID, pageWrite.Method, pageWrite.Path, pageWrite.CSRF = "page.form.submit", "POST", "/form/submit", MetaCSRFRequired
+	pageWrite.RateLimit = MetaRateLimitAuth
+	if err := pageWrite.Validate(); err != nil {
+		t.Fatalf("page write auth-tier route rejected: %v", err)
+	}
+	pageWrite.RateLimit = MetaRateLimitAPIDefault
+	if err := pageWrite.Validate(); err != nil {
+		t.Fatalf("page write api-default route rejected: %v", err)
+	}
 	// 固定 pprof 前缀模板与运维端点。
 	for _, ep := range opsbaseline.OpsEndpoints {
 		m := probeMetaFromEndpoint(ep)
@@ -176,6 +187,10 @@ func TestRouteMetaValidateRejectsInvalidAndCombinations(t *testing.T) {
 		{"query string in path", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1/test?x=1" }},
 		{"fragment in path", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1/test#x" }},
 		{"double slash", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1//test" }},
+		{"dot segment", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1/./test" }},
+		{"dotdot segment", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1/../test" }},
+		{"percent encoding", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1/%2e%2e" }},
+		{"control character", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1/test\x7f" }},
 		{"backslash", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/api/v1\\test" }},
 		{"root non-page", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Path = "/" }},
 		{"root page post", func() RouteMeta { return validMeta(MetaSurfacePage) }, func(m *RouteMeta) { m.Method = "POST"; m.Path = "/"; m.CSRF = MetaCSRFRequired }},
@@ -271,6 +286,22 @@ func TestRouteMetaValidateRejectsInvalidAndCombinations(t *testing.T) {
 		{"api ops token", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Auth = MetaAuthOpsToken }},
 		{"api none", func() RouteMeta { return validMeta(MetaSurfaceAPI) }, func(m *RouteMeta) { m.Auth = MetaAuthNone }},
 		{"sse public", func() RouteMeta { return validMeta(MetaSurfaceSSE) }, func(m *RouteMeta) { m.Auth = MetaAuthPublic }},
+		{"sse post", func() RouteMeta { return validMeta(MetaSurfaceSSE) }, func(m *RouteMeta) {
+			m.Method = "POST"
+			m.CSRF = MetaCSRFRequired
+		}},
+		{"ws post", func() RouteMeta { return validMeta(MetaSurfaceWS) }, func(m *RouteMeta) {
+			m.Method = "POST"
+			m.CSRF = MetaCSRFRequired
+		}},
+		{"page post exempt", func() RouteMeta { return validMeta(MetaSurfacePage) }, func(m *RouteMeta) {
+			m.Method = "POST"
+			m.CSRF = MetaCSRFRequired
+		}},
+		{"fragment post exempt", func() RouteMeta { return validMeta(MetaSurfaceFragment) }, func(m *RouteMeta) {
+			m.Method = "POST"
+			m.CSRF = MetaCSRFRequired
+		}},
 		{"sse api key", func() RouteMeta { return validMeta(MetaSurfaceSSE) }, func(m *RouteMeta) { m.Auth = MetaAuthAPIKey }},
 		{"ws public", func() RouteMeta { return validMeta(MetaSurfaceWS) }, func(m *RouteMeta) { m.Auth = MetaAuthPublic }},
 		{"ws api key", func() RouteMeta { return validMeta(MetaSurfaceWS) }, func(m *RouteMeta) { m.Auth = MetaAuthAPIKey }},

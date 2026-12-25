@@ -1,9 +1,11 @@
 package httpx
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -21,18 +23,21 @@ type RegistryOptions struct {
 
 // Registry 是 #43 统一的只读路由注册表与请求分发器：
 //   - 唯一业务路由注册入口：Register/RegisterEnabled 仅接受通过 Validate 的 RouteMeta，
-//     重复 id/operation_id/(method,path) 或非法元数据立即返回错误（启动 fail-closed）；
+//     重复 id/operation_id/(method, 路径模板形状) 或非法元数据立即返回错误（启动 fail-closed）；
+//   - 路由匹配优先按路径特异性（字面段优先于单段参数），在匹配路径中再按方法选择；
+//     未显式注册 HEAD 的 GET 路由隐式服务 HEAD（/metrics 与 /debug/pprof/ 等
+//     ops_token 探针保持既有 405 语义），显式 HEAD 优先；
 //   - 路由匹配后按固定顺序执行：模块门控 → 阶段一限流 → 认证 → CSRF/Origin →
 //     阶段二限流 → 授权 → elevation → handler；
 //   - Snapshot/Lookup 暴露只读元数据供 /access-surface、测试、OpenAPI 生成与文档使用。
 type Registry struct {
 	env *gateEnv
 
-	mu           sync.RWMutex
-	routes       []*routeEntry
-	byID         map[string]*routeEntry
-	byOp         map[string]*routeEntry
-	byMethodPath map[string]*routeEntry
+	mu            sync.RWMutex
+	routes        []*routeEntry
+	byID          map[string]*routeEntry
+	byOp          map[string]*routeEntry
+	byMethodShape map[string]*routeEntry
 }
 
 type pathSegment struct {
@@ -53,10 +58,10 @@ type routeEntry struct {
 // NewRegistry 构造空注册表；opts.Services 默认全部未注入（认证/授权/模块门控 fail-closed）。
 func NewRegistry(opts RegistryOptions) *Registry {
 	return &Registry{
-		env:          newGateEnv(opts),
-		byID:         map[string]*routeEntry{},
-		byOp:         map[string]*routeEntry{},
-		byMethodPath: map[string]*routeEntry{},
+		env:           newGateEnv(opts),
+		byID:          map[string]*routeEntry{},
+		byOp:          map[string]*routeEntry{},
+		byMethodShape: map[string]*routeEntry{},
 	}
 }
 
@@ -100,9 +105,11 @@ func (r *Registry) register(meta RouteMeta, enabled func(*http.Request) bool, ha
 			return fmt.Errorf("%w: duplicate operation_id %q", ErrDuplicateRouteMeta, metaCopy.OperationID)
 		}
 	}
-	methodPathKey := metaCopy.Method + " " + metaCopy.Path
-	if _, exists := r.byMethodPath[methodPathKey]; exists {
-		return fmt.Errorf("%w: duplicate method+path %q", ErrDuplicateRouteMeta, methodPathKey)
+	// 同一方法 + 归一化路径形状（{id} 与 {itemId} 视为同一路径模板）冲突拒绝；
+	// 字面段与参数段形状不同，允许共存并优先匹配更具体的字面路径。
+	shapeKey := metaCopy.Method + " " + normalizedPathTemplate(metaCopy.Path)
+	if _, exists := r.byMethodShape[shapeKey]; exists {
+		return fmt.Errorf("%w: duplicate or conflicting method+path template %q", ErrDuplicateRouteMeta, shapeKey)
 	}
 	entry := &routeEntry{
 		meta:     metaCopy,
@@ -117,8 +124,21 @@ func (r *Registry) register(meta RouteMeta, enabled func(*http.Request) bool, ha
 	if metaCopy.OperationID != "" {
 		r.byOp[metaCopy.OperationID] = entry
 	}
-	r.byMethodPath[methodPathKey] = entry
+	r.byMethodShape[shapeKey] = entry
 	return nil
+}
+
+func normalizedPathTemplate(path string) string {
+	if path == "/" || path == "/debug/pprof/" {
+		return path
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for i, part := range parts {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
+			parts[i] = "{}"
+		}
+	}
+	return "/" + strings.Join(parts, "/")
 }
 
 func compilePath(meta RouteMeta) ([]pathSegment, bool, string, error) {
@@ -224,28 +244,37 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		WriteError(w, req, core.New(core.CodeNotFound), RequestID(req.Context()))
 		return
 	}
+	// active 已按路径特异性降序、id 升序排序。
 
 	var chosen *pathMatch
-	for i := range active {
-		if active[i].entry.meta.Method == req.Method {
-			chosen = &active[i]
-			break
+	if req.Method == http.MethodHead {
+		// 显式 HEAD 优先。
+		for i := range active {
+			if active[i].entry.meta.Method == http.MethodHead {
+				chosen = &active[i]
+				break
+			}
+		}
+		// 未显式注册 HEAD 时映射到同路径 GET（ops_token 探针 /metrics 与 pprof 除外）。
+		if chosen == nil {
+			for i := range active {
+				if active[i].entry.meta.Method == http.MethodGet && implicitHeadAllowed(active[i].entry.meta) {
+					chosen = &active[i]
+					break
+				}
+			}
+		}
+	} else {
+		for i := range active {
+			if active[i].entry.meta.Method == req.Method {
+				chosen = &active[i]
+				break
+			}
 		}
 	}
 	if chosen == nil {
-		methods := make([]string, 0, len(active))
-		seen := map[string]bool{}
-		for _, m := range active {
-			method := m.entry.meta.Method
-			if !seen[method] {
-				seen[method] = true
-				methods = append(methods, method)
-			}
-		}
-		sort.Slice(methods, func(i, j int) bool {
-			return methodOrder(methods[i]) < methodOrder(methods[j])
-		})
-		// 405 响应面取该路径首个方法元数据的访问面，保证与已注册路径一致。
+		methods := collectAllowedMethods(active)
+		// 405 响应面取最具体路径的首个元数据，保证与已注册路径一致。
 		meta := active[0].entry.meta
 		setMatchedState(req, meta)
 		WriteError(w, req, core.New(core.CodeMethodNotAllowed, core.WithAllow(methods...)), RequestID(req.Context()))
@@ -264,7 +293,82 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	for name, value := range chosen.params {
 		req.SetPathValue(name, value)
 	}
-	r.env.serve(w, req, meta, chosen.entry.handler)
+	wrapped := w
+	if req.Method == http.MethodHead {
+		wrapped = &headResponseWriter{ResponseWriter: w}
+	}
+	r.env.serve(wrapped, req, meta, chosen.entry.handler)
+}
+
+func implicitHeadAllowed(meta RouteMeta) bool {
+	if meta.Method != http.MethodGet {
+		return false
+	}
+	// /metrics 与 /debug/pprof/* 等 ops_token 探针保持仅 GET 的既有 405 Allow 语义。
+	return meta.Surface != MetaSurfaceProbe || meta.Auth != MetaAuthOpsToken
+}
+
+func collectAllowedMethods(active []pathMatch) []string {
+	seen := map[string]bool{}
+	methods := make([]string, 0, len(active)+1)
+	add := func(method string) {
+		if !seen[method] {
+			seen[method] = true
+			methods = append(methods, method)
+		}
+	}
+	for _, m := range active {
+		meta := m.entry.meta
+		add(meta.Method)
+		if implicitHeadAllowed(meta) {
+			add(http.MethodHead)
+		}
+	}
+	sort.Slice(methods, func(i, j int) bool { return methodOrder(methods[i]) < methodOrder(methods[j]) })
+	return methods
+}
+
+// headResponseWriter 为隐式 HEAD 请求丢弃响应体，同时保留状态码与响应头。
+type headResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *headResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *headResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return len(p), nil
+}
+
+func (w *headResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *headResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *headResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (w *headResponseWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
 }
 
 func setMatchedState(req *http.Request, meta RouteMeta) {
@@ -300,27 +404,22 @@ func (r *Registry) matchPath(req *http.Request) []pathMatch {
 	path := req.URL.Path
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var best []pathMatch
-	maxSpec := -1
-	entries := r.routes
-	// 先按 id 排序副本保证匹配确定性（同特异性路径冲突时稳定选择）。
-	ordered := make([]*routeEntry, len(entries))
-	copy(ordered, entries)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].meta.ID < ordered[j].meta.ID })
-	for _, entry := range ordered {
+	matches := make([]pathMatch, 0, len(r.routes))
+	for _, entry := range r.routes {
 		params, spec, ok := matchEntry(entry, path)
 		if !ok {
 			continue
 		}
-		if spec > maxSpec {
-			maxSpec = spec
-			best = best[:0]
-		}
-		if spec == maxSpec {
-			best = append(best, pathMatch{entry: entry, params: params, specificity: spec})
-		}
+		matches = append(matches, pathMatch{entry: entry, params: params, specificity: spec})
 	}
-	return best
+	// 路径特异性优先（字面段多者优先），其次按 id 稳定排序。
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].specificity != matches[j].specificity {
+			return matches[i].specificity > matches[j].specificity
+		}
+		return matches[i].entry.meta.ID < matches[j].entry.meta.ID
+	})
+	return matches
 }
 
 func matchEntry(entry *routeEntry, path string) (map[string]string, int, bool) {

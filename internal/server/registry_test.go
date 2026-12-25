@@ -194,8 +194,37 @@ func TestServerVersionEnvelopeAccessSurfaceDefaultsAndStaticExemption(t *testing
 	}
 	// POST /api/v1/version -> 405 Allow GET；尾斜杠 -> 404 不重定向。
 	rec = do(h, http.MethodPost, "/api/v1/version", nil)
-	if rec.Code != 405 || rec.Header().Get("Allow") != "GET" {
+	if rec.Code != 405 || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("version POST = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+	// HEAD 隐式映射到 GET：/health、/ready、/version、/ 均返回与 GET 一致状态且无响应体。
+	for _, tc := range []struct {
+		path     string
+		wantCode int
+		wantCT   string
+	}{
+		{"/health", http.StatusOK, "text/plain"},
+		{"/ready", http.StatusServiceUnavailable, "text/plain"},
+		{"/api/v1/version", http.StatusOK, "application/json"},
+		{"/", http.StatusOK, "text/html"},
+	} {
+		recHead := do(h, http.MethodHead, tc.path, nil)
+		if recHead.Code != tc.wantCode || recHead.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d body=%q, want %d empty", tc.path, recHead.Code, recHead.Body.String(), tc.wantCode)
+		}
+		if !strings.HasPrefix(recHead.Header().Get("Content-Type"), tc.wantCT) {
+			t.Fatalf("HEAD %s Content-Type = %q, want prefix %q", tc.path, recHead.Header().Get("Content-Type"), tc.wantCT)
+		}
+		if recHead.Header().Get(httpx.RequestIDHeader) == "" || recHead.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("HEAD %s missing security/request headers: %v", tc.path, recHead.Header())
+		}
+	}
+	// /metrics 与 pprof 自身保持既有 HEAD 405 Allow GET。
+	for _, target := range []string{"/metrics", "/debug/pprof/"} {
+		recHead := do(h, http.MethodHead, target, map[string]string{"Authorization": "Bearer " + token32})
+		if recHead.Code != 405 || recHead.Header().Get("Allow") != "GET" {
+			t.Fatalf("HEAD %s = %d Allow=%q", target, recHead.Code, recHead.Header().Get("Allow"))
+		}
 	}
 	rec = do(h, http.MethodGet, "/api/v1/version/", nil)
 	if rec.Code != 404 || rec.Header().Get("Location") != "" {
@@ -326,5 +355,100 @@ func TestServerAccessSurfaceIntegrationWithInjectedGateServices(t *testing.T) {
 	})
 	if rec.Code != 403 {
 		t.Fatalf("cross-origin access-surface = %d", rec.Code)
+	}
+}
+
+func TestProbeMixedCredentialsAlwaysRejected(t *testing.T) {
+	cfg := serverTestConfig(config.RoleAll)
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionCookie := &http.Cookie{Name: "__Host-containix_session", Value: "cnxs_" + strings.Repeat("a", 43)}
+	authHeaders := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"cookie+valid bearer token", map[string]string{"Authorization": "Bearer " + token32}},
+		{"cookie+wrong bearer token", map[string]string{"Authorization": "Bearer wrong-token"}},
+		{"cookie+lowercase bearer", map[string]string{"Authorization": "bearer " + token32}},
+		{"cookie+internal token", map[string]string{"X-Containix-Internal-Token": token32}},
+	}
+	for _, path := range []string{"/health", "/metrics", "/debug/pprof/"} {
+		for _, tc := range authHeaders {
+			t.Run(path+" "+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "http://example.test"+path, nil)
+				req.AddCookie(sessionCookie)
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("mixed credentials = %d body=%q, want 401", rec.Code, rec.Body.String())
+				}
+				if rec.Header().Get("WWW-Authenticate") != core.BearerChallenge {
+					t.Fatalf("mixed probe 401 challenge = %q", rec.Header().Get("WWW-Authenticate"))
+				}
+				if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+					t.Fatalf("mixed probe Content-Type = %q", rec.Header().Get("Content-Type"))
+				}
+				body := rec.Body.String()
+				if strings.Contains(body, "{") || strings.Contains(body, `"code"`) || strings.Contains(body, `"request_id"`) {
+					t.Fatalf("mixed probe 401 must be plain text without JSON envelope: %q", body)
+				}
+				if rec.Header().Get(httpx.RequestIDHeader) == "" || rec.Header().Get("Cache-Control") != "no-store" ||
+					rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+					t.Fatalf("mixed probe 401 missing headers: %v", rec.Header())
+				}
+			})
+		}
+	}
+	// 探针 HEAD 混合凭据同样 401（/health 隐式 HEAD；/metrics 与 pprof 仍为 405）。
+	req := httptest.NewRequest(http.MethodHead, "http://example.test/health", nil)
+	req.AddCookie(sessionCookie)
+	req.Header.Set("Authorization", "Bearer "+token32)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != core.BearerChallenge || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD /health mixed = %d challenge=%q bodyLen=%d", rec.Code, rec.Header().Get("WWW-Authenticate"), rec.Body.Len())
+	}
+	// 单一凭据（无混合）保持原有行为：有效 ops token 200、/health 200。
+	rec = do(h, http.MethodGet, "/metrics", map[string]string{"Authorization": "Bearer " + token32})
+	if rec.Code != 200 {
+		t.Fatalf("metrics single valid token = %d", rec.Code)
+	}
+	rec = do(h, http.MethodGet, "/health", nil)
+	if rec.Code != 200 || rec.Body.String() != "ok\n" {
+		t.Fatalf("/health single = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestProbeBearerSchemeCaseInsensitiveAndSpacing(t *testing.T) {
+	cfg := serverTestConfig(config.RoleAll)
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/metrics", "/debug/pprof/"} {
+		for _, scheme := range []string{"Bearer", "bearer", "BEARER", "bEaReR"} {
+			rec := do(h, http.MethodGet, path, map[string]string{"Authorization": scheme + " " + token32})
+			if rec.Code != 200 {
+				t.Fatalf("%s with scheme %q = %d body=%q", path, scheme, rec.Code, rec.Body.String())
+			}
+		}
+		for _, header := range []string{
+			"Bearer  " + token32, // 两个空格
+			"Bearer\t" + token32,
+			"Bearer" + token32,
+			"Basic " + token32,
+			"Bearer ",
+			"Bearer wrong",
+		} {
+			rec := do(h, http.MethodGet, path, map[string]string{"Authorization": header})
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s with Authorization %q = %d, want 401", path, header, rec.Code)
+			}
+		}
 	}
 }

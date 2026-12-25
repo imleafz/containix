@@ -111,15 +111,20 @@ type AccessSurfaceDecision struct {
 }
 
 // Authorizer 是路由级授权与访问面决策接口（#57/#58 实现）。
-// 路由级 permission 非空或需要环境/团队/对象范围判定时，网关调用 Authorize；
-// 返回 *core.Error 可表达 403 Forbidden 或防枚举 404 NotFound；任何其它错误按 403 fail-closed。
+// 路由级 permission 非空、需要环境/团队/对象范围判定或路由声明 elevation=required 时，
+// 网关调用 Authorize；返回 *core.Error 可表达 403 Forbidden 或防枚举 404 NotFound；
+// 任何其它错误按 403 fail-closed。elevation=required 路由的授权必须验证操作者具备
+// platform_admin 平台管理员资格（不满足返回 403，不泄露权限细节）；通过该授权后，
+// 网关再校验 break-glass 头与有效用户会话（API Key/机器凭据返回 ELEVATION_REQUIRED）。
 type Authorizer interface {
 	Authorize(ctx context.Context, r *http.Request, meta RouteMeta, principal Principal) error
 	AccessSurface(ctx context.Context, r *http.Request, sel ScopeSelection, principal Principal) (AccessSurfaceDecision, error)
 }
 
 // GateServices 汇总路由网关可注入的下游服务。未设置的字段遵循：
-// 认证/授权/模块门控 fail-closed；限流器未注入时不计数；CSRF 校验未注入时失败。
+// 认证/授权/模块门控 fail-closed；CSRF 校验未注入时失败。
+// RateLimiter 未注入是 #54 落地前的临时占位（阶段一/二均不计数）；#54 上线后生产组合根
+// 必须在启动时强制校验注入非 nil 限流器并 fail-closed，避免生产无上限流。
 type GateServices struct {
 	Authenticator Authenticator
 	Authorizer    Authorizer
@@ -280,8 +285,12 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	// 3. 认证（混合凭据/缺失/无效一律 401；HTML 整页 GET 可 303 登录）。
 	principal, appErr := g.authenticate(r, meta)
 	if appErr != nil {
+		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
+		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
 		if meta.HasAuditToken(AuditTokenAuth) || meta.HasAuditToken(AuditTokenDenial) {
-			g.audit(r, meta, principal, "auth_failed", authFailureReason(appErr))
+			if reason, shouldAudit := authFailureAuditReason(r, meta); shouldAudit {
+				g.audit(r, meta, principal, "auth_failed", reason)
+			}
 		}
 		g.writeUnauthenticated(w, r, meta)
 		return
@@ -313,29 +322,16 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		}
 	}
 
-	// 5. 阶段二主体限流：认证后、授权前；仅 api_default/tool 且已认证主体。
-	if principal.Authenticated() && (meta.RateLimit == MetaRateLimitAPIDefault || meta.RateLimit == MetaRateLimitTool) {
+	// 5. 阶段二主体限流：认证与 CSRF 后、授权前；仅 /api/v1 的 api_default/tool 且已认证主体。
+	if principal.Authenticated() && stageTwoRateLimitApplies(meta) {
 		if appErr := g.checkPrincipalRateLimit(r, meta, principal); appErr != nil {
 			g.writeGateError(w, r, appErr, "rate_limited")
 			return
 		}
 	}
 
-	// 6. break-glass elevation 附加确认（不跳过认证/CSRF/授权/模块门控；
-	// API Key/机器凭据即使携带头也返回 ELEVATION_REQUIRED）。
-	if meta.Elevation == MetaElevationRequired {
-		elev, elevErr, reason := validateElevation(r, principal)
-		if elevErr != nil {
-			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "elevation_denied", reason)
-			}
-			g.writeGateError(w, r, elevErr, "denied")
-			return
-		}
-		r = r.WithContext(contextWithElevation(r.Context(), elev))
-	}
-
-	// 7. 授权：路由级 permission + 范围/通道/对象判定（授权引擎实现）。
+	// 6. 授权：路由级 permission + 范围/通道/对象判定（授权引擎实现）；
+	// elevation=required 路由也进入授权，由授权引擎校验 platform_admin 资格。
 	if needsRouteAuthorization(meta) {
 		if g.services.Authorizer == nil {
 			if meta.HasAuditToken(AuditTokenDenial) {
@@ -353,11 +349,25 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		}
 	}
 
+	// 7. break-glass elevation 附加确认：仅在授权通过后执行；不跳过认证/CSRF/授权/模块门控；
+	// API Key/机器凭据即使携带头也返回 ELEVATION_REQUIRED。
+	if meta.Elevation == MetaElevationRequired {
+		elev, elevErr, reason := validateElevation(r, principal)
+		if elevErr != nil {
+			if meta.HasAuditToken(AuditTokenDenial) {
+				g.audit(r, meta, principal, "elevation_denied", reason)
+			}
+			g.writeGateError(w, r, elevErr, "denied")
+			return
+		}
+		r = r.WithContext(contextWithElevation(r.Context(), elev))
+	}
+
 	handler.ServeHTTP(w, r)
 }
 
 func needsRouteAuthorization(meta RouteMeta) bool {
-	if meta.Permission != "" {
+	if meta.Permission != "" || meta.Elevation == MetaElevationRequired {
 		return true
 	}
 	switch meta.Scope {
@@ -368,8 +378,17 @@ func needsRouteAuthorization(meta RouteMeta) bool {
 	}
 }
 
+// stageTwoRateLimitApplies 将阶段二主体限流限定到 /api/v1 路由（API/machine；SSE/WS
+// 由元数据校验强制 exempt，不计数）；页面/片段写路由仅受阶段一 IP 档约束。
+func stageTwoRateLimitApplies(meta RouteMeta) bool {
+	if meta.RateLimit != MetaRateLimitAPIDefault && meta.RateLimit != MetaRateLimitTool {
+		return false
+	}
+	return strings.HasPrefix(meta.Path, "/api/v1/")
+}
+
 func (g *gateEnv) authenticate(r *http.Request, meta RouteMeta) (Principal, error) {
-	if meta.Surface != MetaSurfaceProbe && meta.Auth != MetaAuthNone && hasMixedCredentials(r) {
+	if hasMixedCredentials(r) {
 		return Principal{}, ErrUnauthenticated
 	}
 	switch meta.Auth {
@@ -461,7 +480,7 @@ func hasMixedCredentials(r *http.Request) bool {
 
 func (g *gateEnv) writeUnauthenticated(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
 	state := StateFromContext(r.Context())
-	if meta.Surface == MetaSurfacePage || meta.Surface == MetaSurfaceFragment {
+	if meta.Surface == MetaSurfacePage {
 		if r.Method == http.MethodGet && !isHTMXRequest(r) {
 			// 非 htmx 整页 GET 未认证：303 到同源登录页（return_to 严格校验）。
 			if state != nil {
@@ -608,11 +627,50 @@ func validateElevation(r *http.Request, principal Principal) (Elevation, *core.E
 	return Elevation{Reason: reason, Seconds: seconds}, nil, ""
 }
 
-func authFailureReason(err error) string {
-	if errors.Is(err, ErrUnauthenticated) {
-		return "invalid_credentials"
+func authFailureAuditReason(r *http.Request, meta RouteMeta) (string, bool) {
+	if r == nil {
+		return "", false
 	}
-	return "auth_failed"
+	// 混合凭据：仅当携带格式合法的 Bearer 凭据（或合法内部令牌头）时记录一次失败审计；
+	// 畸形 Bearer/缺失凭据按安全基线 §4 不写逐次审计。
+	if hasSessionCookie(r) && (hasAuthorizationHeader(r) || len(r.Header.Values(internalTokenHeader)) > 0) {
+		if token, ok := ParseBearerToken(r); ok && (IsValidAPIKeyToken(token) || IsValidMachineToken(token)) {
+			return "mixed_credentials", true
+		}
+		if _, ok := SingleHeaderNonEmpty(r, internalTokenHeader); ok {
+			return "mixed_credentials", true
+		}
+		return "", false
+	}
+	switch meta.Auth {
+	case MetaAuthSession:
+		if cookie, err := r.Cookie(sessionCookieName); err == nil && IsValidSessionToken(cookie.Value) {
+			return "invalid_session", true
+		}
+	case MetaAuthAPIKey:
+		if token, ok := ParseBearerToken(r); ok && IsValidAPIKeyToken(token) {
+			return "invalid_api_key", true
+		}
+	case MetaAuthSessionOrAPIKey:
+		if cookie, err := r.Cookie(sessionCookieName); err == nil {
+			if IsValidSessionToken(cookie.Value) {
+				return "invalid_session", true
+			}
+			return "", false
+		}
+		if token, ok := ParseBearerToken(r); ok && IsValidAPIKeyToken(token) {
+			return "invalid_api_key", true
+		}
+	case MetaAuthMachineToken:
+		if token, ok := ParseBearerToken(r); ok && IsValidMachineToken(token) {
+			return "invalid_machine_token", true
+		}
+	case MetaAuthInternalToken:
+		if _, ok := SingleHeaderNonEmpty(r, internalTokenHeader); ok {
+			return "invalid_internal_token", true
+		}
+	}
+	return "", false
 }
 
 func (g *gateEnv) audit(r *http.Request, meta RouteMeta, principal Principal, outcome, reason string) {

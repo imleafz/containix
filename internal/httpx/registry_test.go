@@ -323,7 +323,7 @@ func TestRegistryRoutingPathParamsMethods404And405(t *testing.T) {
 
 	// 405 API JSON + Allow 排序。
 	rec = do(http.MethodPut, "http://example.test/api/v1/multi", nil)
-	if rec.Code != 405 || rec.Header().Get("Allow") != "GET, POST" {
+	if rec.Code != 405 || rec.Header().Get("Allow") != "GET, HEAD, POST" {
 		t.Fatalf("API 405 = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
 	env = decodeEnvelope(t, rec)
@@ -332,7 +332,7 @@ func TestRegistryRoutingPathParamsMethods404And405(t *testing.T) {
 	}
 	// 405 HTML + Allow + Vary。
 	rec = do(http.MethodDelete, "http://example.test/page/test", nil)
-	if rec.Code != 405 || rec.Header().Get("Allow") != "GET" || rec.Header().Get("Vary") != core.HTMLVaryHeader {
+	if rec.Code != 405 || rec.Header().Get("Allow") != "GET, HEAD" || rec.Header().Get("Vary") != core.HTMLVaryHeader {
 		t.Fatalf("HTML 405 = %d Allow=%q Vary=%q", rec.Code, rec.Header().Get("Allow"), rec.Header().Get("Vary"))
 	}
 	if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
@@ -852,6 +852,20 @@ func TestRegistryHTMLAuthResponses(t *testing.T) {
 		t.Fatalf("page GET unauth headers = %v", rec.Header())
 	}
 
+	// 片段路由非 htmx GET 不走整页 303，返回 401 HTML 全页错误（无 HX-Redirect）。
+	reqFragDirect := httptest.NewRequest(http.MethodGet, "http://example.test/partials/admin", nil)
+	recFragDirect := httptest.NewRecorder()
+	h.ServeHTTP(recFragDirect, reqFragDirect)
+	if recFragDirect.Code != http.StatusUnauthorized || recFragDirect.Header().Get("Location") != "" ||
+		recFragDirect.Header().Get("HX-Redirect") != "" || recFragDirect.Header().Get("Vary") != core.HTMLVaryHeader {
+		t.Fatalf("direct fragment GET = %d Location=%q HX-Redirect=%q Vary=%q",
+			recFragDirect.Code, recFragDirect.Header().Get("Location"), recFragDirect.Header().Get("HX-Redirect"), recFragDirect.Header().Get("Vary"))
+	}
+	if !strings.HasPrefix(recFragDirect.Body.String(), "<!DOCTYPE html>") ||
+		!strings.Contains(recFragDirect.Body.String(), "Authentication required.") {
+		t.Fatalf("direct fragment GET body = %q", recFragDirect.Body.String())
+	}
+
 	// htmx 片段 -> 401 片段 + HX-Redirect + Vary，无 Bearer 挑战。
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/partials/admin", nil)
 	req.Header.Set("HX-Request", "true")
@@ -1036,7 +1050,7 @@ func TestRegistryCSRFOriginAndLogoutException(t *testing.T) {
 	}
 }
 
-func TestRegistryAuthorizationElevationAndAuditTokens(t *testing.T) {
+func TestRegistryAuthorizationDenialAndAntiEnumeration(t *testing.T) {
 	logger, _ := newTestLogger(t)
 	auth := &recordingAuth{fn: func(ctx context.Context, r *http.Request, meta RouteMeta, mode AuthMethod) (Principal, error) {
 		return Principal{Method: mode, ActorType: map[AuthMethod]string{AuthMethodSession: "user", AuthMethodAPIKey: "api_key"}[mode], ActorID: "id1", PrincipalID: "id1"}, nil
@@ -1114,8 +1128,21 @@ func TestRegistryAuthorizationElevationAndAuditTokens(t *testing.T) {
 		t.Fatalf("authorizer error = %d", rec.Code)
 	}
 	assertNoEnvelopeLeak(t, rec.Body.String(), "sql secret", "/var/lib/db")
+}
 
-	// Elevation：API Key 即使携带合法头也拒绝；会话需合法 reason/seconds。
+func TestRegistryElevationPlatformAdminAuthorizationAndHeaders(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	elevAuth := authFunc(func(ctx context.Context, r *http.Request, meta RouteMeta, mode AuthMethod) (Principal, error) {
+		if mode == AuthMethodAPIKey {
+			return Principal{Method: AuthMethodAPIKey, ActorType: "api_key", ActorID: "k1", PrincipalID: "k1"}, nil
+		}
+		actor := r.Header.Get("X-Test-Actor")
+		if actor == "" {
+			actor = "user"
+		}
+		return Principal{Method: AuthMethodSession, ActorType: "user", ActorID: actor, PrincipalID: actor}, nil
+	})
+	validCSRF := &csrfFunc{fn: func(context.Context, *http.Request, Principal) bool { return true }}
 	elevMeta := RouteMeta{
 		ID: "api.elev.put", OperationID: "putElevation", Method: http.MethodPut,
 		Path: "/api/v1/elevation", Surface: MetaSurfaceAPI, Auth: MetaAuthSessionOrAPIKey,
@@ -1123,10 +1150,18 @@ func TestRegistryAuthorizationElevationAndAuditTokens(t *testing.T) {
 		Audit: []string{AuditTokenDenial}, RateLimit: MetaRateLimitAPIDefault,
 		Concurrency: MetaConcurrencyNone, Idempotency: MetaIdempotencyNone,
 	}
-	validCSRF := &csrfFunc{fn: func(context.Context, *http.Request, Principal) bool { return true }}
+	var authzActors []string
+	elevAuthorizer := authorizerFunc{fn: func(ctx context.Context, r *http.Request, meta RouteMeta, p Principal) error {
+		authzActors = append(authzActors, p.ActorID)
+		// 模拟 #57/#58 授权引擎：elevation=required 路由必须验证 platform_admin 资格。
+		if meta.Elevation == MetaElevationRequired && p.Method == AuthMethodSession && p.ActorID != "admin" {
+			return core.New(core.CodeForbidden)
+		}
+		return nil
+	}}
 	elevAudit := &auditRecorder{}
 	elevReg := NewRegistry(RegistryOptions{Logger: logger, PublicOrigin: "https://app.example.com", Services: GateServices{
-		Authenticator: auth, CSRFValidator: validCSRF, AuditSink: elevAudit,
+		Authenticator: elevAuth, CSRFValidator: validCSRF, Authorizer: elevAuthorizer, AuditSink: elevAudit,
 	}})
 	handlerCalled := false
 	if err := elevReg.Register(elevMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1141,11 +1176,12 @@ func TestRegistryAuthorizationElevationAndAuditTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	hElev := New(Options{Logger: logger, LogSampleRate: 0, PublicOrigin: "https://app.example.com"}).Wrap(elevReg)
-	// API Key：跳过 CSRF，但 elevation 必须在授权前拒绝（即使携带合法头）。
+
+	// API Key：授权通过后仍因非会话凭据被 elevation 拒绝（ELEVATION_REQUIRED）。
 	reqApiKey := httptest.NewRequest(http.MethodPut, "http://app.example.com/api/v1/elevation", nil)
 	reqApiKey.Header.Set("Authorization", "Bearer cnx_x")
 	reqApiKey.Header.Set("X-Containix-Elevation-Reason", "maintenance")
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	hElev.ServeHTTP(rec, reqApiKey)
 	if rec.Code != 403 || handlerCalled {
 		t.Fatalf("api key elevation = %d handler=%v", rec.Code, handlerCalled)
@@ -1153,20 +1189,50 @@ func TestRegistryAuthorizationElevationAndAuditTokens(t *testing.T) {
 	if env := decodeEnvelope(t, rec); env.Code != core.CodeElevationRequired {
 		t.Fatalf("api key elevation code = %+v", env)
 	}
-	// 会话缺少头/非法头。
-	doElev := func(headers map[string]string) *httptest.ResponseRecorder {
+	if len(authzActors) != 1 || authzActors[0] != "k1" {
+		t.Fatalf("api key elevation skipped authorization: actors=%v", authzActors)
+	}
+	if len(elevAudit.events) != 1 || elevAudit.events[0].Outcome != "elevation_denied" {
+		t.Fatalf("api key elevation audit = %+v", elevAudit.events)
+	}
+
+	adminHTTP := func(actor string, headers map[string]string) *httptest.ResponseRecorder {
 		handlerCalled = false
 		req := httptest.NewRequest(http.MethodPut, "http://app.example.com/api/v1/elevation", nil)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sess"})
 		req.Header.Set("Origin", "https://app.example.com")
+		req.Header.Set("X-Test-Actor", actor)
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
-		// 用 map 无法表达同名多值，额外测试见下。
 		rec := httptest.NewRecorder()
 		hElev.ServeHTTP(rec, req)
 		return rec
 	}
+	// 非 platform_admin（授权拒绝）即使携带合法 elevation 头也返回 403 FORBIDDEN；
+	// 授权先于 elevation，审计记录授权拒绝而非 elevation_denied，且不泄露权限细节。
+	elevAudit.events = nil
+	rec = adminHTTP("operator", map[string]string{"X-Containix-Elevation-Reason": "maintenance"})
+	if rec.Code != 403 || handlerCalled {
+		t.Fatalf("non-admin valid elevation = %d handler=%v", rec.Code, handlerCalled)
+	}
+	env := decodeEnvelope(t, rec)
+	if env.Code != core.CodeForbidden || strings.Contains(rec.Body.String(), "platform_admin") ||
+		strings.Contains(rec.Body.String(), "ELEVATION") || strings.Contains(rec.Body.String(), "operator") {
+		t.Fatalf("non-admin rejection leaked or wrong code: %+v body=%s", env, rec.Body.String())
+	}
+	if len(elevAudit.events) != 1 || elevAudit.events[0].Outcome != "denied" || elevAudit.events[0].Reason != "forbidden" {
+		t.Fatalf("non-admin audit priority = %+v", elevAudit.events)
+	}
+	// 非 platform_admin 且缺失/非法 elevation 头仍先被授权拒绝（不是 ELEVATION_REQUIRED）。
+	rec = adminHTTP("operator", nil)
+	if rec.Code != 403 || decodeEnvelope(t, rec).Code != core.CodeForbidden {
+		t.Fatalf("non-admin missing elevation = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// admin 会话：非法 elevation 头 -> 通过授权后返回 ELEVATION_REQUIRED。
+	elevAudit.events = nil
+	authzActors = nil
 	for _, hdr := range []map[string]string{
 		nil,
 		{"X-Containix-Elevation-Reason": "   "},
@@ -1178,68 +1244,333 @@ func TestRegistryAuthorizationElevationAndAuditTokens(t *testing.T) {
 		{"X-Containix-Elevation-Reason": "ok", "X-Containix-Elevation-Seconds": "abc"},
 		{"X-Containix-Elevation-Reason": "ok", "X-Containix-Elevation-Seconds": "-5"},
 	} {
-		rec := doElev(hdr)
+		rec := adminHTTP("admin", hdr)
 		if rec.Code != 403 {
-			t.Fatalf("invalid elevation headers %v = %d body=%s", hdr, rec.Code, rec.Body.String())
+			t.Fatalf("admin invalid elevation headers %v = %d body=%s", hdr, rec.Code, rec.Body.String())
 		}
 		if env := decodeEnvelope(t, rec); env.Code != core.CodeElevationRequired {
-			t.Fatalf("invalid elevation code = %+v", env)
+			t.Fatalf("admin invalid elevation code = %+v", env)
 		}
 	}
-	// 多值 log/header 拒绝。
+	// 多值 header 拒绝。
 	reqMulti := httptest.NewRequest(http.MethodPut, "http://app.example.com/api/v1/elevation", nil)
 	reqMulti.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sess"})
 	reqMulti.Header.Set("Origin", "https://app.example.com")
+	reqMulti.Header.Set("X-Test-Actor", "admin")
 	reqMulti.Header.Add("X-Containix-Elevation-Reason", "a")
 	reqMulti.Header.Add("X-Containix-Elevation-Reason", "b")
 	rec = httptest.NewRecorder()
 	hElev.ServeHTTP(rec, reqMulti)
-	if rec.Code != 403 {
-		t.Fatalf("multi elevation reason = %d", rec.Code)
+	if rec.Code != 403 || decodeEnvelope(t, rec).Code != core.CodeElevationRequired {
+		t.Fatalf("multi elevation reason = %d body=%s", rec.Code, rec.Body.String())
 	}
-	// 合法：缺省 seconds=300，reason 去除首尾空白。
-	rec = doElev(map[string]string{"X-Containix-Elevation-Reason": "  maintenance window  "})
+	// admin 会话合法 header：缺省 300 秒、reason 去空白；最大 900 秒。
+	rec = adminHTTP("admin", map[string]string{"X-Containix-Elevation-Reason": "  maintenance window  "})
 	if rec.Code != 200 || rec.Body.String() != "maintenance window|300" {
 		t.Fatalf("valid elevation = %d %q", rec.Code, rec.Body.String())
 	}
-	rec = doElev(map[string]string{"X-Containix-Elevation-Reason": "x", "X-Containix-Elevation-Seconds": "900"})
+	rec = adminHTTP("admin", map[string]string{"X-Containix-Elevation-Reason": "x", "X-Containix-Elevation-Seconds": "900"})
 	if rec.Code != 200 || rec.Body.String() != "x|900" {
 		t.Fatalf("max seconds elevation = %d %q", rec.Code, rec.Body.String())
 	}
-	if len(elevAudit.events) == 0 {
-		t.Fatal("elevation denials must be audited")
+	for _, actor := range authzActors {
+		if actor != "admin" && actor != "k1" {
+			t.Fatalf("unexpected authorizer actor %q", actor)
+		}
 	}
 
-	// audit=none 路由的认证失败不写审计；audit=auth 路由写认证失败审计。
+	// elevation-only 路由未注入 Authorizer：即使携带合法 elevation 头也必须 fail-closed 403，
+	// 不能跳过授权或 fail-open 进入 handler。
+	noAuthzReg := NewRegistry(RegistryOptions{Logger: logger, PublicOrigin: "https://app.example.com", Services: GateServices{
+		Authenticator: elevAuth, CSRFValidator: validCSRF,
+	}})
+	noAuthzHandler := false
+	if err := noAuthzReg.Register(elevMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noAuthzHandler = true
+		w.WriteHeader(http.StatusOK)
+	})); err != nil {
+		t.Fatal(err)
+	}
+	hNoAuthz := New(Options{Logger: logger, LogSampleRate: 0, PublicOrigin: "https://app.example.com"}).Wrap(noAuthzReg)
+	for _, req := range []*http.Request{
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPut, "http://app.example.com/api/v1/elevation", nil)
+			r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sess"})
+			r.Header.Set("Origin", "https://app.example.com")
+			r.Header.Set("X-Test-Actor", "admin")
+			r.Header.Set("X-Containix-Elevation-Reason", "maintenance")
+			return r
+		}(),
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodPut, "http://app.example.com/api/v1/elevation", nil)
+			r.Header.Set("Authorization", "Bearer cnx_x")
+			r.Header.Set("X-Containix-Elevation-Reason", "maintenance")
+			return r
+		}(),
+	} {
+		rec := httptest.NewRecorder()
+		hNoAuthz.ServeHTTP(rec, req)
+		if rec.Code != 403 || noAuthzHandler || decodeEnvelope(t, rec).Code != core.CodeForbidden {
+			t.Fatalf("elevation without authorizer = %d handler=%v body=%s", rec.Code, noAuthzHandler, rec.Body.String())
+		}
+	}
+}
+
+func TestRegistryElevationAuthorizationOrderWithPermissionScope(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	order := &orderRecorder{}
+	auth := &recordingAuth{fn: func(ctx context.Context, r *http.Request, meta RouteMeta, mode AuthMethod) (Principal, error) {
+		order.add("auth:" + string(mode))
+		actor := r.Header.Get("X-Test-Actor")
+		if actor == "" {
+			actor = "operator"
+		}
+		return Principal{Method: mode, ActorType: "user", ActorID: actor, PrincipalID: actor}, nil
+	}}
+	limiter := &rateLimitRecorder{events: &order.events}
+	csrf := &csrfFunc{fn: func(context.Context, *http.Request, Principal) bool {
+		order.add("csrf")
+		return true
+	}}
+	allow := false
+	az := authorizerFunc{fn: func(ctx context.Context, r *http.Request, meta RouteMeta, p Principal) error {
+		order.add("authz")
+		if meta.Permission != "settings:update" || meta.Scope != MetaScopePlatform {
+			t.Errorf("authorizer meta missing permission/scope: %+v", meta)
+		}
+		if !allow {
+			return core.New(core.CodeForbidden)
+		}
+		return nil
+	}}
+	audit := &auditRecorder{}
+	meta := RouteMeta{
+		ID: "api.elev.settings.put", OperationID: "putElevationSettings", Method: http.MethodPut,
+		Path: "/api/v1/elevation/settings", Surface: MetaSurfaceAPI, Auth: MetaAuthSession,
+		Permission: "settings:update", Scope: MetaScopePlatform, CSRF: MetaCSRFRequired,
+		Elevation: MetaElevationRequired, Audit: []string{AuditTokenSuccess, AuditTokenDenial},
+		RateLimit: MetaRateLimitAPIDefault, Concurrency: MetaConcurrencyNone, Idempotency: MetaIdempotencyNone,
+	}
+	reg := NewRegistry(RegistryOptions{Logger: logger, PublicOrigin: "https://app.example.com", Services: GateServices{
+		Authenticator: auth, RateLimiter: limiter, CSRFValidator: csrf, Authorizer: az, AuditSink: audit,
+	}})
+	handlerCalled := false
+	if err := reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		order.add("handler")
+		handlerCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	})); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Logger: logger, LogSampleRate: 0, PublicOrigin: "https://app.example.com"}).Wrap(reg)
+	do := func(headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "http://app.example.com/api/v1/elevation/settings", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sess"})
+		req.Header.Set("Origin", "https://app.example.com")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	// 越权（授权拒绝）优先于 elevation：即使缺少/非法 elevation 头，也返回 403 FORBIDDEN
+	// 并记录授权拒绝审计，不进入 elevation 校验。
+	rec := do(map[string]string{"X-Test-Actor": "operator"})
+	if rec.Code != 403 || handlerCalled {
+		t.Fatalf("order deny = %d handler=%v", rec.Code, handlerCalled)
+	}
+	if env := decodeEnvelope(t, rec); env.Code != core.CodeForbidden {
+		t.Fatalf("order deny code = %+v", env)
+	}
+	if len(audit.events) != 1 || audit.events[0].Outcome != "denied" || audit.events[0].Reason != "forbidden" {
+		t.Fatalf("order deny audit = %+v", audit.events)
+	}
+	wantDeny := []string{"limit_pre", "auth:session", "csrf", "limit_principal", "authz"}
+	if got := order.list(); strings.Join(got, ",") != strings.Join(wantDeny, ",") {
+		t.Fatalf("deny order = %v, want %v", got, wantDeny)
+	}
+	// 授权通过后 elevation 头非法 -> ELEVATION_REQUIRED，handler 仍不执行。
+	allow = true
+	audit.events = nil
+	order.events = nil
+	rec = do(map[string]string{"X-Test-Actor": "admin"})
+	if rec.Code != 403 || handlerCalled || decodeEnvelope(t, rec).Code != core.CodeElevationRequired {
+		t.Fatalf("order elevation invalid = %d handler=%v body=%s", rec.Code, handlerCalled, rec.Body.String())
+	}
+	wantElev := []string{"limit_pre", "auth:session", "csrf", "limit_principal", "authz"}
+	if got := order.list(); strings.Join(got, ",") != strings.Join(wantElev, ",") {
+		t.Fatalf("elevation-invalid order = %v, want %v", got, wantElev)
+	}
+	if len(audit.events) != 1 || audit.events[0].Outcome != "elevation_denied" {
+		t.Fatalf("order elevation audit = %+v", audit.events)
+	}
+	// 授权通过且 elevation 合法 -> handler；顺序 authz 在 handler 前。
+	order.events = nil
+	audit.events = nil
+	rec = do(map[string]string{
+		"X-Test-Actor":                  "admin",
+		"X-Containix-Elevation-Reason":  "maintenance",
+		"X-Containix-Elevation-Seconds": "30",
+	})
+	if rec.Code != http.StatusNoContent || !handlerCalled || len(audit.events) != 0 {
+		t.Fatalf("order success = %d handler=%v audit=%+v", rec.Code, handlerCalled, audit.events)
+	}
+	wantOK := []string{"limit_pre", "auth:session", "csrf", "limit_principal", "authz", "handler"}
+	if got := order.list(); strings.Join(got, ",") != strings.Join(wantOK, ",") {
+		t.Fatalf("success order = %v, want %v", got, wantOK)
+	}
+}
+
+func TestRegistryAuthFailureAuditClassification(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	failAuth := &recordingAuth{fn: func(context.Context, *http.Request, RouteMeta, AuthMethod) (Principal, error) {
+		return Principal{}, errors.New("invalid credential")
+	}}
+	audit := &auditRecorder{}
+	meta := validMeta(MetaSurfaceAPI)
+	meta.ID, meta.OperationID, meta.Path = "api.auth.fail", "getAuthFail", "/api/v1/authfail"
+	meta.Auth, meta.Audit = MetaAuthAPIKey, []string{AuditTokenAuth}
+	reg := NewRegistry(RegistryOptions{Logger: logger, Services: GateServices{Authenticator: failAuth, AuditSink: audit}})
+	if err := reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Fatal("handler called") })); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(reg)
+	do := func(target string, headers map[string]string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	validAPIKey := "Bearer " + testAPIKeyToken()
+	// 缺失/非法格式/非 Bearer scheme/重复 Authorization 均不写逐次审计。
+	for _, hdr := range []map[string]string{
+		nil,
+		{"Authorization": "Bearer short"},
+		{"Authorization": "Basic " + testAPIKeyToken()},
+		{"Authorization": "Bearer " + strings.Repeat("a", 43)},
+		{"Authorization": "Bearer " + testAPIKeyToken() + " extra"},
+		{"Authorization": ""},
+	} {
+		audit.events = nil
+		rec := do("http://example.test/api/v1/authfail", hdr)
+		if rec.Code != 401 || len(audit.events) != 0 {
+			t.Fatalf("missing/malformed auth %v = %d audit=%+v", hdr, rec.Code, audit.events)
+		}
+	}
+	// 重复 Authorization 头（Values 长度 2）同样不写审计。
+	audit.events = nil
+	reqDup := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/authfail", nil)
+	reqDup.Header.Add("Authorization", validAPIKey)
+	reqDup.Header.Add("Authorization", validAPIKey)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, reqDup)
+	if rec.Code != 401 || len(audit.events) != 0 {
+		t.Fatalf("duplicate authorization = %d audit=%+v", rec.Code, audit.events)
+	}
+	// 格式合法的 API Key（Bearer scheme 大小写不敏感）到达校验后失败 -> 记一条 auth_failed。
+	for _, scheme := range []string{"Bearer", "bearer", "BEARER"} {
+		audit.events = nil
+		rec := do("http://example.test/api/v1/authfail", map[string]string{"Authorization": scheme + " " + testAPIKeyToken()})
+		if rec.Code != 401 || len(audit.events) != 1 || audit.events[0].Outcome != "auth_failed" || audit.events[0].Reason != "invalid_api_key" {
+			t.Fatalf("%s valid-format API key = %d audit=%+v", scheme, rec.Code, audit.events)
+		}
+	}
+	// 混合凭据：格式合法 Bearer 记 mixed_credentials；畸形 Bearer 不记审计。
+	audit.events = nil
+	rec = do("http://example.test/api/v1/authfail", map[string]string{"Authorization": validAPIKey}, &http.Cookie{Name: sessionCookieName, Value: testSessionToken()})
+	if rec.Code != 401 || len(audit.events) != 1 || audit.events[0].Reason != "mixed_credentials" {
+		t.Fatalf("mixed valid bearer = %d audit=%+v", rec.Code, audit.events)
+	}
+	audit.events = nil
+	rec = do("http://example.test/api/v1/authfail", map[string]string{"Authorization": "Bearer bad"}, &http.Cookie{Name: sessionCookieName, Value: testSessionToken()})
+	if rec.Code != 401 || len(audit.events) != 0 {
+		t.Fatalf("mixed malformed bearer = %d audit=%+v", rec.Code, audit.events)
+	}
+
+	// 会话路由：缺失/畸形 Cookie 不审计；格式合法会话 Cookie 被拒绝记 invalid_session。
+	sessionMeta := validMeta(MetaSurfaceAPI)
+	sessionMeta.ID, sessionMeta.OperationID, sessionMeta.Path = "api.session.fail", "getSessionFail", "/api/v1/sessionfail"
+	sessionMeta.Auth, sessionMeta.Audit = MetaAuthSession, []string{AuditTokenDenial}
+	sessionReg := NewRegistry(RegistryOptions{Logger: logger, Services: GateServices{Authenticator: failAuth, AuditSink: audit}})
+	if err := sessionReg.Register(sessionMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})); err != nil {
+		t.Fatal(err)
+	}
+	hSession := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(sessionReg)
+	audit.events = nil
+	rec = httptest.NewRecorder()
+	hSession.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/sessionfail", nil))
+	if rec.Code != 401 || len(audit.events) != 0 {
+		t.Fatalf("missing session cookie audit=%+v", audit.events)
+	}
+	audit.events = nil
+	reqBadCookie := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/sessionfail", nil)
+	reqBadCookie.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "malformed"})
+	rec = httptest.NewRecorder()
+	hSession.ServeHTTP(rec, reqBadCookie)
+	if rec.Code != 401 || len(audit.events) != 0 {
+		t.Fatalf("malformed session cookie audit=%+v", audit.events)
+	}
+	audit.events = nil
+	reqGoodCookie := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/sessionfail", nil)
+	reqGoodCookie.AddCookie(&http.Cookie{Name: sessionCookieName, Value: testSessionToken()})
+	rec = httptest.NewRecorder()
+	hSession.ServeHTTP(rec, reqGoodCookie)
+	if rec.Code != 401 || len(audit.events) != 1 || audit.events[0].Reason != "invalid_session" {
+		t.Fatalf("valid session cookie = %d audit=%+v", rec.Code, audit.events)
+	}
+
+	// audit=none 路由：即使格式合法失败也不写审计。
 	noAuditMeta := validMeta(MetaSurfaceAPI)
 	noAuditMeta.ID, noAuditMeta.OperationID, noAuditMeta.Path = "api.noaudit.get", "getNoAudit", "/api/v1/noaudit"
-	noAuditMeta.Auth = MetaAuthSession
-	authAuditMeta := validMeta(MetaSurfaceAPI)
-	authAuditMeta.ID, authAuditMeta.OperationID, authAuditMeta.Path = "api.authaudit.get", "getAuthAudit", "/api/v1/authaudit"
-	authAuditMeta.Auth = MetaAuthSession
-	authAuditMeta.Audit = []string{AuditTokenAuth}
-	failAuth := &recordingAuth{fn: func(context.Context, *http.Request, RouteMeta, AuthMethod) (Principal, error) {
-		return Principal{}, errors.New("bad token")
-	}}
-	auditEvents := &auditRecorder{}
-	regAudit := NewRegistry(RegistryOptions{Logger: logger, Services: GateServices{Authenticator: failAuth, AuditSink: auditEvents}})
-	if err := regAudit.Register(noAuditMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})); err != nil {
+	noAuditMeta.Auth = MetaAuthAPIKey
+	noAuditReg := NewRegistry(RegistryOptions{Logger: logger, Services: GateServices{Authenticator: failAuth, AuditSink: audit}})
+	if err := noAuditReg.Register(noAuditMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})); err != nil {
 		t.Fatal(err)
 	}
-	if err := regAudit.Register(authAuditMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})); err != nil {
+	audit.events = nil
+	rec = httptest.NewRecorder()
+	reqNoAudit := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/noaudit", nil)
+	reqNoAudit.Header.Set("Authorization", validAPIKey)
+	New(Options{Logger: logger, LogSampleRate: 0}).Wrap(noAuditReg).ServeHTTP(rec, reqNoAudit)
+	if rec.Code != 401 || len(audit.events) != 0 {
+		t.Fatalf("audit=none failure wrote audit: %+v", audit.events)
+	}
+
+	// 机器/内部令牌格式合法但被拒也区分原因记录。
+	machineMeta := validMeta(MetaSurfaceMachine)
+	machineMeta.ID, machineMeta.OperationID, machineMeta.Path = "machine.fail.get", "machineFail", "/api/v1/agent/fail"
+	machineMeta.Auth, machineMeta.Audit = MetaAuthMachineToken, []string{AuditTokenAuth}
+	internalMeta := validMeta(MetaSurfaceInternal)
+	internalMeta.ID, internalMeta.Path = "internal.fail.get", "/internal/fail"
+	internalMeta.Auth, internalMeta.Audit = MetaAuthInternalToken, []string{AuditTokenAuth}
+	groupReg := NewRegistry(RegistryOptions{Logger: logger, Services: GateServices{Authenticator: failAuth, AuditSink: audit}})
+	if err := groupReg.Register(machineMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})); err != nil {
 		t.Fatal(err)
 	}
-	hAudit := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(regAudit)
-	rec = httptest.NewRecorder()
-	hAudit.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/noaudit", nil))
-	if rec.Code != 401 || len(auditEvents.events) != 0 {
-		t.Fatalf("noaudit auth failure = %d audit=%+v", rec.Code, auditEvents.events)
+	if err := groupReg.Register(internalMeta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})); err != nil {
+		t.Fatal(err)
 	}
-	rec = httptest.NewRecorder()
-	hAudit.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/authaudit", nil))
-	if rec.Code != 401 || len(auditEvents.events) != 1 || auditEvents.events[0].Outcome != "auth_failed" ||
-		auditEvents.events[0].RouteID != authAuditMeta.ID || auditEvents.events[0].OperationID != authAuditMeta.OperationID {
-		t.Fatalf("authaudit failure = %d events=%+v", rec.Code, auditEvents.events)
+	hGroup := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(groupReg)
+	audit.events = nil
+	reqMachine := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/agent/fail", nil)
+	reqMachine.Header.Set("Authorization", "Bearer "+testMachineToken())
+	hGroup.ServeHTTP(httptest.NewRecorder(), reqMachine)
+	if len(audit.events) != 1 || audit.events[0].Reason != "invalid_machine_token" {
+		t.Fatalf("machine failure audit = %+v", audit.events)
+	}
+	audit.events = nil
+	reqInternal := httptest.NewRequest(http.MethodGet, "http://example.test/internal/fail", nil)
+	reqInternal.Header.Set("X-Containix-Internal-Token", testInternalToken())
+	hGroup.ServeHTTP(httptest.NewRecorder(), reqInternal)
+	if len(audit.events) != 1 || audit.events[0].Reason != "invalid_internal_token" {
+		t.Fatalf("internal failure audit = %+v", audit.events)
 	}
 }
 
@@ -1256,3 +1587,8 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+func testAPIKeyToken() string   { return "cnx_" + strings.Repeat("a", 43) }
+func testSessionToken() string  { return "cnxs_" + strings.Repeat("b", 43) }
+func testMachineToken() string  { return "cnxn_" + strings.Repeat("c", 43) }
+func testInternalToken() string { return "internal-token-value-0123456789abcdef" }

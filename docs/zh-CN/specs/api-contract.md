@@ -301,7 +301,7 @@
 ### 6.4 重定向与未认证
 
 - htmx 在 `3xx` 上不处理 htmx 响应头；因此 htmx 请求的业务跳转使用 `2xx`（如 `200`）响应加 `HX-Redirect: <同源 URL>`（整页重新加载：登录完成、登出、权限变化后强制刷新）或 `HX-Location: <同源路径>`（htmx 站内导航，参数可为 JSON/HCON；默认 push）；跳转目标必须是同源相对路径并沿用 `return_to` 校验，禁止开放重定向。
-- htmx 请求遇到认证失效（401）返回 `401` HTML 片段/空体并带 `HX-Redirect: /login?return_to=<安全编码的当前相对路径>` 与（若路由同时服务整页与片段）`Vary: HX-Request, HX-Request-Type`（htmx 4.0.2 在状态码处理前解析 `HX-Redirect`；#34/#45 必须以浏览器测试确认）；非 htmx 整页 GET 使用 `303` 跳转登录页；JSON API/SSE 预连接/机器端点返回 `401 UNAUTHENTICATED` 外壳（第 3.5 节），不使用 `HX-Redirect`；SSE 与 Cookie 页面/片段不发 `WWW-Authenticate`，`/metrics` 与 `/debug/pprof/*` 的 `ops_token` 认证失败按 §3.7 返回纯文本 `401` + `WWW-Authenticate`（不套 JSON 外壳）。
+- htmx 请求遇到认证失效（401）返回 `401` HTML 片段/空体并带 `HX-Redirect: /login?return_to=<安全编码的当前相对路径>` 与（若路由同时服务整页与片段）`Vary: HX-Request, HX-Request-Type`（htmx 4.0.2 在状态码处理前解析 `HX-Redirect`；#34/#45 必须以浏览器测试确认）；非 htmx 整页 GET 使用 `303` 跳转登录页；**片段路由（`surface=fragment`）的非 htmx GET 不按整页 303 处理，返回 `401` HTML 错误页且无 `HX-Redirect`**；JSON API/SSE 预连接/机器端点返回 `401 UNAUTHENTICATED` 外壳（第 3.5 节），不使用 `HX-Redirect`；SSE 与 Cookie 页面/片段不发 `WWW-Authenticate`，`/metrics` 与 `/debug/pprof/*` 的 `ops_token` 认证失败按 §3.7 返回纯文本 `401` + `WWW-Authenticate`（不套 JSON 外壳）。
 - 登出 `POST /api/v1/auth/logout`、`logout-all` 保持安全基线语义：有效会话要求 CSRF/Origin，成功 `204` 并 `Clear-Site-Data`；无有效会话幂等 `204`、清除残留 Cookie、不要求 CSRF。htmx 登出后可用 `HX-Redirect` 或 `Clear-Site-Data` 后整页跳转，由 #34/#45 选定并浏览器测试。
 
 ## 7. OpenAPI 3.2.1 契约生成与校验
@@ -359,17 +359,17 @@
 | --- | --- | --- |
 | `id` | string | 全局唯一，`^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$`（段内允许 `_` 以覆盖 `api.access_surface.get`/`api.node_files.content.put` 等规范示例，如 `api.users.list`、`page.environments.detail`、`api.settings.update`）；稳定用于审计/幂等命名空间/测试定位 |
 | `operation_id` | string | `api`/`sse`/`ws`/`machine`/`probe` 必填，全局唯一，`^[a-z][a-zA-Z0-9]*$`（OpenAPI `operationId`；探针不进入 OpenAPI 但保留稳定 operation_id）；页面/片段可省略但若提供须唯一 |
-| `method` | enum | `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`（v1 不含 `QUERY`/`OPTIONS` 业务路由） |
-| `path` | string | 以 `/` 开头、不以 `/` 结尾、不含查询串；参数 `{name}` 仅单段，path 方法+路径唯一；`/api/v1` 前缀用于 API/SSE/WS/machine。**唯一前缀模板例外**：仅 `surface=probe` 且 `auth=ops_token` 的固定 `path="/debug/pprof/"` 前缀模板由 `RouteMeta.Validate()` 白名单放行（末尾 `/` 豁免；单一 RouteMeta 覆盖 pprof 子树，固定子路径与命名 profile 由 handler 分发/校验白名单，不注册额外 pprof 路由模板）；其他末尾 `/` 或 catch-all 路由模板仍拒绝，`RouteMeta.Validate()` 不解析具体 profile 名称。根路径 `/` 仅作为 page/fragment GET/HEAD 的合法根路由；静态资源 `/static/*` 不登记 `RouteMeta`（`surface` 枚举无 static，固定前缀不满足尾斜杠规则），由 server 静态处理器显式豁免元数据、限流、审计与访问面菜单，但仍经基础中间件带安全头/CSP/缓存/ETag/HEAD |
+| `method` | enum | `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`（v1 不含 `QUERY`/`OPTIONS` 业务路由）；`surface=sse`/`ws` 仅允许 `GET`（协议握手/事件流）；未显式注册 `HEAD` 的 `GET` 路由隐式服务 `HEAD`（响应体为空；`/metrics` 与 `/debug/pprof/` 的 `ops_token` 探针除外并保持既有 405 `Allow: GET`），显式 `HEAD` 优先；405 `Allow` 包含隐式支持的 `HEAD` |
+| `path` | string | 以 `/` 开头、不以 `/` 结尾、不含查询串；参数 `{name}` 仅单段，path 方法+路径唯一；`/api/v1` 前缀用于 API/SSE/WS/machine。**唯一前缀模板例外**：仅 `surface=probe` 且 `auth=ops_token` 的固定 `path="/debug/pprof/"` 前缀模板由 `RouteMeta.Validate()` 白名单放行（末尾 `/` 豁免；单一 RouteMeta 覆盖 pprof 子树，固定子路径与命名 profile 由 handler 分发/校验白名单，不注册额外 pprof 路由模板）；其他末尾 `/` 或 catch-all 路由模板仍拒绝，`RouteMeta.Validate()` 不解析具体 profile 名称。路径模板段拒绝 `.`/`..`、控制字符与 `%`；根路径 `/` 仅作为 page/fragment GET/HEAD 的合法根路由；静态资源 `/static/*` 不登记 `RouteMeta`（`surface` 枚举无 static，固定前缀不满足尾斜杠规则），由 server 静态处理器显式豁免元数据、限流、审计与访问面菜单，但仍经基础中间件带安全头/CSP/缓存/ETag/HEAD |
 | `surface` | enum | `page`、`fragment`、`api`、`sse`、`ws`、`machine`、`internal`、`probe` |
 | `auth` | enum | `public`、`session`、`api_key`、`session_or_api_key`、`machine_token`、`internal_token`、`ops_token`、`none`；`public` 允许匿名但受限流，`none` 仅用于无认证中间件的 page/fragment 场景（静态资源不登记 RouteMeta，探针使用 `public`/`ops_token`）；`machine` 路由使用 `machine_token`，`/internal/*` 使用 `internal_token`；`ops_token` 仅用于 `surface=probe` 的运维端点（`/metrics` 用 `CONTAINIX_METRICS_TOKEN`、`/debug/pprof/*` 用 `CONTAINIX_PPROF_TOKEN`，仅接受 Bearer 头，不进公开 OpenAPI）；`/health`/`/ready` 使用 `public` 匿名 |
 | `module` | string | 空或 `modules.*` 键，允许值：`modules.docker_standalone`、`modules.docker_swarm`、`modules.kubernetes`、`modules.helm`、`modules.node_files`、`modules.node_files_write`、`modules.image_scan`、`modules.notifications`；路由级门控在认证前求值，关闭或设置不可读返回 404 |
 | `permission` | string | 空（仅需认证）或安全基线 5.4 权限目录表达式 `resource:action`；服务层仍需对象级/环境范围判定，不得只在 handler 判断 |
 | `scope` | enum | `platform`、`team`、`environment`、`object`、`self`、`none` |
 | `csrf` | enum | `required`、`none`；规则：非安全方法且 `auth` 为 `session`/`session_or_api_key` 或公开表单/Cookie 端点必须为 `required`；仅 `api_key`/`machine_token`/`internal_token`/`ops_token` 的写请求为 `none`（`ops_token` 仅允许 GET）；`GET`/`HEAD` 为 `none`；登出/全部登出登记 `required`（中间件按 ADR 0016 对无有效会话例外幂等 204） |
-| `elevation` | enum | `required`、`none`；`required` 仅用于平台管理员用户会话可用的高风险操作，API Key/机器凭据即使携带头也返回 `403 ELEVATION_REQUIRED` |
+| `elevation` | enum | `required`、`none`；`required` 仅用于平台管理员用户会话可用的高风险操作：路由授权（`Authorizer`）须先验证 `platform_admin` 资格（未注入授权器 fail-closed `403 FORBIDDEN`，越权亦 403 且不泄露细节），授权通过后再校验 break-glass reason/seconds 头与有效用户会话；API Key/机器凭据即使携带合法头也返回 `403 ELEVATION_REQUIRED` |
 | `audit` | string[] | 非空数组；`["none"]` 或 `success`/`denial`/`auth` 的任意非空组合（`none` 不可与其他组合）；事件名由 #66 定稿，元数据 token 固定 |
-| `rate_limit` | enum | `api_default`、`auth`、`tool`、`exempt`；`auth` 走阶段一 IP+账号双维且不叠加 API 默认档；`exempt` 用于 `/health`、`/ready`、`/metrics`、`/debug/pprof/*`、`/internal/*`、SSE/WS 与日志流（建连与消息均不计）；Web 只读页面/静态不计数；`RouteMeta.Validate()` 要求 `surface ∈ {probe, internal, sse, ws}` 与只读 page/fragment（GET/HEAD）为 `exempt`，`api`/`machine` 不允许 `exempt`，`tool` 仅允许 POST api 路由，未注册/非法组合 fail-closed |
+| `rate_limit` | enum | `api_default`、`auth`、`tool`、`exempt`；`auth` 走阶段一 IP+账号双维且不叠加 API 默认档；`exempt` 用于 `/health`、`/ready`、`/metrics`、`/debug/pprof/*`、`/internal/*`、SSE/WS 与日志流（建连与消息均不计）；Web 只读页面/静态不计数；`RouteMeta.Validate()` 要求 `surface ∈ {probe, internal, sse, ws}` 与只读 page/fragment（GET/HEAD）为 `exempt`，非只读 page/fragment 写路由不得使用 `exempt`，`api`/`machine` 不允许 `exempt`，`tool` 仅允许 POST api 路由，未注册/非法组合 fail-closed；阶段二主体限流仅作用于 `/api/v1` 路由（页面/片段写仅阶段一 IP 档）；限流器未注入为 #54 落地前临时占位（不计数），#54 上线后生产组合根必须启动时强制校验注入并向 fail-closed 处理 |
 | `concurrency` | enum | `none`、`etag_optional`、`etag_required`、`version_required`；仅 PUT/PATCH/DELETE 可用后三者；非写方法必须 `none`；`version_required` 仅带 `version` 列资源（当前 `system_settings`，因此 `RouteMeta.Validate()` 仅允许 `path="/api/v1/settings"`） |
 | `idempotency` | enum | `none`、`idempotency_key`；仅 POST 异步任务端点可用 `idempotency_key`，OpenAPI 必须声明该头 |
 | `openapi` | 派生 | `surface ∈ {api, sse, ws, machine}` 必须出现在公开 OpenAPI；其余 surface 必须不出现 |
@@ -390,10 +390,15 @@
 6. 认证：按 `auth` 类型；混合凭据一律 `401 UNAUTHENTICATED`；失败按访问面返回 401/303/片段；
 7. CSRF/Origin：仅 `csrf=required` 的 Cookie/公开表单非安全方法执行（登出无有效会话例外）；失败 `403 CSRF_FAILED`；
 8. **阶段二主体限流**：认证成功后、授权前，对 `rate_limit=api_default|tool` 的 `/api/v1` 路由按主体检查；`auth`/`exempt` 不叠加；超限 `429`；
-9. 授权：路由级 `permission` + 环境范围/对象层/通道判定（逐请求数据库事实）；
-10. handler：薄层绑定/校验输入并调用 service；
-11. service：业务规则、事务、审计写入（与业务同事务或同步安全事件）、结果/类型化错误；
-12. 响应：统一错误翻译与外壳/片段渲染、审计响应字段、安全头与 `Cache-Control: no-store`。
+9. 授权：路由级 `permission` + 环境范围/对象层/通道判定（逐请求数据库事实）；`elevation=required` 路由也进入授权，由授权引擎验证 `platform_admin` 资格（未注入授权器 fail-closed 403）；
+10. **elevation**（仅 `elevation=required` 且授权通过后）：校验 break-glass reason/seconds 头与有效用户会话；API Key/机器凭据返回 `403 ELEVATION_REQUIRED`；不跳过认证/CSRF/授权；
+11. handler：薄层绑定/校验输入并调用 service；
+12. service：业务规则、事务、审计写入（与业务同事务或同步安全事件）、结果/类型化错误；
+13. 响应：统一错误翻译与外壳/片段渲染、审计响应字段、安全头与 `Cache-Control: no-store`。
+
+- **HEAD 映射**：未显式注册 `HEAD` 的 GET 路由隐式服务 `HEAD`（显式 `HEAD` 优先，响应体为空）；`/metrics` 与 `/debug/pprof/` 的 `ops_token` 探针保持既有 `405 Allow: GET` 语义；支持隐式 HEAD 的路径在 405 的 `Allow` 中包含 `HEAD`。路径优先级：字面路径段优先于参数段；在匹配路径中优先选择方法精确匹配的路由，未找到时再返回 405（`Allow` 汇总匹配路径的方法）。
+- **认证失败审计口径**：仅当请求携带格式合法且实际到达凭据校验的凭据时记录 `auth_failed` 事件并区分原因（`invalid_api_key`/`invalid_session`/`invalid_machine_token`/`invalid_internal_token`/`mixed_credentials`）；缺失凭据或畸形格式（含非法 Bearer、重复 Authorization）不写逐次审计，仅走结构化日志/指标与统一 401。
+- **混合凭据**：所有路由（包括探针与 `auth=none`）同时携带会话 Cookie 与 `Authorization`（或内部令牌头）一律 `401 UNAUTHENTICATED`；探针返回纯文本 401 + `WWW-Authenticate: Bearer realm="containix"`。
 
 ### 8.3 页面/API 共用 service 与 handler 边界
 
@@ -447,7 +452,7 @@
   - `permissions`：该作用域有效权限表达式按字典序去重（可含 `*`）。
   - `allowed`：按路由 `id` 排序的可访问路由 `id` 列表；仅来自注册表 `surface ∈ {page, fragment, api, sse, ws}`，排除 `machine`/`internal`/`probe` 与静态资源；模块门控关闭/不可读（fail-closed）的条目省略；非空 `permission` 必须被 `permissions` 精确包含（或 `permissions` 含 `*`）；`auth` 必须与生效认证方式相容（API Key 主体不返回仅限会话的页面/片段路由）；`scope` 过滤：平台作用域排除 `team`，团队作用域排除 `platform`，环境作用域仅包含 `environment`/`object`/`self`/`none`。无消费方的条目不登记。
   - `menu`：上述过滤后 `surface=page` 且 `method=GET` 的页面项，按 `id` 排序，字段为 `id`/`method`/`path`/`module`/`permission`/`scope`（空字符串保留字段）。
-- **权限/依赖边界**：访问面 service 读取同一注册表 + 当前 `AuthzContext` + 模块门控；授权引擎/模块门控默认未注入时 fail-closed（选择团队/环境返回 403、平台默认返回 422 `team_id required`），实际判定由 #57/#58 注入；拒绝按路由 `audit=["denial"]` 记录内部审计。
+- **权限/依赖边界**：访问面过滤逻辑提取为可复用 service `internal/accesssurface.Service.Resolve`（Web 与 API 共用，不困在 HTTP handler）；service 读取同一注册表 + 当前 `AuthzContext` + 模块门控；授权引擎/模块门控默认未注入时 fail-closed（选择团队/环境返回 403、平台默认返回 422 `team_id required`），实际判定由 #57/#58 注入；拒绝按路由 `audit=["denial"]` 记录内部审计。
 
 ## 9. 测试落点与下游承接
 

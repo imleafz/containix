@@ -192,6 +192,8 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	})
 
 	gateServices := so.gates
+	// RateLimiter 未注入是 #54 落地前的临时占位（不计数）；#54 上线后生产组合根必须在
+	// 启动时强制校验 gateServices.RateLimiter != nil（未配置则 fail-closed）并注入真实限流器。
 	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
@@ -547,19 +549,13 @@ func methodNotAllowed(w http.ResponseWriter, r *http.Request) {
 }
 
 func requireOpsToken(w http.ResponseWriter, r *http.Request, token config.Secret) bool {
-	const prefix = "Bearer "
 	// 空令牌一律拒绝，避免直接调用 NewHandler/pprofHandler 绕过配置时 "Bearer " 通过。
 	if token.Value() == "" {
 		unauthorized(w, r)
 		return false
 	}
-	values := r.Header.Values("Authorization")
-	if len(values) != 1 || !strings.HasPrefix(values[0], prefix) {
-		unauthorized(w, r)
-		return false
-	}
-	got := strings.TrimPrefix(values[0], prefix)
-	if !httpx.BearerTokenEqual(got, token.Value()) {
+	got, ok := httpx.ParseBearerToken(r)
+	if !ok || !httpx.BearerTokenEqual(got, token.Value()) {
 		unauthorized(w, r)
 		return false
 	}
@@ -612,15 +608,11 @@ func (a serverAuthenticator) Authenticate(ctx context.Context, r *http.Request, 
 }
 
 func bearerMatches(r *http.Request, token string) bool {
-	const prefix = "Bearer "
 	if token == "" || r == nil {
 		return false
 	}
-	values := r.Header.Values("Authorization")
-	if len(values) != 1 || !strings.HasPrefix(values[0], prefix) {
-		return false
-	}
-	return httpx.BearerTokenEqual(strings.TrimPrefix(values[0], prefix), token)
+	got, ok := httpx.ParseBearerToken(r)
+	return ok && httpx.BearerTokenEqual(got, token)
 }
 
 func probeRouteMeta(ep opsbaseline.Endpoint) httpx.RouteMeta {

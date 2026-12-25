@@ -6,29 +6,15 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/imleafz/containix/internal/accesssurface"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 )
 
-// AccessSurfaceData 是 GET /api/v1/access-surface 的 data 响应（API 契约 §8.5）。
-type AccessSurfaceData struct {
-	Scope       string                  `json:"scope"`
-	TeamID      *string                 `json:"team_id"`
-	EnvID       *string                 `json:"env_id"`
-	Allowed     []string                `json:"allowed"`
-	Permissions []string                `json:"permissions"`
-	Menu        []AccessSurfaceMenuItem `json:"menu"`
-}
-
-// AccessSurfaceMenuItem 是可访问页面菜单项（只来自注册表 surface=page 的 GET 路由）。
-type AccessSurfaceMenuItem struct {
-	ID         string `json:"id"`
-	Method     string `json:"method"`
-	Path       string `json:"path"`
-	Module     string `json:"module"`
-	Permission string `json:"permission"`
-	Scope      string `json:"scope"`
-}
+// AccessSurfaceData / AccessSurfaceMenuItem 保留 API 包导出别名；实现位于可复用 service
+// internal/accesssurface（Web 与 API 共用同一过滤与作用域校验逻辑）。
+type AccessSurfaceData = accesssurface.Data
+type AccessSurfaceMenuItem = accesssurface.MenuItem
 
 func accessSurfaceHandler(reg *httpx.Registry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -71,81 +57,16 @@ func accessSurfaceHandler(reg *httpx.Registry) http.HandlerFunc {
 			}
 			decision = d
 		}
-		switch sel.Kind {
-		case httpx.AccessScopePlatform:
-			if !decision.HasPlatformRole {
-				fieldErr := core.FieldError{
-					Field:   "team_id",
-					Code:    core.FieldRequired,
-					Message: "platform scope requires a platform role or an explicit team_id/env_id selector",
-				}
-				writeAccessSurfaceError(w, r, core.ValidationError(fieldErr), "")
-				return
-			}
-		default:
-			if !decision.ScopeAllowed {
+		service := accesssurface.Service{Registry: reg, Modules: services.ModuleGate}
+		data, resolveErr := service.Resolve(r.Context(), principal, sel, decision)
+		if resolveErr != nil {
+			if resolveErr.Code == core.CodeForbidden {
 				recordAccessSurfaceDenial(r, "scope_forbidden")
-				writeAccessSurfaceError(w, r, core.New(core.CodeForbidden), "denied")
+				writeAccessSurfaceError(w, r, resolveErr, "denied")
 				return
 			}
-		}
-
-		permissions := normalizePermissions(decision.Permissions)
-		allowed := make([]string, 0, 8)
-		menu := make([]AccessSurfaceMenuItem, 0, 2)
-		for _, route := range reg.Snapshot() {
-			switch route.Surface {
-			case httpx.MetaSurfacePage, httpx.MetaSurfaceFragment, httpx.MetaSurfaceAPI,
-				httpx.MetaSurfaceSSE, httpx.MetaSurfaceWS:
-			default:
-				continue // machine/internal/probe 不进入 UI 访问面
-			}
-			if route.Module != "" {
-				if services.ModuleGate == nil {
-					continue // 未注入模块门控按关闭 fail-closed，不暴露条目
-				}
-				enabled, gateErr := services.ModuleGate.Enabled(r.Context(), route.Module)
-				if gateErr != nil || !enabled {
-					continue
-				}
-			}
-			if route.Permission != "" && !permissionAllowed(permissions, route.Permission) {
-				continue
-			}
-			if !scopeAllows(sel.Kind, route.Scope) {
-				continue
-			}
-			if !authAllowsPrincipal(principal.Method, route.Auth) {
-				continue
-			}
-			allowed = append(allowed, route.ID)
-			if route.Surface == httpx.MetaSurfacePage && route.Method == http.MethodGet {
-				menu = append(menu, AccessSurfaceMenuItem{
-					ID:         route.ID,
-					Method:     route.Method,
-					Path:       route.Path,
-					Module:     route.Module,
-					Permission: route.Permission,
-					Scope:      string(route.Scope),
-				})
-			}
-		}
-		sort.Strings(allowed)
-		sort.Slice(menu, func(i, j int) bool { return menu[i].ID < menu[j].ID })
-
-		data := AccessSurfaceData{
-			Scope:       string(sel.Kind),
-			Allowed:     allowed,
-			Permissions: permissions,
-			Menu:        menu,
-		}
-		if sel.TeamID != "" {
-			teamID := sel.TeamID
-			data.TeamID = &teamID
-		}
-		if sel.EnvID != "" {
-			envID := sel.EnvID
-			data.EnvID = &envID
+			writeAccessSurfaceError(w, r, resolveErr, "")
+			return
 		}
 		env, envErr := core.NewSuccessEnvelope(httpx.RequestID(r.Context()), data, core.NowMillis())
 		if envErr != nil {
@@ -270,64 +191,4 @@ func parseAccessSurfaceScope(r *http.Request) (httpx.ScopeSelection, []core.Fiel
 		return httpx.ScopeSelection{}, fields, nil
 	}
 	return sel, nil, nil
-}
-
-func normalizePermissions(in []string) []string {
-	if len(in) == 0 {
-		return []string{}
-	}
-	seen := map[string]bool{}
-	out := make([]string, 0, len(in))
-	for _, p := range in {
-		p = strings.TrimSpace(p)
-		if p == "" || seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func permissionAllowed(permissions []string, required string) bool {
-	for _, p := range permissions {
-		if p == "*" || p == required {
-			return true
-		}
-	}
-	return false
-}
-
-func authAllowsPrincipal(method httpx.AuthMethod, routeAuth httpx.MetaAuth) bool {
-	switch routeAuth {
-	case httpx.MetaAuthPublic, httpx.MetaAuthNone:
-		return true
-	case httpx.MetaAuthSession:
-		return method == httpx.AuthMethodSession
-	case httpx.MetaAuthSessionOrAPIKey:
-		return method == httpx.AuthMethodSession || method == httpx.AuthMethodAPIKey
-	case httpx.MetaAuthAPIKey:
-		return method == httpx.AuthMethodAPIKey
-	default:
-		return false
-	}
-}
-
-func scopeAllows(selected httpx.AccessScopeKind, routeScope httpx.MetaScope) bool {
-	switch selected {
-	case httpx.AccessScopePlatform:
-		return routeScope != httpx.MetaScopeTeam
-	case httpx.AccessScopeTeam:
-		return routeScope != httpx.MetaScopePlatform
-	case httpx.AccessScopeEnvironment:
-		switch routeScope {
-		case httpx.MetaScopeEnvironment, httpx.MetaScopeObject, httpx.MetaScopeSelf, httpx.MetaScopeNone:
-			return true
-		default:
-			return false
-		}
-	default:
-		return false
-	}
 }

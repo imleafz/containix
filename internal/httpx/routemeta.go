@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/imleafz/containix/internal/opsbaseline"
 )
@@ -349,8 +350,13 @@ func validateRoutePath(m RouteMeta) error {
 	if path == "" || !strings.HasPrefix(path, "/") {
 		return metaErr(m, "path must start with /")
 	}
-	if strings.ContainsAny(path, "?#\\ \t\r\n") {
+	if strings.ContainsAny(path, "?#\\ \t\r\n%") {
 		return metaErr(m, "path contains forbidden character")
+	}
+	for _, rn := range path {
+		if unicode.IsControl(rn) {
+			return metaErr(m, "path contains control character")
+		}
 	}
 	if strings.Contains(path, "*") {
 		return metaErr(m, "catch-all path templates are not allowed")
@@ -380,6 +386,9 @@ func validateRoutePath(m RouteMeta) error {
 	for _, seg := range segments {
 		if seg == "" {
 			return metaErr(m, "path must not contain empty segments")
+		}
+		if seg == "." || seg == ".." {
+			return metaErr(m, "path must not contain dot segments")
 		}
 		if strings.HasPrefix(seg, "{") || strings.HasSuffix(seg, "}") {
 			match := pathParamPattern.FindStringSubmatch(seg)
@@ -499,6 +508,9 @@ func validateSurfaceAuthPath(m RouteMeta) error {
 	if m.Auth == MetaAuthNone && m.Surface != MetaSurfacePage && m.Surface != MetaSurfaceFragment {
 		return metaErr(m, "auth=none is only allowed on page/fragment routes")
 	}
+	if (m.Surface == MetaSurfaceSSE || m.Surface == MetaSurfaceWS) && m.Method != "GET" {
+		return metaErr(m, "surface %s only supports GET (protocol handshake/stream)", m.Surface)
+	}
 	return nil
 }
 
@@ -530,9 +542,14 @@ func validateRateLimit(m RouteMeta) error {
 		}
 		return nil
 	}
-	if (m.Surface == MetaSurfacePage || m.Surface == MetaSurfaceFragment) &&
-		(m.Method == "GET" || m.Method == "HEAD") && m.RateLimit != MetaRateLimitExempt {
-		return metaErr(m, "read-only page/fragment routes must declare rate_limit=exempt")
+	if m.Surface == MetaSurfacePage || m.Surface == MetaSurfaceFragment {
+		safe := m.Method == "GET" || m.Method == "HEAD"
+		if safe && m.RateLimit != MetaRateLimitExempt {
+			return metaErr(m, "read-only page/fragment routes must declare rate_limit=exempt")
+		}
+		if !safe && m.RateLimit == MetaRateLimitExempt {
+			return metaErr(m, "write page/fragment routes must not declare rate_limit=exempt")
+		}
 	}
 	if m.RateLimit == MetaRateLimitExempt && (m.Surface == MetaSurfaceAPI || m.Surface == MetaSurfaceMachine) {
 		return metaErr(m, "rate_limit=exempt is not allowed on api/machine routes")

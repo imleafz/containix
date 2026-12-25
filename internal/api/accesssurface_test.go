@@ -141,7 +141,7 @@ func TestVersionRouteEnvelopeAndMethodHandling(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://example.test/api/v1/version", nil))
-	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET" {
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("version POST = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
 	if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeMethodNotAllowed {
