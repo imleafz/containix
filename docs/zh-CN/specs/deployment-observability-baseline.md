@@ -6,7 +6,7 @@
 >
 > 实施边界：#38 落地配置加载、组合根、SQLite/HA fail-closed 与 `.env.example`；#42 落地请求 ID、脱敏日志、指标、`/health`、`/ready`、pprof 与安全头中间件；#122 落地共享存储路径判定与 `/ready` 写探测；#37/#41 落地密钥环格式与 CryptoSuite；#103/#104 落地 Trivy 扫描器适配；#117/#118 落地 Helm 后端与写路径；#153 落地镜像最终化；#154 落地部署资产与 Helm Chart；#156 落地发布流水线、SBOM 与签名；#157 落地许可证/脱敏检查；#155 编写最终运维文档。当前仓库骨架仅有 `internal/config/config.go` 的 `CONTAINIX_ADDR`/`CONTAINIX_DATA_DIR`、`internal/server/server.go` 的静态 `/health`/`/ready` 200、`Dockerfile` 的资源/静态二进制构建以及尚未包含 Helm/Trivy 或签名/SBOM 的发布工作流；除本文声明外，**基线尚未实现**。
 >
-> 本文与 [非功能能力决策表](./non-functional-decisions.md)（ADR 0006–0015）、[认证、授权与安全基线](./security-baseline.md)（ADR 0016–0018）、[API 契约规格](./api-contract.md)（ADR 0019）、[Web UI 工程规范](./web-ui-conventions.md)（ADR 0020）及 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md)（ADR 0021/0022）一致；冲突时以已评审的契约与安全基线为准并必须开 ADR 修订，不得静默偏离。可执行的基线常量与端点契约表位于 `internal/opsbaseline`（纯 Go 标准库，随 `mise run test`/`mise run verify` 运行）。
+> 本文与 [非功能能力决策表](./non-functional-decisions.md)（ADR 0006–0015）、[认证、授权与安全基线](./security-baseline.md)（ADR 0016–0018）、[API 契约规格](./api-contract.md)（ADR 0019）、[Web UI 工程规范](./web-ui-conventions.md)（ADR 0020）及 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md)（ADR 0021/0022）一致；API 契约 §3.7/§8.1 与 ADR 0019 已同步修订，加入 `ops_token` 认证枚举、固定探针 `RouteMeta`、`/debug/pprof/` 前缀例外与 `/metrics` 纯文本 401 例外，不再保留与该契约的冲突。后续如再变更须开 ADR 修订并同步这些文档，不得静默偏离。可执行的基线常量与端点契约表位于 `internal/opsbaseline`（纯 Go 标准库，随 `mise run test`/`mise run verify` 运行）。
 
 ## 1. 范围与事实源
 
@@ -37,6 +37,7 @@
 - `worker`：不提供用户 HTTP 入口；仅运维监听 `CONTAINIX_WORKER_ADDR`（默认 `:8091`）提供 `/health`、`/ready`、`/metrics`、`/debug/pprof/*`（默认关闭且受保护），其余所有路径返回 404；消费任务并参选 leader。
 - `all`：兼具 `api` 与 `worker` 职责；用户入口、探针、任务与 leader 职责都在主端口/同一进程内；不绑定 `CONTAINIX_WORKER_ADDR`。
 - 仅部署 `api` 而无 `worker`/`all` 时后台任务与 leader 维护不会执行，属部署错误（文档必须警示，监控应告警）；但 `api` 自身 `/health`/`/ready` 仍可正常。
+- 角色拆分与 HA 语义：`ROLE=api`/`worker` 本身是 HA/多进程信号，要求 PostgreSQL、显式绝对非默认 `STORAGE_DIR` 与密钥环（共享游标签名密钥）。若 `HA_ENABLED=false` 且 `INTERNAL_URL`/`INTERNAL_TOKEN` 均为空，允许“单个 `api` + 单个 `worker`”的单副本角色拆分启动（`/internal/*` 返回 404，不进行内部转发，Agent 隧道只能由唯一 `api` 持有）；一旦运行多个 `api`/`all` 副本或需要内部转发，必须设置 `HA_ENABLED=true` 并提供内部令牌与各 `api`/`all` 的 `INTERNAL_URL`；`HA_ENABLED=true` 而缺少令牌/`INTERNAL_URL` 时启动 fail-closed（ADR 0006）。未声明 `HA_ENABLED=true` 的多副本部署属运维配置错误，文档与监控须警示且不保证隧道归属转发。
 - 非法 `CONTAINIX_ROLE`、未知 `CONTAINIX_DB_DRIVER`、或组合违反 §3.3 时启动失败且不监听任何端口。
 
 ### 2.2 端口与监听职责
@@ -55,8 +56,8 @@
 | --- | --- | --- | --- | --- | --- |
 | `GET /health` | 存活探针 | 是（`CONTAINIX_ADDR`） | 是（`CONTAINIX_WORKER_ADDR`） | 匿名 | 豁免 |
 | `GET /ready` | 就绪探针（真实依赖） | 是 | 是 | 匿名（不泄露内部细节） | 豁免 |
-| `GET /metrics` | Prometheus 指标 | 是（启用且有令牌） | 是（启用且有令牌） | `Authorization: Bearer <CONTAINIX_METRICS_TOKEN>`；未配置令牌或禁用时 404 | 豁免 |
-| `GET /debug/pprof/*` | 运行时性能剖析 | 仅启用时 | 仅启用时 | `Authorization: Bearer <CONTAINIX_PPROF_TOKEN>`；默认关闭返回 404 | 豁免 |
+| `GET /metrics` | Prometheus 指标 | 是（启用且有令牌） | 是（启用且有令牌） | `Authorization: Bearer <CONTAINIX_METRICS_TOKEN>`（RouteMeta `auth=ops_token`）；未配置令牌或禁用时 404，令牌缺失/错误纯文本 401 + `WWW-Authenticate` | 豁免 |
+| `GET /debug/pprof/*` | 运行时性能剖析 | 仅启用时 | 仅启用时 | `Authorization: Bearer <CONTAINIX_PPROF_TOKEN>`（RouteMeta `auth=ops_token`）；默认关闭返回 404，令牌缺失/错误纯文本 401 + `WWW-Authenticate` | 豁免 |
 | `/api/v1/*` | 版本化 JSON API、SSE、用户 WS、Agent 机器端点 | 是 | 否（404） | 按 [API 契约规格](./api-contract.md) 路由元数据（公开/会话/API Key/Bearer 机器凭据）；`GET /api/v1/agent/tunnel` 使用 `Authorization: Bearer cnxn_...`，不要求 `Origin`；`GET /api/v1/version` 匿名只读 | 按安全基线两阶段；SSE/WS 豁免 |
 | `/internal/*` | 副本间内部转发 | 仅配置内部转发令牌时；未启用/未配置 404 | 否（404） | `X-Containix-Internal-Token`（常量时间比较，不记日志） | 豁免 |
 | 页面/片段 | Web UI | 是 | 否 | Cookie 会话；敏感写操作 CSRF/Origin | Web 只读页面/静态不计数 |
@@ -67,6 +68,26 @@
 - 所有响应（含探针、指标、pprof、错误与流）都带安全基线第 8.1 节的通用安全头与 `Cache-Control: no-store`（公开品牌/静态资源缓存策略例外按安全基线）；CORS 始终同源、不输出任何 `Access-Control-Allow-*`。
 - `/internal/*` 不得由公网入口转发；入口反代必须拒绝外部对 `/internal/` 的访问（即使应用层令牌校验失败返回 401，仍应纵深阻断）。内部转发使用登记的 `replicas.internal_url`，只信任内部令牌并执行传输，不重复用户授权/审计（ADR 0011；路由与帧协议见 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 10 节）。
 - 反代到应用的明文段必须位于受控私网/回环或受 NetworkPolicy/防火墙保护；若跨不可信网络，使用内置 TLS 或受信反代/服务网格 TLS，但不得跳过证书校验。
+
+#### 2.3.1 运维端点 RouteMeta 映射（与 API 契约 §3.7/§8.1、ADR 0019 对齐）
+
+运维探针属于 `surface=probe`，不进入公开 OpenAPI，但必须登记与 API 契约一致的固定 `RouteMeta` 并可被 `RouteMeta.Validate()` 校验；固定值同时由 `internal/opsbaseline.OpsEndpoints` 测试固化：
+
+| 路由 | `id` / `operation_id` | `surface` | `auth` | `module`/`permission`/`scope`/`csrf`/`elevation` | `audit` | `rate_limit` | 访问与响应语义 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `GET /health` | `probe.health.get` / `getHealth` | `probe` | `public` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 匿名；200 纯文本 `ok\n`；不套 JSON 外壳。 |
+| `GET /ready` | `probe.ready.get` / `getReady` | `probe` | `public` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 匿名；200 `ready\n` / 503 `not ready\n` 纯文本，不泄露内部细节。 |
+| `GET /metrics` | `probe.metrics.get` / `getMetrics` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 需配置 `CONTAINIX_METRICS_TOKEN`（`RequiresConfiguredToken`）；未配置/禁用 404；缺失/错误令牌纯文本 401 + `WWW-Authenticate: Bearer realm="containix"`（API 外壳例外）。 |
+| `GET /debug/pprof/`（固定前缀例外，覆盖索引与固定命名 profile） | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 默认关闭 404；启用需配置 `CONTAINIX_PPROF_TOKEN`；命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate`（`/debug/pprof/{profile}` 单段）；路径末尾 `/` 为唯一前缀例外。 |
+| `GET /debug/pprof/cmdline` | `probe.pprof.cmdline.get` / `getPprofCmdline` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上认证/404/纯文本 401 例外。 |
+| `GET /debug/pprof/profile` | `probe.pprof.profile.get` / `getPprofProfile` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上；CPU profile 参数遵循 Go 标准库。 |
+| `GET /debug/pprof/symbol` | `probe.pprof.symbol.get` / `getPprofSymbol` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上。 |
+| `GET /debug/pprof/trace` | `probe.pprof.trace.get` / `getPprofTrace` | `probe` | `ops_token` | 空 / 空 / `none` / `none` / `none` | `["none"]` | `exempt` | 同上；execution trace 参数遵循 Go 标准库。 |
+
+- 全部 `surface=probe`、`concurrency=none`、`idempotency=none`，不出现于 `/access-surface` 页面菜单或公开 OpenAPI；`operation_id` 对 `probe` 必填，稳定用于日志/测试定位（探针无 `operationId` 进入 OpenAPI 的要求，但保留稳定值）。
+- `auth=ops_token` 是 API 契约新增的枚举，仅允许用于上述 `/metrics` 与 `/debug/pprof/*` 固定探针路由（不得用于 `/api/v1` 或页面路由）；`/metrics` 与 pprof 的 Bearer 令牌分别来自 `CONTAINIX_METRICS_TOKEN`/`CONTAINIX_PPROF_TOKEN`（≥32 字节，常量时间比较，永不记日志）。
+- `RouteMeta.path` 规则继续要求“以 `/` 开头、不以 `/` 结尾、参数单段”，唯一白名单例外为 `surface=probe` 且 `auth=ops_token` 的 `/debug/pprof/` 固定前缀（覆盖 `/debug/pprof/` 与固定命名 profile 的 `/debug/pprof/{profile}` 单段参数化路径）；其他末尾 `/`、catch-all 或未登记命名 profile 必须由 `RouteMeta.Validate()` 拒绝（未知 profile 路径返回 404）。
+- 认证失败（缺失/格式非法/错误令牌）返回纯文本 `401` + `WWW-Authenticate: Bearer realm="containix"`，不套 `ErrorEnvelope`、无 JSON `code`/`request_id` 字段，但仍带 `X-Request-Id`、安全头与 `Cache-Control: no-store`（API 契约 §3.7 显式例外）；未配置令牌/功能禁用/pprof 默认关闭返回与未注册路由一致的 `404`。
 
 ### 2.4 多副本入口与反向代理要求
 
@@ -86,7 +107,7 @@
 - 服务端配置变量统一使用 `CONTAINIX_*` 前缀；Agent 的 ENV-10 六个 `AGENT_*` 策略变量名和 `AGENT_TCP_ALLOWLIST` 由 ADR 0022/矩阵固定，**不加** `CONTAINIX_` 前缀，不得改名。
 - 应用只读取进程环境与显式文件路径变量，不自动加载 `.env`（`.env` 由 `mise`/Compose/编排器加载）；不得通过命令行参数传递秘密。
 - 可选项未设置或为空字符串视为未配置；枚举/布尔/时长/大小一旦非空必须严格匹配（大小写按具体类型）；非法值启动失败（fail-closed）。布尔接受 `true`/`false`（小写）；时长使用 Go duration 语法（如 `30s`、`24h`、`5m`）；字节上限为正整数。
-- **秘密支持环境变量或文件注入**：标记为秘密的变量支持 `<VAR>_FILE`（如 `CONTAINIX_DATABASE_URL_FILE`、`CONTAINIX_INTERNAL_TOKEN_FILE`、`CONTAINIX_METRICS_TOKEN_FILE`、`CONTAINIX_PPROF_TOKEN_FILE`）。同时设置非空 `<VAR>` 与 `<VAR>_FILE` 启动 fail-closed；`_FILE` 必须指向存在、可读的普通文件，读取上限 64 KiB，去除末尾单个换行（CRLF/LF）；内容按原值使用（token 值不得含空白）。容器/编排优先只读挂载 Secret 文件（K8s Secret、Docker secret）；服务器 `_FILE` 不强制 0600（K8s 挂载常见 0444），但建议 0400/0600 且仅服务 UID 可读。Agent 凭据文件例外，执行严格 0600/属主校验（ADR 0022）。
+- **秘密支持环境变量或文件注入**：仅下列四个服务端秘密变量支持派生 `<VAR>_FILE`：`CONTAINIX_DATABASE_URL_FILE`、`CONTAINIX_INTERNAL_TOKEN_FILE`、`CONTAINIX_METRICS_TOKEN_FILE`、`CONTAINIX_PPROF_TOKEN_FILE`。同时设置非空 `<VAR>` 与 `<VAR>_FILE` 启动 fail-closed；`_FILE` 必须指向存在、可读的普通文件，读取上限 64 KiB，去除末尾单个换行（CRLF/LF）；内容按原值使用（token 值不得含空白）。容器/编排优先只读挂载 Secret 文件（K8s Secret、Docker secret）；服务器 `_FILE` 不强制 0600（K8s 挂载常见 0444），但建议 0400/0600 且仅服务 UID 可读。`CONTAINIX_TLS_KEY_FILE` 与 `CONTAINIX_KEYRING_FILE` 本身即显式文件路径变量，不是派生 `_FILE`；Agent 的 `CONTAINIX_AGENT_TOKEN` 与 `CONTAINIX_AGENT_ENROLLMENT_TOKEN` **不派生** `_FILE` 变体（Agent 凭据文件使用 `CONTAINIX_AGENT_CREDENTIAL_FILE` 并执行严格 0600/属主校验，ADR 0022）。
 - 所有校验在绑定监听端口前完成；错误日志只输出变量名与失败规则，**不得输出值**（尤其秘密）。配置变更通过重启生效；TLS 证书/密钥、密钥环与令牌不在运行期热加载（需要轮换时按优雅停机/滚动更新执行）。
 - 密钥环文件（`CONTAINIX_KEYRING_FILE`）格式由 #37/#41 定稿；本文只固定其用途、缺失/损坏时的 fail-closed 语义与备份要求（§3.2、§7.4）。
 - **实现边界**：§3.2.1–§3.2.5 的服务端变量、`_FILE` 读取与启动校验由 #38 在 `internal/config` 与组合根落地（#42 消费日志/指标/探针/pprof 配置，#103/#117 消费外挂工具配置，#122 消费存储路径，#37/#41 消费 `CONTAINIX_KEYRING_FILE`）；§3.2.6 的 Agent 进程配置由 #76 解析，#38 不加载 Agent 配置；`.env.example` 由 #38 创建。
@@ -110,8 +131,8 @@
 | --- | --- | --- | --- |
 | `CONTAINIX_DB_DRIVER` | `sqlite` | 枚举 `sqlite`/`postgres`；非法启动失败 | `sqlite` 仅允许 `ROLE=all` 且无任何 HA/多进程信号（ADR 0008）。 |
 | `CONTAINIX_DATABASE_URL` / `_FILE` | 空 | 秘密；`sqlite` 时必须为空；`postgres` 时必填且为合法 `postgres://`/`postgresql://` DSN；非法启动失败 | 不自动降级/回退；错误日志不输出 DSN。 |
-| `CONTAINIX_HA_ENABLED` | `false` | 布尔；非法启动失败 | 显式多副本声明；为 `true` 时要求 PostgreSQL、内部令牌与 `api`/`all` 的 `INTERNAL_URL`，并要求密钥环（§3.2.5）。 |
-| `CONTAINIX_INTERNAL_URL` | 空 | 可空；非空必须是 `http://` 或 `https://` 基址，不得含 userinfo/路径/查询/片段；非空视为 HA/多进程信号；`HA_ENABLED=true` 且角色为 `api`/`all` 时必填 | 本副本对等可达基址，用于内部转发（ADR 0011）；`worker` 不需要可空。 |
+| `CONTAINIX_HA_ENABLED` | `false` | 布尔；非法启动失败 | 显式多副本声明；为 `true` 时要求 PostgreSQL、内部令牌与 `api`/`all` 的 `INTERNAL_URL`，并要求密钥环（§3.2.5）；为 `false` 的 `api`/`worker` 角色拆分仅允许单 `api` + 单 `worker` 单副本形态（见 §2.1）。 |
+| `CONTAINIX_INTERNAL_URL` | 空 | 可空；非空必须是 `http://` 或 `https://` 基址（可含单个末尾 `/` 并规范化去除；不得含 userinfo/其他路径/查询/片段）；非空视为 HA/多进程信号；`HA_ENABLED=true` 且角色为 `api`/`all` 时必填 | 本副本对等可达基址，用于内部转发（ADR 0011）；`worker` 不需要可空。 |
 | `CONTAINIX_INTERNAL_TOKEN` / `_FILE` | 空 | 秘密；非空必须 ≥32 字节；小于 32 字节一律启动失败；`HA_ENABLED=true` 或 `INTERNAL_URL` 非空时必填；非空视为 HA/多进程信号 | 请求头 `X-Containix-Internal-Token`；未启用/未配置时 `/internal/*` 返回 404（ADR 0011/0019）。 |
 | `CONTAINIX_EVENT_RETENTION` | `24h` | 时长 `1h..7d`；非法启动失败 | 事件 outbox 保留窗口（ADR 0009）。 |
 
@@ -119,7 +140,7 @@
 
 | 变量 | 默认值 | 校验与失败语义 | 说明 |
 | --- | --- | --- | --- |
-| `CONTAINIX_PUBLIC_ORIGIN` | 空 | 可空；设置时必须为 `http(s)://host[:port]` 精确源（可含单个末尾 `/` 并规范化去除；禁止 userinfo/路径/查询/片段）；非法启动失败 | 期望 Origin/Referer 与外部链接的公开源；生产/HA 建议显式设置为 `https://...`；未设置时按可信请求的 scheme+Host 推导（安全基线 2.3）。 |
+| `CONTAINIX_PUBLIC_ORIGIN` | 空 | 可空；设置时必须为 `http(s)://host[:port]` 精确源（可含单个末尾 `/` 并规范化去除；禁止 userinfo/路径/查询/片段）；非法启动失败 | 期望 Origin/Referer 与外部链接的公开源；生产/HA 建议显式设置为 `https://...`；未设置时按可信请求的 scheme+Host 推导（安全基线 2.3）。**仅设置本变量不会改变有效 scheme**：HSTS 与 Secure Cookie 仍取决于内置 TLS 或受信代理 `proto=https`。 |
 | `CONTAINIX_TRUSTED_PROXIES` | 空 | 逗号分隔 IP CIDR（如 `10.0.0.0/8,192.168.1.10/32`），去空白、拒绝 zone/主机名/非法 CIDR，最多 64 项；非法启动失败 | 仅直连 peer 属于该列表时才解析 `Forwarded`/`X-Forwarded-*`；空表示不信任任何代理（仅使用 `RemoteAddr` 与直连 TLS/Host）。 |
 | `CONTAINIX_TLS_ENABLED` | `false` | 布尔；非法启动失败 | `true` 时主监听与 worker 运维监听都使用内置 TLS（§5.1）；`false` 时由受信反代终止或仅私网/回环 HTTP。 |
 | `CONTAINIX_TLS_CERT_FILE` | 空 | `TLS_ENABLED=true` 时必填，必须是可读 PEM 证书链（含 leaf）；解析失败启动失败；`TLS_ENABLED=false` 时忽略 | 证书文件只读挂载；不得放进镜像。 |
@@ -133,7 +154,7 @@
 | `CONTAINIX_LOG_LEVEL` | `info` | 枚举 `debug`/`info`/`warn`/`error`；非法启动失败 | 结构化 JSON 日志级别；`debug` 仅诊断，不得输出敏感值。 |
 | `CONTAINIX_LOG_REQUEST_SAMPLE_RATE` | `1.0` | 浮点 `0..1`；非法启动失败 | 仅对常规成功访问 INFO 日志采样；WARN/ERROR/安全失败/降级/审计永不采样（§4.2）。 |
 | `CONTAINIX_METRICS_ENABLED` | `true` | 布尔；非法启动失败 | `false` 时 `/metrics` 恒返回 404 且不导出指标。 |
-| `CONTAINIX_METRICS_TOKEN` / `_FILE` | 空 | 秘密；非空必须 ≥32 字节，过短启动失败；为空时 `/metrics` 返回 404（fail-closed，绝不匿名暴露） | `/metrics` 要求 `Authorization: Bearer <token>`；比较常量时间；不记日志；冻结/禁用时 404。 |
+| `CONTAINIX_METRICS_TOKEN` / `_FILE` | 空 | 秘密；非空必须 ≥32 字节，过短启动失败；为空时 `/metrics` 返回 404（fail-closed，绝不匿名暴露） | `/metrics` 要求 `Authorization: Bearer <token>`（RouteMeta `auth=ops_token`）；比较常量时间；不记日志；未配置令牌或禁用时 404。 |
 | `CONTAINIX_PPROF_ENABLED` | `false` | 布尔；非法启动失败 | 默认关闭；关闭时 `/debug/pprof/*` 返回 404（与未注册路由一致）。 |
 | `CONTAINIX_PPROF_TOKEN` / `_FILE` | 空 | 秘密；`PPROF_ENABLED=true` 时必填且 ≥32 字节，缺失/过短启动失败；禁用时可空 | 启用后 `/debug/pprof/*` 要求 `Authorization: Bearer <token>`；不记日志；建议只在受控管理网/运维监听访问。 |
 
@@ -157,9 +178,9 @@
 | 变量 | 默认值 | 校验/秘密规则 | 说明 |
 | --- | --- | --- | --- |
 | `CONTAINIX_AGENT_SERVER_URL` | 必填 | 必须 `https://`/`wss://`；仅回环主机（`localhost`/`127.0.0.1`/`::1`）允许 `http://`/`ws://` 开发；非法启动失败 | 服务端基址；生产必须 WSS（TLS≥1.2、校验证书/主机名）。 |
-| `CONTAINIX_AGENT_CREDENTIAL_FILE` | 空（与 `CONTAINIX_AGENT_TOKEN` 由运维二选一，首选本文件） | 首选秘密来源；`O_NOFOLLOW` 打开、`fstat` 验证普通文件、属主为当前有效 UID、`mode & 0o077 == 0`（0600）；不满足拒绝启动/重载，错误不含内容；原子写同目录临时文件 0600+fsync+rename | 入网成功后保存 48 字符节点凭据（`cnxn_`+43 base64url）；SIGHUP/文件变更重载，旧值从内存清除。 |
-| `CONTAINIX_AGENT_TOKEN` | 空 | 秘密；仅作凭据文件替代（注意进程环境可见性）；不入日志/参数/崩溃转储 | 环境变量注入替代；不得与凭据文件同时提供非法值。 |
-| `CONTAINIX_AGENT_ENROLLMENT_TOKEN` | 空 | 秘密；仅首次 `POST /api/v1/agent/register` 使用；一次性、不落盘/不留存/不记日志 | 与环境入网凭据 `cnxe_...` 配合；不得进入 URL/日志。 |
+| `CONTAINIX_AGENT_CREDENTIAL_FILE` | 空（与 `CONTAINIX_AGENT_TOKEN` 同时配置时以存在且有效的文件优先） | 首选秘密来源；`O_NOFOLLOW` 打开、`fstat` 验证普通文件、属主为当前有效 UID、`mode & 0o077 == 0`（0600）；文件存在但不合法时拒绝启动/重载，绝不回退到 `CONTAINIX_AGENT_TOKEN`；首次入网前文件不存在仅当同时配置了 `CONTAINIX_AGENT_ENROLLMENT_TOKEN` 时允许（入网成功后以同目录临时文件 0600+fsync+rename 原子写入），否则启动失败 | 入网成功后保存 48 字符节点凭据（`cnxn_`+43 base64url）；与 `CONTAINIX_AGENT_TOKEN` 同时设置且文件存在有效时文件优先（token 忽略）；文件变更/SIGHUP 重载，旧值从内存清除。 |
+| `CONTAINIX_AGENT_TOKEN` | 空 | 秘密；仅作凭据文件缺失时的替代载体（不派生 `_FILE`；同时配置且凭据文件存在有效时以凭据文件为准；注意进程环境可见性；不入日志/参数/崩溃转储） | 环境变量注入替代；不得回退绕过凭据文件权限/格式校验。 |
+| `CONTAINIX_AGENT_ENROLLMENT_TOKEN` | 空 | 秘密；仅首次 `POST /api/v1/agent/register` 使用；一次性、不落盘/不留存/不记日志（不派生 `_FILE`）；首次入网前允许凭据文件缺失的前提 | 与环境入网凭据 `cnxe_...` 配合；不得进入 URL/日志。 |
 | `CONTAINIX_AGENT_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock` | 允许 `unix://`、`tcp://`、`tls://`、`https://`；TLS 模式必须配置 CA/客户端证书/密钥且禁止 `InsecureSkipVerify` | 本地 Docker 目标；仅按本地配置拨号，隧道 meta 不能指定任意 host/port。 |
 | `CONTAINIX_AGENT_DOCKER_TLS_CA`、`_CERT`、`_KEY` | 空 | 由 #36 汇总（ADR 0022/协议规范中为草案名）；TLS 模式必需，文件不可读 fail-closed | Docker 客户端 TLS 材料；最低 TLS 1.2、校验证书/主机名。 |
 | `CONTAINIX_AGENT_APISERVER_ENDPOINT` | 空（未配置不声明 `kubernetes` 能力） | 可选 `https://`（本地测试允许回环 `http://`）；TLS≥1.2、校验证书/主机名 | K8s apiserver 本地目标。 |
@@ -167,17 +188,17 @@
 | `CONTAINIX_AGENT_FILES_ENABLED` | `true` | 布尔；非法启动失败 | 文件开关：`false` 时不声明 `files` 能力并拒绝 files 流（`FILE_UNSUPPORTED`）；`true` 时声明并按服务端门控受理。 |
 | `AGENT_TCP_ALLOWLIST` | 空（拒绝所有） | 逗号分隔精确 `host:port`；IPv6 用 `[addr]:port`；拒绝通配/网段/非法端口；元数据/链路本地/保留/过渡地址恒拒；域名一次性解析全部校验并固定单一已校验 IP | `tcp` 能力仅非空时声明；Helm 写路径依赖（§6.2）。 |
 | `CONTAINIX_UPGRADE_COMMAND` | 空 | 仅本地管理员配置；不得由隧道输入插值或 shell 拼接；缺失时升级任务标记 `unsupported_upgrade` | 节点侧升级执行器命令。 |
-| `AGENT_POLICY_MAX_BODY_BYTES` | `1048576`（1 MiB） | 整数 `1..67108864`；非法 fail-closed | `POST /containers/create` 与 `POST /containers/{id}/exec` 有界 body 读取；超限/读取失败/解码失败返回 403 `AGENT_POLICY_DENIED`。 |
+| `AGENT_POLICY_MAX_BODY_BYTES` | `1048576`（1 MiB） | 整数 `1..67108864`；非法 fail-closed | 仅针对 `POST /containers/create` 与 `POST /containers/{id}/exec`：先查 `Content-Length`（声明超过上限立即拒绝），再有界读取至多上限+1 字节；超限、声明长度与实际不符、读取失败（连接中断/解压失败等）、解码失败均 fail-closed 返回 Docker 兼容 403 `AGENT_POLICY_DENIED`，**不向 daemon 转发任何字节**；未超限则原样重放请求体与头；其他端点不缓冲、不限此值（平台层另有请求体上限）。 |
 | `AGENT_ALLOW_PRIVILEGED` | `false` | 布尔 | false 拒绝 `HostConfig.Privileged=true` 创建容器。 |
 | `AGENT_ALLOW_HOST_MOUNTS` | `true` | 布尔 | false 拒绝任何 bind 挂载；true 仍应用 denylist。 |
-| `AGENT_HOST_MOUNT_DENYLIST` | `/var/run/docker.sock,/run/docker.sock,/` | 逗号分隔绝对路径；未设置/空串用默认；按 `path.Clean` 拒绝等于或位于非 `/` 条目之下的源路径 | 仅保护 bind 源路径；符链接等价路径等缺口按 ADR 0022 保留。 |
+| `AGENT_HOST_MOUNT_DENYLIST` | `/var/run/docker.sock,/run/docker.sock,/` | 逗号分隔绝对路径；未设置/空串用默认；对 bind 源做 `path.Clean` 后，拒绝“等于任一条目，或（条目不为 `/` 时）是该条目的祖先目录”（例如挂载 `/var/run` 覆盖 `/var/run/docker.sock` 必须拒绝）；无法解析/非绝对源路径 fail-closed | 仅保护 `HostConfig.Binds` 的 source 与 `HostConfig.Mounts[].Source`（`Type=="bind"`）；仅词法比较，符号链接等价路径等缺口按 ADR 0022 保留。 |
 | `AGENT_EXEC_ALLOWLIST` | 空 | 空=不启用 allowlist；非空要求 `Cmd` 非空且 `path.Base(Cmd[0])` 精确匹配某项（区分大小写） | exec 命令白名单。 |
 | `AGENT_DENY_SHELL_METACHARS` | `true` | 布尔 | 仅对 exec `Cmd` 每个元素检查固定元字符集合（分号、`&`、`\|`、`$`、反引号、括号、尖括号、`\n`、`\r`、NUL）；命中拒绝；false 跳过（仍受 allowlist）。 |
 
 ### 3.3 启动校验顺序与 fail-closed
 
 1. 读取环境与 `_FILE`（互斥规则），解析类型/枚举/时长/URL/CIDR/路径；任何非法值或秘密文件不可读即记录 JSON ERROR（仅变量名与规则）并非零退出。
-2. 计算 HA/多进程信号；按[非功能能力决策表](./non-functional-decisions.md)与 ADR 0006/0008/0011/0014 校验：SQLite 只能 `ROLE=all` + 无信号 + `DATABASE_URL` 为空；存在任一信号必须 `DB_DRIVER=postgres` 且 `STORAGE_DIR` 显式为绝对非默认路径；`HA_ENABLED=true` 或 `INTERNAL_URL` 非空时必须有 ≥32 字节 `INTERNAL_TOKEN`；`HA_ENABLED=true` 且 `api`/`all` 必须 `INTERNAL_URL`；`INTERNAL_URL` 非空但令牌缺失时启动失败；SQLite 配置内部转发/HA 即失败。
+2. 计算 HA/多进程信号；按[非功能能力决策表](./non-functional-decisions.md)与 ADR 0006/0008/0011/0014 校验：SQLite 只能 `ROLE=all` + 无信号 + `DATABASE_URL` 为空；存在任一信号必须 `DB_DRIVER=postgres` 且 `STORAGE_DIR` 显式为绝对非默认路径；`HA_ENABLED=true` 或 `INTERNAL_URL` 非空时必须有 ≥32 字节 `INTERNAL_TOKEN`；`HA_ENABLED=true` 且 `api`/`all` 必须 `INTERNAL_URL`；`INTERNAL_URL` 非空但令牌缺失时启动失败；SQLite 配置内部转发/HA 即失败。`ROLE=api`/`worker` 且 `HA_ENABLED=false`、`INTERNAL_URL`/`INTERNAL_TOKEN` 为空时允许单 `api` + 单 `worker` 角色拆分启动（仍要求 PostgreSQL、显式绝对非默认 `STORAGE_DIR` 与密钥环；`/internal/*` 404，不内部转发）；多副本必须 `HA_ENABLED=true`，该模式下缺令牌/`INTERNAL_URL` 即 fail-closed；未设置 `HA_ENABLED=true` 的多副本配置属运维错误（文档/监控警示）。
 3. 校验存在 HA/多进程信号时密钥环存在、可读并满足共享签名密钥要求；校验 `PPROF_ENABLED=true` 必有 ≥32 字节 `PPROF_TOKEN`；`METRICS_TOKEN` 如果非空则 ≥32 字节；`TLS_ENABLED=true` 时证书/密钥可读且成对匹配。
 4. 创建/校验 `DATA_DIR`（本地可写；SQLite 获取 `<DATA_DIR>/containix.lock` 独占非阻塞锁；打开数据库确认 WAL/PRAGMA，见 ADR 0008）与 `STORAGE_DIR`（可写）；失败不监听端口。
 5. 在全部校验和存储/数据库初始化成功后，才绑定主监听/运维监听；绑定失败非零退出。验证失败阶段不得把秘密值写入日志或错误响应。
@@ -284,7 +305,7 @@ CONTAINIX_PPROF_ENABLED=false
 ### 4.3 Prometheus 指标
 
 - 暴露格式：`GET /metrics`，`Content-Type: text/plain; version=0.0.4; charset=utf-8`（Prometheus 文本暴露格式，UTF-8、`\n` 行尾、最后一行以换行结束；不要求 OpenMetrics `# EOF`）；按需输出 `# HELP`/`# TYPE` 与样本行，不输出时间戳（由抓取时刻决定）；标签值按规范转义反斜杠、双引号与换行。指标名匹配 `^[a-zA-Z_:][a-zA-Z0-9_:]*$`，标签名匹配 `^[a-zA-Z_][a-zA-Z0-9_]*$`。
-- 端点保护：仅 `CONTAINIX_METRICS_ENABLED=true` 且配置了 ≥32 字节 `CONTAINIX_METRICS_TOKEN` 时提供；否则 404。认证失败（缺失/格式非法/错误令牌）返回 `401` 与 `WWW-Authenticate: Bearer realm="containix"`（纯文本/无 API 外壳）；不记令牌、不缓存响应（`Cache-Control: no-store`），保留安全响应头；限流豁免。抓取本身不得执行阻塞数据库查询或写探测：读取原子计数/上次探针缓存状态。
+- 端点保护：`RouteMeta auth=ops_token`、固定 `probe.metrics.get`/`getMetrics`；仅 `CONTAINIX_METRICS_ENABLED=true` 且配置了 ≥32 字节 `CONTAINIX_METRICS_TOKEN`（`RequiresConfiguredToken`）时提供，否则 404。认证失败（缺失/格式非法/错误令牌）返回纯文本 `401` 与 `WWW-Authenticate: Bearer realm="containix"`（无 API JSON 外壳/无 JSON `code`/`request_id`，为 API 契约 §3.7 显式例外）；不记令牌、不缓存响应（`Cache-Control: no-store`），保留安全响应头与 `X-Request-Id`；限流豁免。抓取本身不得执行阻塞数据库查询或写探测：读取原子计数/上次探针缓存状态。
 - 命名与标签规则（遵循 Prometheus 官方命名/指标化规范）：
   - 全部应用指标以 `containix_` 为命名空间；小写 snake_case；基础单位：秒（`_seconds`）、字节（`_bytes`）、比值 `0..1`；累计计数器以 `_total` 结尾；直方图生成 `_bucket`/`_sum`/`_count`，`le` 标签按数值升序；禁止在名称中编码高基数维度（用标签）。
   - 低基数：禁止 `request_id`、`session_id`、`node_id`、`env_id`、`team_id`、`user_id`、`api_key_id`、邮箱、原始路径、查询串、原始错误文案、客户端 IP 作为标签；`route` 使用注册路由 ID/模板；`status` 使用数值状态码；`method` 使用标准方法或 `OTHER`；枚举标签（`outcome`/`result`/`reason`/`kind`/`tier`/`check`/`tool`/`command`/`rule`）必须使用固定小集合；`rule` 为固定策略变量名集合，`kind` 为 `docker|kubernetes|files|tcp`。任何预计 >100 值的标签须重新设计（官方指标化指南建议保持在个位数并避免高基数）。
@@ -329,15 +350,16 @@ CONTAINIX_PPROF_ENABLED=false
 - 数据库恢复前/迁移（仅 v1.0.0 后）或 schema 初始化未完成时 `/ready` 503；SQLite 锁文件获取失败或 WAL 确认失败启动即失败不监听（ADR 0008）。
 - `worker` 运维监听的探针语义相同（检查数据库 + `STORAGE_DIR` 写探测）；leader 租约获取失败/丢失**不**使 `/ready` 失败（避免级联摘流），但必须记录 ERROR/WARN 日志与 `containix_leader_lease_held`/`term` 指标。
 - Kubernetes 探针建议默认值（#154 在 Helm Chart 固定并允许覆盖；遵循官方字段语义：`httpGet` 返回 200–399 视为成功，默认 `periodSeconds=10`、`timeoutSeconds=1`、`failureThreshold=3`、`successThreshold=1`）：
-  - `startupProbe`：`GET /health`，`periodSeconds: 2`，`failureThreshold: 30`（最长约 60s 启动窗口）；
+  - `startupProbe`：`GET /health`，`periodSeconds: 2`，`timeoutSeconds: 1`，`failureThreshold: 30`（最长约 60s 启动窗口）；
   - `livenessProbe`：`GET /health`，`periodSeconds: 10`，`timeoutSeconds: 2`，`failureThreshold: 3`；
-  - `readinessProbe`：`GET /ready`，`periodSeconds: 5`，`timeoutSeconds: 3`，`failureThreshold: 3`，`successThreshold: 1`。
+  - `readinessProbe`：`GET /ready`，`periodSeconds: 5`，`timeoutSeconds: 5`，`failureThreshold: 3`，`successThreshold: 1`（`/ready` 串行执行数据库 ≤2s + `STORAGE_DIR` 写探测 2s，最坏约 4s，故探针超时必须 ≥4s，取 5s 留调度余量）。
   - 启用内置 TLS 时探针 `httpGet.scheme: HTTPS`；否则 `HTTP`。`worker` 探针端口为运维端口（默认 8091）。应用不依赖镜像内 shell/curl。
 
 ### 4.5 pprof
 
-- `/debug/pprof/*` 默认关闭（`CONTAINIX_PPROF_ENABLED=false`），返回与未注册路由一致的 404（防枚举）；启用需 `CONTAINIX_PPROF_TOKEN`（≥32 字节）并在启动校验，否则 fail-closed。
-- 启用后仅在运维面暴露（`api`/`all` 主端口的运维路由与 `worker` 运维监听），要求 `Authorization: Bearer <token>`（常量时间比较，缺失/非法 401），只允许 `GET`；不记令牌，不记 profile 内容；建议通过 NetworkPolicy/内网访问限制并在排障后关闭。
+- `/debug/pprof/*` 默认关闭（`CONTAINIX_PPROF_ENABLED=false`），返回与未注册路由一致的 404（防枚举）；启用需 `CONTAINIX_PPROF_TOKEN`（≥32 字节）并在启动校验，否则 fail-closed。`RouteMeta` 固定为 `surface=probe`、`auth=ops_token`、`rate_limit=exempt`、`audit=["none"]` 及固定 `probe.pprof.*` id/operation_id（见 §2.3.1、API 契约 §3.7/§8.1）。
+- 启用后仅在运维面暴露（`api`/`all` 主端口的运维路由与 `worker` 运维监听），要求 `Authorization: Bearer <token>`（常量时间比较，缺失/非法 401 纯文本 + `WWW-Authenticate: Bearer realm="containix"`，无 API JSON 外壳），只允许 `GET`；不记令牌，不记 profile 内容；建议通过 NetworkPolicy/内网访问限制并在排障后关闭。
+- 路径规则：`/debug/pprof/` 是唯一允许以 `/` 结尾的固定前缀路径（前缀例外），覆盖索引与固定命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate` 的单段参数化路径 `/debug/pprof/{profile}`；`cmdline`/`profile`/`symbol`/`trace` 为精确路径；其他末尾 `/`、catch-all 或未登记命名 profile 一律拒绝/404，`RouteMeta.Validate()` 只放行 `surface=probe` + `auth=ops_token` 的该固定例外。
 - 实现必须显式注册 `net/http/pprof` 的处理函数（`Index`、`Handler`、`Cmdline`、`Profile`、`Symbol`、`Trace`）到带认证与安全头的路由，**禁止**空导入并把 pprof 挂到 `DefaultServeMux` 暴露；Go 1.27.5 的 pprof 路径均要求 `GET`（CPU/trace `seconds` 参数默认/行为遵循标准库）。pprof 请求限流豁免但不写审计；错误日志带 `request_id` 但不含 profile 数据。
 
 ### 4.6 审计与运维事件边界
@@ -375,7 +397,7 @@ CONTAINIX_PPROF_ENABLED=false
 
 ### 5.3 HSTS、安全头、CSP 与缓存
 
-- 有效 scheme 为 `https`（内置 TLS 或受信代理解析的 `proto=https`）时，对所有响应发送 `Strict-Transport-Security: max-age=31536000; includeSubDomains`；默认**不**发送 `preload`；HTTP 明文请求不发送 HSTS。反代终止 TLS 时必须转发受信 `proto=https` 或设置 `CONTAINIX_PUBLIC_ORIGIN` 为 `https://...`，否则 Secure Cookie/Origin/HSTS 判定不完整（生产必须配置）。
+- 有效 scheme 为 `https`（内置 TLS 或受信代理解析的 `proto=https`，即直连 peer 属于 `CONTAINIX_TRUSTED_PROXIES` 且 `Forwarded: proto=https`/`X-Forwarded-Proto: https`）时，对所有响应发送 `Strict-Transport-Security: max-age=31536000; includeSubDomains`；默认**不**发送 `preload`；HTTP 明文请求不发送 HSTS。反代终止 TLS 时必须转发受信 `proto=https`，否则 HSTS 与 Secure Cookie 不会启用；**仅设置 `CONTAINIX_PUBLIC_ORIGIN=https://...` 不会改变有效 scheme**，它只解决 Origin/Referer 期望源与外部链接（安全基线 2.3）。
 - 所有响应（含错误、探针、指标、pprof、SSE/WS 握手）应用安全基线 8.1 的通用安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`、受限 `Permissions-Policy`、`Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Resource-Policy: same-origin`、`X-XSS-Protection: 0`，不泄露 `Server`/`X-Powered-By`。HTML 使用每响应随机 nonce 的严格 CSP（`script-src 'self' 'nonce-…'; script-src-attr 'none'; style-src 'self' 'nonce-…'; style-src-attr 'none'` 等，禁止 `unsafe-inline`/`unsafe-eval`、内联事件处理器与 `style` 属性），非 HTML 响应使用 `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`；实现由 #42/#46/#150 承接，与安全基线及 [Web UI 工程规范](./web-ui-conventions.md) 一致。
 - 敏感响应/认证/API/错误/导出/探针与指标一律 `Cache-Control: no-store`；公开品牌素材与内容哈希静态资源 `immutable` + 强 ETag；头像 `private, max-age=3600` + 强 ETag；下载 `Content-Disposition: attachment` + `no-store`。CORS 始终同源：不输出任何 `Access-Control-Allow-*`，不以 CORS 作为授权，未来引入跨源需另立 ADR。
 - 反向代理要求见 §2.4；反代/入口需限制请求体大小、剥离 hop-by-hop 头、透传 `X-Request-Id`（或由应用生成覆盖）。
@@ -390,7 +412,7 @@ CONTAINIX_PPROF_ENABLED=false
 | Trivy CLI | `0.77.0` | 官方发布 `trivy_0.77.0_Linux-64bit.tar.gz`（多架构资产命名以官方 release 为准）；Apache-2.0 | 服务端镜像内置（#153 落地）；`CONTAINIX_SCAN_BACKEND=trivy-cli` 时扫描镜像；只扫描平台可见 Docker 镜像（不覆盖 K8s/Helm，矩阵 SCAN 边界） | 解析 `trivy version -f json` 的 `Version` 精确为 `0.77.0`；缺失/不匹配不可用（扫描失败 `SCAN_UNAVAILABLE`），无零漏洞结果；模块关闭不探测不调用，不阻断启动。 |
 | kubectl | **不内置、不依赖** | — | K8s API 由 Go 客户端/Agent `tcp` 中继直连（#107/#117 选型并记录 client-go 版本）；kubeconfig 在进程内解析（仅内联 `*-data`，拒绝 `exec`/`auth-provider`/`tokenFile`/路径证书，安全基线 7.1） | 不执行 `kubectl`；运维可本地使用 kubectl 排障，但不得成为运行时依赖。 |
 | SQLite CLI | **不内置、运行时不需要** | — | 仅运维维护容器可用 `sqlite3` CLI 做在线 `.backup`/`VACUUM INTO`（§7.2）；运行镜像保持 distroless 不含 shell/CLI | 备份工具不在应用进程内执行；缺失不影响运行，仅影响该备份方式。 |
-| PostgreSQL 客户端/服务端 | 验证基线 `postgres:18-alpine`（CI/开发 compose） | PostgreSQL License | 外部服务；备份用原生 `pg_dump`/`pg_restore`/`pg_dumpall`/`pg_basebackup`（§7.3） | 应用启动不自动执行备份；恢复使用同主版本或更高版本的客户端工具。 |
+| PostgreSQL 客户端/服务端 | 验证基线 `postgres:18-alpine`（CI/开发 compose） | PostgreSQL License | 外部服务；备份用原生 `pg_dump`/`pg_restore`/`pg_dumpall`/`pg_basebackup`（§7.3） | 应用启动不自动执行备份；客户端主版本不得低于服务器（`pg_dump` 不能转储更高主版本的服务器；建议客户端与服务器同主版本或更高版本）。 |
 
 - 锁定策略：Helm/Trivy 版本与 `internal/opsbaseline` 常量及镜像构建参数一致；升级必须同步修改常量/规格/ADR/镜像与测试并记录官方发布/校验和来源。官方 Linux 发布二进制经 2026-12-25 下载检查为静态链接（`file` 显示 statically linked），#153 构建时验证 SHA-256 校验和/摘要并保留许可证声明（#157）。
 - 安全基线禁止对隧道/工具输入做 shell 拼接；外部 CLI 一律以 `exec.CommandContext` 参数数组直接执行，传入最小净化环境（不透传宿主 `TRIVY_*`/`HELM_*`/代理与凭据环境），设置 stdout/stderr 上限（建议各 1 MiB；`helm template` 输出另按 4 MiB 上限），超限截断并标记失败或丢弃（按各工具规则）。临时文件放每进程/每调用私有 0700 目录（`DATA_DIR` 下或 `/tmp`），包含凭据/values/kubeconfig 的文件 0600，调用结束清理。
@@ -398,7 +420,7 @@ CONTAINIX_PPROF_ENABLED=false
 
 ### 6.2 Helm CLI 适配（#117/#118 落地）
 
-- 读路径不调用 Helm CLI：release 列表/详情/历史/values/状态由领域服务通过 K8s API 直接读取 `sh.helm.release.v1.<release>.v<revision>` Secret（按 Helm 4 release 存储格式解析，解密/解码后校验；凭据不下发前端），状态以 release secret 与集群资源为准（矩阵 HELM-02）。
+- 读路径不调用 Helm CLI：release 列表/详情/历史/values/状态由领域服务通过 K8s API 直接读取 `sh.helm.release.v1.<release>.v<revision>` Secret（`data.release` 为 base64(gzip(JSON))：先 base64 解码、gzip 解压并 JSON 解析后校验，**不是加密/解密**；凭据不下发前端），状态以 release secret 与集群资源为准（矩阵 HELM-02）。
 - 写/预览路径仅允许以下固定子命令（参数由服务端构造、校验 release/namespace/chart 引用，不接受用户任意 flags；不使用 shell）：
   - 版本探测：`helm version --short`（超时 5s）。
   - 预览：`helm template <release> <chart> --namespace <ns> --values <private-values.yaml>`（超时 60s，输出上限 4 MiB；只写私有临时目录/chart 缓存）。
@@ -414,7 +436,7 @@ CONTAINIX_PPROF_ENABLED=false
 ### 6.3 Trivy CLI 适配（#103/#104 落地）
 
 - 后端选择：`CONTAINIX_SCAN_BACKEND=none`（默认）时不调用任何扫描器，扫描触发/执行返回 `503 SCAN_UNAVAILABLE`（或按路由契约的不可用语义）；`trivy-cli` 时使用锁定 `0.77.0`。无论后端为何，`modules.image_scan` 关闭时扫描路由认证前 404、不触发任务、不探测/不调用 Trivy。
-- 版本与 DB 探测：`trivy version -f json --cache-dir <CONTAINIX_TRIVY_CACHE_DIR>`（超时 5s，净化环境）解析：
+- 版本与 DB 探测：`trivy version -f json --cache-dir <CONTAINIX_TRIVY_CACHE_DIR> --config=""`（超时 5s；在每次调用私有 0700 工作目录与净化环境中执行；`version` 只读取本地缓存元数据，不触发 DB 更新/版本更新检查/网络请求）解析：
   - `Version` 必须精确为 `0.77.0`；
   - `VulnerabilityDB` 存在且字段合法（`Version` 为受支持的 trivy-db schema 数字、`UpdatedAt`/`NextUpdate` 可解析）视为 DB 可用；缺失/非法为 `db_missing`；`Now > NextUpdate` 视为 `db_stale`（过期标记不算新鲜，矩阵要求）；服务端时钟与 DB 时间均按 UTC 比较。探测结果带缓存并在每次扫描任务开始/结束时更新 `scan_results.scanner_version`/`db_version`/`db_updated_at`。
 - 扫描调用（仅扫描 Docker 镜像归档，不传注册表凭据；镜像归档由领域服务从平台可见镜像导出到私有临时文件，#103/#104 负责传输/HA 内部转发；扫描器不直接访问 Docker socket 或任意 URL）：
@@ -455,7 +477,7 @@ CONTAINIX_PPROF_ENABLED=false
 | --- | --- | --- | --- |
 | SQLite 数据库（+WAL/SHM/锁） | `<DATA_DIR>/containix.db`、`containix.db-wal`、`containix.db-shm`、`containix.lock`（本地文件系统，禁止网络 FS） | 本应用不自动备份；使用 SQLite 在线备份 API（§7.2）或停服后复制整个 `DATA_DIR`；`containix.lock` 无需恢复 | 停服恢复；在线快照恢复时删除旧 `-wal`/`-shm`；校验 `PRAGMA integrity_check`、`/ready` 200。 |
 | PostgreSQL | 外部数据库（CI 基线 18.x） | 原生 `pg_dump`/`pg_dumpall`（逻辑）或 `pg_basebackup`+WAL 归档/PITR（物理）；HA 副本不是备份 | 停应用写入/维护窗口恢复；`pg_restore`/PITR 到目标后启动应用并校验 `/ready`、schema 形状。 |
-| 共享文件 `STORAGE_DIR` | 共享卷（HA 必选显式绝对非默认路径） | 与数据库**配套**备份：先取数据库快照，再拷贝/快照 `STORAGE_DIR`（对象键元数据/文件先写后提交，多出的孤儿文件无害；反向顺序可能漏引用） | 与数据库快照成对恢复；先恢复存储再启动应用；确认 `/ready` 写探测成功；孤儿文件由清理/GC 处理。 |
+| 共享文件 `STORAGE_DIR` | 共享卷（HA 必选显式绝对非默认路径） | 与数据库**成对一致性**备份；必须采用以下之一：①静默窗口（暂停写入/覆盖/删除/孤儿 GC）内完成数据库与存储成对快照；②不可变/版本化对象存储且删除/GC 保留窗口严格大于备份时间差 Δ 与恢复目标窗口；③卷级一致性快照/双写暂停覆盖数据库与存储。**仅“先数据库快照、后存储快照”只覆盖创建竞态，不防止删除/覆盖/GC 导致快照引用缺失** | 与数据库快照成对恢复；先恢复存储再启动应用；恢复后必须验证数据库对象键无缺失引用（`/ready` 写探测、公开品牌/头像等读取正常）；孤儿文件由清理/GC 处理。 |
 | 密钥环 `CONTAINIX_KEYRING_FILE` | 只读挂载的 Secret/文件，不在 DB/STORAGE_DIR/镜像中 | **单独**加密离线备份（含所有历史 `key_id` 与密钥），不放入数据库/存储备份包；密钥轮换保留旧 key；访问受控 | 与数据库/存储配套但分开存储恢复；丢失将导致 `*_encrypted` 列不可解密（TOTP/kubeconfig/入网/仓库凭据等）与锚点不可验证；恢复后验证加解密/验签。 |
 | 配置与部署资产（env/Secret、TLS 证书/私钥、Helm/Trivy 版本、Chart/Compose） | GitOps/Secret 管理/运维制品库 | 与代码/发布版本一起版本化备份；秘密用外部秘密管理 | 重建环境时按发布说明恢复固定版本与配置；先恢复 Secret/证书再启动。 |
 
@@ -477,7 +499,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 ```
 
 3. 备份文件落盘后执行 `sqlite3 <backup.db> 'PRAGMA integrity_check;'` 必须返回 `ok`；计算 SHA-256 并记录；将备份文件 fsync/原子移动并复制到离线/异地存储。
-4. 立即或按配对流程备份 `STORAGE_DIR`（§7.4）；数据库在线快照先于文件存储快照可保证快照引用的文件存在。
+4. 按 §7.4 成对一致性流程备份 `STORAGE_DIR`（静默暂停写入/删除/GC、版本化存储且 GC 保留窗口大于 Δ、或卷级一致性快照/双写暂停；仅先 DB 后存储不防止删除/覆盖/GC 造成的引用缺失）。
 5. 恢复演练：在隔离目录用备份副本启动新实例（或 `sqlite3 <backup.db> .tables` 检查）验证 `/health`、`/ready` 与关键读取。
 
 停服冷备份（保证目录级一致，最简单）：
@@ -500,19 +522,26 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 
 - 应用不执行、不调度数据库物理/逻辑备份（无内置备份 endpoint/定时器）；备份为平台/运维职责。`HA_ENABLED` 多副本的 PostgreSQL 故障转移（副本/Patroni/托管服务）与备份恢复是两件事：副本不是备份，不能防误删/逻辑损坏/PITR 误操作。
 - 逻辑备份（适合中小规模/跨版本迁移/单库恢复）：
-  - `pg_dump` 以一致快照导出且不阻塞常规读写；用 custom/directory 归档格式便于 `pg_restore` 选择/并行恢复：
+  - `pg_dump` 以一致快照导出且不阻塞常规读写；用 custom/directory 归档格式便于 `pg_restore` 选择/并行恢复。**不得把 DSN/口令放入命令行参数**；使用 0600 只读挂载的 libpq service file（`PGSERVICEFILE`，含 host/port/dbname/user 等非秘密参数或由 `PGSERVICE` 选择）与 0600 `.pgpass`（`PGPASSFILE`，或受控文件/净化环境变量），命令行只保留非秘密 service 名：
     ```bash
-    pg_dump -Fc --no-owner -d "$CONTAINIX_DATABASE_URL" -f containix-$(date -u +%Y%m%dT%H%M%SZ).dump
-    pg_dumpall --globals-only -U postgres -f containix-globals.sql
+    export PGSERVICEFILE=/run/secrets/containix-pg_service.conf  # 0600，含 service containix
+    export PGPASSFILE=/run/secrets/containix-pgpass              # 0600；或 passfile=... 于 service 文件
+    export PGSERVICE=containix
+    pg_dump -Fc --no-owner -f "containix-$(date -u +%Y%m%dT%H%M%SZ).dump"
+    pg_dumpall --globals-only -f "containix-globals-$(date -u +%Y%m%dT%H%M%SZ).sql"
     ```
-  - 恢复：停服务/摘流（维护窗口，应用不写入），确认目标库为空或按维护流程清理；先恢复角色/全局对象（如需要），再 `pg_restore --clean --if-exists --no-owner -d <target-db> containix.dump`；校验 schema 与 `schema_meta`，启动应用验证 `/ready`。
-  - 备份工具版本使用 PostgreSQL 18 或更高版本客户端（与服务器主版本匹配；`pg_dump` 不保证旧版本客户端支持新服务器）。恢复前验证备份可读（`pg_restore --list`）并定期演练。
+  - 恢复：停服务/摘流（维护窗口，应用不写入），确认目标库为空或按维护流程清理；使用指向恢复目标的独立 service 条目（0600，`PGSERVICEFILE`/`PGPASSFILE`，`export PGSERVICE=containix_restore`，命令行不传 DSN/密码）先恢复角色/全局对象（如需要），再执行 `pg_restore --clean --if-exists --no-owner containix-<ts>.dump`；校验 schema 与 `schema_meta`，启动应用验证 `/ready`。
+  - 备份工具版本：客户端主版本**不得低于**服务器主版本；`pg_dump` 不能转储更高主版本的服务器（建议使用与服务器同主版本或更高版本的客户端，例如基线 PostgreSQL 18）。恢复前验证备份可读（`pg_restore --list`）并定期演练。
 - 物理备份与 PITR（推荐生产 HA/大库）：使用 `pg_basebackup`（或托管 PG 的自动备份/时间点恢复）获取基础备份并持续归档 WAL（`archive_mode=on`、`archive_command`/`archive_library` 或流式归档到对象存储）；按官方 Continuous Archiving / PITR 流程恢复到目标时间点。要求应用停止写入（或恢复到隔离实例）后再切流，避免数据回退与副本混用。RPO 由 WAL 归档延迟决定，可近似 0（秒–分钟级）；RTO 由实例/卷恢复与 WAL 回放时间决定。
 - 恢复后必须校验：应用 `/ready` 200、`schema_meta` 存在且为单初始 schema 预期、登录/加密列（依赖密钥环恢复）、`STORAGE_DIR` 文件引用可读、审计链/锚点可验证（若启用）；v1.0.0 前数据库兼容不承诺，恢复备份必须与对应应用版本/密钥环配套（#155/#160–#162 后续完善迁移与升级说明）。
 
 ### 7.4 共享存储与密钥环备份
 
-- `STORAGE_DIR` 备份策略：与数据库快照成对；HA 多副本共享卷只需备份一份（从任一挂载点或卷快照/快照一致性组），但必须与数据库时间点对应。建议先数据库快照（时间 T），再存储快照/拷贝（T+Δ）：因为文件写入顺序是同目录临时文件→fsync→rename→数据库提交引用，T 时刻已提交引用的文件必然在 T 之前已落盘，T+Δ 快照包含它们；T 之后提交的孤儿文件多余但无害。若反序（先存储后数据库）可能数据库快照引用尚未进入存储快照的文件，导致恢复后 404。若使用卷级一致性快照/双写暂停，可成对原子快照；需在运维演练中验证。
+- `STORAGE_DIR` 备份策略：必须与数据库快照成对且保证一致；HA 多副本共享卷只需备份一份（从任一挂载点或卷快照/一致性组），但与数据库快照的时间点必须一致。**仅先取数据库快照（时间 T）再拷贝存储（T+Δ）不能保证无缺失引用**：它只覆盖“文件先写后提交数据库引用”的创建竞态（T 后新增的孤儿文件无害），不覆盖删除、覆盖或孤儿 GC——T 之后删除/覆盖/GC 可使 T 时刻数据库快照引用的文件在 T+Δ 快照中缺失。必须至少满足下列方式之一：
+  1. **静默窗口**：在暂停应用写入、覆盖、删除及孤儿 GC 的维护窗口内完成数据库与 `STORAGE_DIR` 的成对快照（停服或显式只读/维护模式）；
+  2. **不可变/版本化存储**：对象键写入后永不被覆盖/原地修改，删除仅通过版本化/标记，且 GC 物理删除保留窗口严格大于最大备份时间差 Δ 与恢复目标窗口（例如保留 ≥ 备份周期 + 演练恢复窗口），并记录每对快照时间戳；
+  3. **卷级一致性快照/双写暂停**：数据库卷与共享存储卷纳入同一快照一致性组，或双写暂停覆盖两者，得到原子成对快照。
+  无论采用哪种方式，备份流程都必须记录数据库快照时间、存储快照时间/版本与校验和，并在恢复演练中验证无缺失引用。
 - 恢复 `STORAGE_DIR` 与数据库快照必须来自同一对备份批次；恢复后应用 `/ready` 写探测与公开品牌/头像读取应正常；缺失文件返回稳定 404/错误，不泄露路径（#122）。跨副本共享性无法进程内验证（ADR 0014）；备份/恢复时确认挂载所有副本可见的共享卷并检查一致。
 - 密钥环备份：
   - 单独备份 `CONTAINIX_KEYRING_FILE`（加密、离线/受控保管、访问审计），**不要**与数据库/存储备份放在同一可访问介质；保留所有历史 key_id 与密钥以支持轮换后解密/验签；记录备份版本/创建时间/校验和。
@@ -529,7 +558,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 | PostgreSQL 逻辑备份 | 每日 `pg_dump -Fc` + `pg_dumpall --globals-only` 定时；共享存储同步 | ≤24h（按备份间隔） | ≤1h | 适合小/中库；不能恢复到任意时间点。 |
 | PostgreSQL 物理 + PITR | `pg_basebackup` 定期 + WAL 连续归档/流式归档（或托管 PITR） | 秒–分钟级（近 0，随归档延迟） | ≤30m | 需验证归档与恢复演练；HA 副本不等于备份。 |
 
-恢复演练最低断言：备份文件可读/校验和通过；SQLite `PRAGMA integrity_check=ok` 或 PostgreSQL `pg_restore --list`/PITR 成功；密钥环可解密测试列；`/ready` 200 且 `/health` 200；`STORAGE_DIR` 配对文件可读；登录/关键 API 冒烟；记录演练日期、RPO/RTO 实测结果与问题。备份失败/过期/DB 陈旧应配置监控告警（指标/日志/平台备份监控），不得仅静默失败。
+恢复演练最低断言：备份文件可读/校验和通过；SQLite `PRAGMA integrity_check=ok` 或 PostgreSQL `pg_restore --list`/PITR 成功；密钥环可解密测试列；`/ready` 200 且 `/health` 200；`STORAGE_DIR` 与数据库快照成对恢复且**恢复后无缺失引用**（数据库引用的对象键全部存在并可读，公开品牌/头像读取与 `/ready` 写探测通过）；登录/关键 API 冒烟；记录演练日期、RPO/RTO 实测结果与问题。备份失败/过期/DB 陈旧应配置监控告警（指标/日志/平台备份监控），不得仅静默失败。
 
 ### 7.6 运维 Runbook 要点（#155 扩展为完整手册）
 
@@ -581,16 +610,17 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 
 ## 9. 可执行基线与下游验收落点
 
-- 本 issue 提供 `internal/opsbaseline`（纯 Go 标准库，无外部依赖），测试随 `mise run test`/`mise run verify` 运行，固定：默认监听地址/端口、运行与日志/指标/TLS 默认值、健康/就绪/指标/pprof 端点表（匿名 vs Bearer 令牌保护、pprof 默认关闭、探针/指标/pprof 限流豁免）、服务端配置变量名集合与 `CONTAINIX_` 前缀/唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定版本与默认工具超时/`SCAN_BACKEND=none`。该包不实现配置加载、路由、指标采集、CLI 调用或镜像构建，不替代 #38/#42/#153 等实现。
+- 本 issue 提供 `internal/opsbaseline`（纯 Go 标准库，无外部依赖），测试随 `mise run test`/`mise run verify` 运行，固定：默认监听地址/端口、运行与日志/指标/TLS 默认值（`DefaultTLSEnabled=false`）、默认路径（`.tmp/data`、`<DATA_DIR>/storage`、`<DATA_DIR>/trivy-cache`）、健康/就绪/指标/pprof 端点表及固定 `probe.*` `id`/`operation_id`、`/metrics` 的 `RequiresConfiguredToken`/令牌变量语义、pprof 默认关闭与 `/debug/pprof/` 唯一前缀例外、服务端配置变量名集合（含四个 `_FILE` 秘密变体）与 `CONTAINIX_` 前缀/唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定版本与默认工具超时/`SCAN_BACKEND=none`。该包不实现配置加载、路由、指标采集、CLI 调用或镜像构建，不替代 #38/#42/#43/#153 等实现。
 - 下游验收映射（必须分别转化为对应测试并纳入 `mise run verify`/CI，不得以本文档存在视为通过）：
 
 | 承接 | 最低必测断言/落点 |
 | --- | --- |
-| #38 配置与组合根 | 环境变量/`_FILE` 互斥与裁剪、类型/枚举/时长/URL/CIDR 校验、SQLite×角色/HA/内部变量 fail-closed、HA 缺令牌/`INTERNAL_URL`/共享路径 fail-closed、非法配置非零退出不监听、秘密不出错、`ROLE` 启动行为；`internal/config` 表驱动测试。 |
-| #42 可观测性与中间件 | 请求 ID 生成/覆盖/透传、slog JSON 字段与脱敏字段表、采样仅限成功访问、`/metrics` 文本格式/令牌保护/未配置 404/限流豁免/低基数标签、`/health` 无依赖、`/ready` 依赖+5s 缓存+503 不泄露、pprof 默认 404/令牌保护/显式注册非 DefaultServeMux、安全头/CSP/HSTS；`internal/httpx`、`internal/observability` 等测试。 |
+| #38 配置与组合根 | 环境变量/四个 `_FILE` 变体互斥与裁剪、类型/枚举/时长/URL/CIDR 校验（`INTERNAL_URL` 单末尾 `/` 归一化）、SQLite×角色/HA/内部变量 fail-closed、`ROLE=api/worker` + `HA_ENABLED=false` 单 api+单 worker 语义与多副本 `HA_ENABLED=true` 缺失令牌/`INTERNAL_URL` fail-closed、HA 共享路径/密钥环校验、非法配置非零退出不监听、秘密不出错、`ROLE` 启动行为；`internal/config` 表驱动测试。 |
+| #42 可观测性与中间件 | 请求 ID 生成/覆盖/透传、slog JSON 字段与脱敏字段表、采样仅限成功访问、`/metrics` `ops_token`/文本格式/令牌保护/未配置 404/纯文本 401 例外/限流豁免/低基数标签、`/health` 无依赖、`/ready` 依赖+5s 缓存+503 不泄露、pprof 默认 404/令牌保护/显式注册非 `DefaultServeMux`/`/debug/pprof/` 前缀与固定命名 profile、探针固定 `RouteMeta` 注册与安全头/CSP/HSTS；`internal/httpx`、`internal/observability` 等测试。 |
+| #43 路由注册表 | `RouteMeta` 新增 `ops_token` 枚举、`operation_id` 对 probe 必填、固定 `probe.*` id/operation_id、`/debug/pprof/` 唯一前缀例外与命名 profile 单段校验、非法/未登记路径拒绝、探针不进入公开 OpenAPI 与 `/access-surface`；`internal/httpx` 测试。 |
 | #122 存储探测 | HA 默认/相对路径 fail-closed、`/ready` 写探测超时/失败 503/不泄露路径、共享路径判定；`internal/storage`/`internal/config`。 |
-| #103/#104 扫描适配 | `SCAN_BACKEND=none` 默认、Trivy 版本/DB 元数据探测、`--exit-code 0` 解析与失败不产出零漏洞、JSON SchemaVersion/字段解析、离线 flags 无网络、缺失/过期 DB 标记、缓存不可共享、超时/进程组清理、假二进制测试；`internal/scan` 等。 |
-| #117/#118 Helm 后端 | 版本探测、固定子命令/参数数组/净化环境/临时 kubeconfig 0600、`--timeout`/进程组终止、非零退出不重试、写后重读 release secret 校验、Agent 缺 `tcp` `503 HELM_AGENT_MODE_UNSUPPORTED`、模块关闭不探测不调用；`internal/helm` + 假 Helm 二进制/假 apiserver 集成。 |
+| #103/#104 扫描适配 | `SCAN_BACKEND=none` 默认、Trivy `version -f json --config=""` 私有工作目录/净化环境/不触发 update-check 探测、版本/DB 元数据探测、`--exit-code 0` 解析与失败不产出零漏洞、JSON SchemaVersion/字段解析、离线 flags 无网络、缺失/过期 DB 标记、缓存不可共享、超时/进程组清理、假二进制测试；`internal/scan` 等。 |
+| #117/#118 Helm 后端 | 版本探测、release Secret base64 解码+gzip 解压+JSON 解析校验、固定子命令/参数数组/净化环境/临时 kubeconfig 0600、`--timeout`/进程组终止、非零退出不重试、写后重读 release secret 校验、Agent 缺 `tcp` `503 HELM_AGENT_MODE_UNSUPPORTED`、模块关闭不探测不调用；`internal/helm` + 假 Helm 二进制/假 apiserver 集成。 |
 | #153 镜像最终化 | 多阶段、`CGO_ENABLED=0` 静态、distroless/非 root 65532、只读根与可写白名单、无 Node/nginx/shell、内置锁定 Helm/Trivy 且校验和/许可证齐全、健康检查可运行；镜像构建/检查测试。 |
 | #154 部署资产 | Helm Chart/K8s manifest/Compose 配置探针端口与参数、securityContext、只读根与卷挂载、worker 运维端口、Agent DaemonSet/Chart；Chart 渲染/策略测试。 |
 | #156 发布流水线 | 多架构、不可变 tag+digest、校验和、SBOM、签名/来源证明、Release notes 记录版本；Release 校验脚本/测试。 |
@@ -612,7 +642,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
   7. SBOM 格式/签名工具/来源证明实现与镜像仓库布局（#156 选型并记录）；PostgreSQL 除 18.x 外的支持矩阵。
 - **已知风险**：
   - SQLite 无 HA；WAL 不支持网络文件系统，单机故障恢复依赖备份且需要停服；在线备份需要额外 `sqlite3` 维护工具/空间；恢复时混用旧 WAL 会损坏。
-  - Shared `STORAGE_DIR` 共享性无法进程内证明，写探测只验证本地可写；挂错卷导致跨副本 404/数据分叉。
+  - Shared `STORAGE_DIR` 共享性无法进程内证明，写探测只验证本地可写；挂错卷导致跨副本 404/数据分叉。成对备份若只依赖“先数据库后存储”会在删除/覆盖/GC 时导致恢复后引用缺失；必须按 §7.4 静默窗口、版本化保留窗口或卷级一致性快照执行并列入恢复演练。
   - `CONTAINIX_TRUSTED_PROXIES` 或入口配置错误会破坏 Origin/CSRF/HSTS/限流键，或允许伪造客户端 IP；必须限制应用端口仅反代可达并在边缘剥离转发头。
   - HSTS `includeSubDomains` 对共享父域可能有副作用（本基线沿用安全基线，默认不 preload）；证书轮换/过期会导致全站不可用。
   - 密钥环丢失导致加密列不可恢复/审计锚点不可验证；密钥环与备份同处存放会放大泄露风险。
@@ -625,7 +655,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 
 以下官方文档/发布与源码于 2026-12-25 查阅/核对；版本升级须重新核对并记录。
 
-- Helm `v4.3.3`（2026-12-06 发布）：https://github.com/helm/helm/releases/tag/v4.3.3 · 文档 https://helm.sh/docs/helm/helm/ 、 https://helm.sh/docs/helm/helm_version 、 https://helm.sh/docs/helm/helm_upgrade 、 https://helm.sh/docs/helm/helm_rollback 、 https://helm.sh/docs/helm/helm_uninstall ；退出/入口实现 `cmd/helm/helm.go`（`CommandError` 退出码，其余 `os.Exit(1)`）https://github.com/helm/helm/blob/v4.3.3/cmd/helm/helm.go ；版本输出 `pkg/cmd/version.go` https://github.com/helm/helm/blob/v4.3.3/pkg/cmd/version.go ；许可证 Apache-2.0。
+- Helm `v4.3.3`（2026-12-06 发布）：https://github.com/helm/helm/releases/tag/v4.3.3 · 文档 https://helm.sh/docs/helm/helm/ 、 https://helm.sh/docs/helm/helm_version 、 https://helm.sh/docs/helm/helm_upgrade 、 https://helm.sh/docs/helm/helm_rollback 、 https://helm.sh/docs/helm/helm_uninstall ；退出/入口实现 `cmd/helm/helm.go`（`CommandError` 退出码，其余 `os.Exit(1)`）https://github.com/helm/helm/blob/v4.3.3/cmd/helm/helm.go ；版本输出 `pkg/cmd/version.go` https://github.com/helm/helm/blob/v4.3.3/pkg/cmd/version.go ；release Secret 编码 `pkg/storage/driver/util.go`/`secrets.go`（base64(gzip(JSON))）https://github.com/helm/helm/blob/v4.3.3/pkg/storage/driver/util.go ；许可证 Apache-2.0。
 - Trivy `v0.77.0`（2026-12-01 发布）：https://github.com/aquasecurity/trivy/releases/tag/v0.77.0 · 文档 https://github.com/aquasecurity/trivy/tree/v0.77.0/docs/guide （CLI 选项 `.../references/configuration/cli/trivy_image.md`、`trivy_version.md`；离线/数据库/缓存 `.../advanced/air-gap.md`、`.../configuration/db.md`、`.../configuration/cache.md`；报告 `.../configuration/reporting.md`）· 源码/行为 https://github.com/aquasecurity/trivy/blob/v0.77.0/cmd/trivy/main.go 、 `pkg/commands/operation/operation.go`（`Exit`：`ExitCode != 0 && failedResults` 返回指定码，`ExitOnEOL` 类似）、`pkg/commands/artifact/run.go`、`pkg/types/report.go`、`pkg/types/version.go`、`pkg/commands/app.go`（`version -f json`）；`--exit-code 0` 使漏洞发现不改退出码，致命错误退出 1；离线标志 `--offline-scan`/`--skip-db-update`/`--skip-check-update`/`--skip-java-db-update`；遥测/版本检查 `--disable-telemetry`/`--skip-version-check`；本地缓存 BoltDB 单进程锁（官方 cache 文档）；许可证 Apache-2.0。
 - 官方 Linux 发布二进制静态链接检查：2026-12-25 下载 Helm `helm-v4.3.3-linux-amd64.tar.gz` 与 Trivy `trivy_0.77.0_Linux-64bit.tar.gz`，`file` 报告 `statically linked`（仅核对构建约束，不改变发布/镜像实现边界）。
 - Kubernetes 探针（2026-12-25 查阅）：https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/ （`httpGet` 2xx/3xx 成功；默认 `periodSeconds` 10s、`timeoutSeconds` 1s、`successThreshold` 1、`failureThreshold` 3、`initialDelaySeconds` 0） · https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/ 。
@@ -633,6 +663,6 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 - Go 1.27.5 标准库文档/源码（2026-12-25 本机 `go doc` 核对）：`net/http/pprof`（GET 路径、各 Handler、包副作用注册 DefaultServeMux 的风险与显式注册方式）、`crypto/tls`（`Config.MinVersion` 默认 1.2、最大 1.3、TLS 1.3 密码套件不可配置）、`log/slog`（`NewJSONHandler`）；https://pkg.go.dev/net/http/pprof · https://pkg.go.dev/crypto/tls · https://pkg.go.dev/log/slog 。
 - HTTP/代理/安全：RFC 7239 Forwarded（`for`/`proto`/`host`、列表顺序与追加/移除规则）https://www.rfc-editor.org/rfc/rfc7239.html · RFC 6797 HSTS https://www.rfc-editor.org/rfc/rfc6797.html · RFC 8446 TLS 1.3 https://www.rfc-editor.org/rfc/rfc8446.html · WHATWG HTML SSE `Last-Event-ID`/`retry` https://html.spec.whatwg.org/multipage/server-sent-events.html · RFC 9110 HTTP https://www.rfc-editor.org/rfc/rfc9110.html ；X-Forwarded-* 为事实标准，受信解析约定见本文与 MDN https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For 。
 - SQLite（2026-12-25 查阅）：WAL 与网络文件系统/同主机共享内存限制 https://www.sqlite.org/wal.html · 在线备份 API（增量备份、并发写时重试、锁行为）https://www.sqlite.org/backup.html · `VACUUM INTO`（事务性紧凑副本、目标必须不存在/非活动事务）https://www.sqlite.org/lang_vacuum.html · PRAGMA https://www.sqlite.org/pragma.html 。
-- PostgreSQL 18 文档（2026-12-25 查阅）：`pg_dump` 一致快照/`-Fc`/并行/压缩 https://www.postgresql.org/docs/18/app-pgdump.html · `pg_dumpall --globals-only` https://www.postgresql.org/docs/18/app-pg-dumpall.html · `pg_restore` https://www.postgresql.org/docs/18/app-pgrestore.html · `pg_basebackup`/WAL 方法 https://www.postgresql.org/docs/18/app-pgbasebackup.html · 连续归档与 PITR https://www.postgresql.org/docs/18/continuous-archiving.html 。
+- PostgreSQL 18 文档（2026-12-25 查阅）：`pg_dump` 一致快照/`-Fc`/并行/压缩 https://www.postgresql.org/docs/18/app-pgdump.html · `pg_dumpall --globals-only` https://www.postgresql.org/docs/18/app-pg-dumpall.html · `pg_restore` https://www.postgresql.org/docs/18/app-pgrestore.html · `pg_basebackup`/WAL 方法 https://www.postgresql.org/docs/18/app-pgbasebackup.html · 连续归档与 PITR https://www.postgresql.org/docs/18/continuous-archiving.html · libpq service 文件 https://www.postgresql.org/docs/18/libpq-pgservice.html · `.pgpass`/`PGPASSFILE` 权限 https://www.postgresql.org/docs/18/libpq-pgpass.html 。
 - Docker/镜像（2026-12-25 查阅）：多阶段构建 https://docs.docker.com/build/building/multi-stage/ · Dockerfile 参考（USER/HEALTHCHECK/COPY `--chown`/构建秘密）https://docs.docker.com/reference/dockerfile/ · Docker Engine 安全（非 root/最小能力）https://docs.docker.com/engine/security/ · Distroless `static`/`nonroot`、无 shell/包管理器 https://github.com/GoogleContainerTools/distroless 。
 - 项目内规范与决策：[非功能能力决策表](./non-functional-decisions.md) 与 ADR 0006–0015、[认证、授权与安全基线](./security-baseline.md) 与 ADR 0016–0018、[API 契约规格](./api-contract.md) 与 ADR 0019、[Web UI 工程规范](./web-ui-conventions.md) 与 ADR 0020、[Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 与 ADR 0021/0022、[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)、[数据模型](../data-model.md)、[部署](../deployment.md)、[运维](../operations.md)。

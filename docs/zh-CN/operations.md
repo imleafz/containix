@@ -8,27 +8,27 @@
 
 - `/health`：匿名 `GET` 存活检查，仅确认进程 HTTP 服务可响应，不检查数据库/`STORAGE_DIR`/leader/外部工具，成功 `200 ok\n`。K8s `livenessProbe`/`startupProbe` 使用 `/health`。
 - `/ready`：匿名 `GET` 就绪检查，检查真实依赖——数据库连通（建议超时 ≤2s）与 `STORAGE_DIR` 写探测（写唯一临时文件→fsync→读回校验→删除，超时 2s，结果缓存 5s），并在排空/启动未完成时返回 503；失败返回 `503 not ready\n` 且不泄露内部路径、SQL 或主机名。`worker` 在 `CONTAINIX_WORKER_ADDR`（默认 `:8091`）提供相同探针。就绪失败只摘流不重启容器；leader 租约丢失不使 `/ready` 失败，但应告警。
-- `/metrics`：Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`），受保护：仅当 `CONTAINIX_METRICS_ENABLED=true` 且配置 ≥32 字节 `CONTAINIX_METRICS_TOKEN`（或 `_FILE`）时提供，要求 `Authorization: Bearer <token>`（常量时间比较）；未配置/禁用返回 404，令牌错误返回 401。应用只导本副本本地指标，低基数固定标签（禁止 IP/用户/请求 ID/原始路径进标签），使用 histogram 而非 summary，抓取不执行阻塞数据库查询。指标前缀 `containix_`，最低基线清单见基线规格 §4.3。
-- `/debug/pprof/*`：默认关闭返回 404；启用（`CONTAINIX_PPROF_ENABLED=true`）必须配置 ≥32 字节 `CONTAINIX_PPROF_TOKEN`（缺失启动失败），仅 `GET` + Bearer 认证，仅在运维面暴露，禁止空导入挂到 `DefaultServeMux`；仅在受控内网/NetworkPolicy 下临时启用。
+- `/metrics`：Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`），RouteMeta `auth=ops_token`（`probe.metrics.get`/`getMetrics`），受保护：仅当 `CONTAINIX_METRICS_ENABLED=true` 且配置 ≥32 字节 `CONTAINIX_METRICS_TOKEN`（或 `_FILE`）时提供，要求 `Authorization: Bearer <token>`（常量时间比较）；未配置/禁用返回 404，令牌缺失/错误返回纯文本 401 + `WWW-Authenticate: Bearer realm="containix"`（API JSON 外壳显式例外，仍带 `X-Request-Id`/安全头/`no-store`）。应用只导本副本本地指标，低基数固定标签（禁止 IP/用户/请求 ID/原始路径进标签），使用 histogram 而非 summary，抓取不执行阻塞数据库查询。指标前缀 `containix_`，最低基线清单见基线规格 §4.3。
+- `/debug/pprof/*`：默认关闭返回 404；启用（`CONTAINIX_PPROF_ENABLED=true`）必须配置 ≥32 字节 `CONTAINIX_PPROF_TOKEN`（缺失启动失败），仅 `GET` + Bearer 认证（`auth=ops_token`，固定 `probe.pprof.*` id/operation_id；`/debug/pprof/` 为唯一前缀例外，覆盖索引与固定命名 profile），缺失/错误令牌纯文本 401 + `WWW-Authenticate`（不套 JSON 外壳），仅在运维面暴露，禁止空导入挂到 `DefaultServeMux`；仅在受控内网/NetworkPolicy 下临时启用。
 - 日志为 stdout `slog` JSON，带 `request_id`（服务端生成 UUIDv7，外部传入被忽略并覆盖）、`service`/`version`/`role` 与请求字段；仅常规成功访问 INFO 可采样（`CONTAINIX_LOG_REQUEST_SAMPLE_RATE`），WARN/ERROR/4xx/5xx/安全失败/审计永不采样；敏感值强制打码，不记请求响应体、认证/Cookie/内部令牌头、原始查询串、堆栈、SQL、宿主绝对路径。审计日志（`audit_logs` + 锚点，fail-closed）与运维日志/指标职责分离；限流拒绝只写聚合日志/指标，不写审计。
 - 所有端点（含错误/探针/指标/pprof/流）带安全头与 `Cache-Control: no-store`，无 CORS 允许头；仅有效 HTTPS 请求带 HSTS `max-age=31536000; includeSubDomains`（默认不 preload）。SSE/WS 每 15s 心跳、最迟 30s 按数据库事实重校验权限，失效先发 `reset` 或以 `4401/4403/4408` 关闭。
 
 ## TLS、可信代理与反向代理
 
 - TLS 由内置 TLS（`CONTAINIX_TLS_ENABLED=true` + 证书/私钥文件，主监听与 worker 运维监听均启用，最低 TLS 1.2、可设 1.3）或受信反代终止；应用不提供公网明文端口，HTTP→HTTPS 跳转由反代负责。
-- 仅当直连 peer 属于 `CONTAINIX_TRUSTED_PROXIES` 时解析 `Forwarded`（优先）或 `X-Forwarded-For/Proto/Host`，忽略 `X-Real-IP`/`X-Forwarded-Port`；客户端 IP 从右到左跳过受信 CIDR，格式错误/冲突回退直连 peer/本地 scheme/Host（fail-closed）。入口必须在边缘剥离/覆盖客户端转发头并阻断公网访问 `/internal/*`、`/metrics`、`/debug/pprof/*`；反代必须支持 WebSocket Upgrade、透传 `Authorization`/`Sec-WebSocket-Protocol`、关闭缓冲、空闲 ≥60s 且不限总时长。生产/HA 设置 `CONTAINIX_PUBLIC_ORIGIN` 与反代 CIDR，否则 Origin/CSRF/HSTS/限流会不可靠或拒绝。
+- 仅当直连 peer 属于 `CONTAINIX_TRUSTED_PROXIES` 时解析 `Forwarded`（优先）或 `X-Forwarded-For/Proto/Host`，忽略 `X-Real-IP`/`X-Forwarded-Port`；客户端 IP 从右到左跳过受信 CIDR，格式错误/冲突回退直连 peer/本地 scheme/Host（fail-closed）。入口必须在边缘剥离/覆盖客户端转发头并阻断公网访问 `/internal/*`、`/metrics`、`/debug/pprof/*`；反代必须支持 WebSocket Upgrade、透传 `Authorization`/`Sec-WebSocket-Protocol`、关闭缓冲、空闲 ≥60s 且不限总时长。生产/HA 设置 `CONTAINIX_PUBLIC_ORIGIN` 与反代 CIDR：`PUBLIC_ORIGIN` 仅解决 Origin/Referer 期望源，不改变有效 scheme；HSTS/Secure Cookie 依赖内置 TLS 或受信代理 `proto=https`，否则不启用或不可靠。
 - 反代与 Agent 隧道契约见 [ADR 0021](./adr/0021-agent-tunnel-protocol-v1.md)；证书/私钥仅只读挂载，轮换后滚动重启。
 
 ## 存储与备份
 
 - `DATA_DIR` 必须本地文件系统；SQLite WAL 不支持网络文件系统，禁止多进程共享同一数据目录（`containix.lock` fail-closed）。默认 `STORAGE_DIR=<DATA_DIR>/storage`；多副本必须显式绝对路径且不得与默认同路径，并挂载所有副本可见共享卷（如 NFS/PVC RWX）；进程内只能做写探测，无法验证共享性，依赖部署规范、存储告警与恢复演练。
 - SQLite 形态：
-  - 在线备份（推荐，无需停服）：在可访问本地 `DATA_DIR` 且安装 `sqlite3` 的维护容器执行 `sqlite3 /data/containix.db ".backup '/backup/containix-<ts>.db'"`（或 `VACUUM INTO`），校验 `PRAGMA integrity_check` 为 `ok`、计算 SHA-256，再按成对顺序备份 `STORAGE_DIR`（**先数据库快照，后存储快照**，避免引用缺失）。
+  - 在线备份（推荐，无需停服）：在可访问本地 `DATA_DIR` 且安装 `sqlite3` 的维护容器执行 `sqlite3 /data/containix.db ".backup '/backup/containix-<ts>.db'"`（或 `VACUUM INTO`），校验 `PRAGMA integrity_check` 为 `ok`、计算 SHA-256；`STORAGE_DIR` 必须与数据库快照成对一致备份（静默暂停写入/删除/GC 的窗口内成对快照，或不可变/版本化存储且删除/GC 保留窗口大于备份时间差 Δ，或卷级一致性快照/双写暂停）。**仅先数据库后存储不能防止删除/覆盖/GC 导致恢复引用缺失。**
   - 冷备份：SIGTERM 优雅停机确认退出后复制整个 `DATA_DIR`（含 `-wal`/`-shm`）与 `STORAGE_DIR`；不能只复制运行中的 `.db` 文件。
   - 恢复：停服并确认无进程占用；在线单文件快照恢复必须删除旧 `containix.db-wal`/`-shm` 后再替换 `containix.db`；整目录冷备份整目录替换；先恢复 `STORAGE_DIR` 再启动；`PRAGMA integrity_check` 通过且 `/health`、`/ready`（写探测）、登录/加密列解密正常。
-- PostgreSQL 形态：应用不自动备份。使用原生逻辑备份（`pg_dump -Fc` + `pg_dumpall --globals-only`，`pg_restore` 恢复）或物理备份+WAL 归档/PITR（`pg_basebackup` + 持续归档，验证基线 PostgreSQL 18）；HA 副本不是备份。恢复时停写入/维护窗口，校验 `schema_meta`、`/ready`、密钥环与共享存储。
+- PostgreSQL 形态：应用不自动备份。使用原生逻辑备份（`pg_dump -Fc` + `pg_dumpall --globals-only`，`pg_restore` 恢复）或物理备份+WAL 归档/PITR（`pg_basebackup` + 持续归档，验证基线 PostgreSQL 18）；客户端主版本不得低于服务器（`pg_dump` 不能转储更高主版本服务器）；备份/恢复**不得把 DSN/口令放入命令行参数**，使用 0600 libpq service file（`PGSERVICEFILE`/`PGSERVICE`）与 `.pgpass`（`PGPASSFILE`）或受控文件/净化环境变量，命令行只出现非秘密 service 名；HA 副本不是备份。恢复时停写入/维护窗口，校验 `schema_meta`、`/ready`、密钥环与共享存储，并验证数据库引用的 `STORAGE_DIR` 对象键无缺失。
 - 密钥环 `CONTAINIX_KEYRING_FILE`：必须单独加密离线备份并保留所有历史 `key_id`，不与数据库/存储备份混放；丢失将导致加密列（TOTP、kubeconfig、入网/仓库/通知/转发凭据等）永久不可解密与审计锚点不可验证。轮换时保留旧密钥并再次备份完整密钥环。
-- 参考 RPO/RTO（运维目标非应用保证）：SQLite ≤1h/≤30m（异地 ≤24h）；PostgreSQL 逻辑 ≤24h/≤1h；物理+PITR 秒–分钟/≤30m。定期恢复演练并监控备份成功率/新鲜度、Trivy DB 新鲜度、存储容量与写探测；详见基线规格 §7。
+- 参考 RPO/RTO（运维目标非应用保证）：SQLite ≤1h/≤30m（异地 ≤24h）；PostgreSQL 逻辑 ≤24h/≤1h；物理+PITR 秒–分钟/≤30m。恢复演练必须验证成对恢复后的 `STORAGE_DIR` 无缺失引用（数据库引用文件全部存在/可读、`/ready` 写探测与公开读取正常）；定期监控备份成功率/新鲜度、Trivy DB 新鲜度、存储容量与写探测；详见基线规格 §7。
 
 ## 租约、排空与故障转移
 

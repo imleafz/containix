@@ -33,7 +33,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 | `CONTAINIX_DATA_DIR` | `.tmp/data` (production recommends `/data`) | Local data directory: SQLite DB/WAL/lock files and local temp files; network filesystems are forbidden in SQLite mode |
 | `CONTAINIX_STORAGE_DIR` | `<DATA_DIR>/storage` | Shared file root; with an HA signal it must be explicitly set to an absolute path not equal to the default `<DATA_DIR>/storage` |
 | `CONTAINIX_HA_ENABLED` | `false` | Explicit multi-process/multi-replica declaration; combining it with SQLite fails closed at startup |
-| `CONTAINIX_INTERNAL_URL` | empty | Peer-reachable base URL (`http(s)://host:port`) of this replica; non-empty is an HA signal; required when `HA_ENABLED=true` and the role is `api`/`all` |
+| `CONTAINIX_INTERNAL_URL` | empty | Peer-reachable base URL (`http(s)://host:port`, a single trailing `/` accepted and normalized away) of this replica; non-empty is an HA signal; required when `HA_ENABLED=true` and the role is `api`/`all` |
 | `CONTAINIX_INTERNAL_TOKEN` | empty | Internal service token (at least 32 random bytes); non-empty is an HA signal; required when HA or internal forwarding is enabled; when empty `/internal/*` returns 404 |
 | `CONTAINIX_SHUTDOWN_TIMEOUT` | `30s` | Graceful drain deadline for HTTP requests, worker tasks and streaming connections |
 | `CONTAINIX_EVENT_RETENTION` | `24h` | Event outbox retention window; allowed range 1h..7d; invalid values fail closed at startup |
@@ -50,7 +50,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 | Audit sealing | Every `5 minutes` or `100 rows` per chain, whichever first | Seal before stepping down on shutdown; signing key at least 32 bytes; disabled when unset |
 | Default rate-limit tiers | Auth IP `20/min` burst `20`; auth account `10/min` burst `10`; API default `300/min` burst `60`; `POST /api/v1/utils/git-test` `10/min` burst `10` | Drafted by #32 (pending review) and kept unchanged, adding two-phase order, the auth endpoint set and key dimensions (see [Security Baseline](./security-baseline.md) Section 9); scope, exemptions, local scope and failure semantics must not change; changes must update the Security Baseline, this document and ADR 0012 |
 
-**HA / multi-process signal** definition: `CONTAINIX_HA_ENABLED=true`, or non-empty `CONTAINIX_INTERNAL_URL`, or non-empty `CONTAINIX_INTERNAL_TOKEN`, or `CONTAINIX_ROLE` being `api`/`worker` (split processes). Any true condition triggers the fail-closed checks in ADR 0006/0008/0014.
+**HA / multi-process signal** definition: `CONTAINIX_HA_ENABLED=true`, or non-empty `CONTAINIX_INTERNAL_URL`, or non-empty `CONTAINIX_INTERNAL_TOKEN`, or `CONTAINIX_ROLE` being `api`/`worker` (split processes). Any true condition triggers the fail-closed checks in ADR 0006/0008/0014. Sole single-replica role-split exception: with `ROLE=api`/`worker`, `HA_ENABLED=false` and both `INTERNAL_URL`/`INTERNAL_TOKEN` empty, one `api` + one `worker` may start (still requiring PostgreSQL, an explicit non-default absolute `STORAGE_DIR` and a keyring; `/internal/*` returns 404 with no internal forwarding); multi-replica requires `HA_ENABLED=true`; see Deployment Baseline §2.1/§3.3.
 
 ## 3. Executable Specifications by Domain
 

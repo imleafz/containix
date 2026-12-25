@@ -33,7 +33,7 @@
 | `CONTAINIX_DATA_DIR` | `.tmp/data`（生产建议 `/data`） | 本地数据目录：SQLite 数据库/WAL/锁文件与本地临时文件；SQLite 模式禁止网络文件系统 |
 | `CONTAINIX_STORAGE_DIR` | `<DATA_DIR>/storage` | 共享文件根；HA 信号下必须显式设置为绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径 |
 | `CONTAINIX_HA_ENABLED` | `false` | 显式多进程/多副本声明；与 SQLite 组合启动 fail-closed |
-| `CONTAINIX_INTERNAL_URL` | 空 | 本副本对等可达基址（`http(s)://host:port`）；非空视为 HA 信号；`HA_ENABLED=true` 且角色为 `api`/`all` 时必填 |
+| `CONTAINIX_INTERNAL_URL` | 空 | 本副本对等可达基址（`http(s)://host:port`，可含单个末尾 `/` 并规范化去除）；非空视为 HA 信号；`HA_ENABLED=true` 且角色为 `api`/`all` 时必填 |
 | `CONTAINIX_INTERNAL_TOKEN` | 空 | 内部服务令牌（至少 32 字节随机值）；非空视为 HA 信号；HA 启用或存在内部转发时必填；为空时 `/internal/*` 返回 404 |
 | `CONTAINIX_SHUTDOWN_TIMEOUT` | `30s` | HTTP 请求、worker 任务与流式连接的优雅排空上限 |
 | `CONTAINIX_EVENT_RETENTION` | `24h` | 事件 outbox 保留窗口；允许范围 1h..7d；非法值启动 fail-closed |
@@ -50,7 +50,7 @@
 | 审计封锚 | 每 `5 分钟` 或每链 `100 行`，以先到者为准 | 关停让位前封锚；签名密钥至少 32 字节，未配置则禁用 |
 | 限流默认档位 | 认证 IP `20/min` 突发 `20`；认证账号 `10/min` 突发 `10`；API 默认 `300/min` 突发 `60`；`POST /api/v1/utils/git-test` `10/min` 突发 `10` | 由 #32 形成草案（待评审）复核保持上述数值并补充两阶段顺序、认证端点集合与计费维度（见[安全基线](./security-baseline.md)第 9 节）；范围、豁免、本地作用域与失败语义不可改变；调整须同步安全基线、本文与 ADR 0012 |
 
-**HA / 多进程信号**定义：`CONTAINIX_HA_ENABLED=true`，或 `CONTAINIX_INTERNAL_URL` 非空，或 `CONTAINIX_INTERNAL_TOKEN` 非空，或 `CONTAINIX_ROLE` 为 `api`/`worker`（即拆分进程）。任一条件成立即触发 ADR 0006/0008/0014 的 fail-closed 判定。
+**HA / 多进程信号**定义：`CONTAINIX_HA_ENABLED=true`，或 `CONTAINIX_INTERNAL_URL` 非空，或 `CONTAINIX_INTERNAL_TOKEN` 非空，或 `CONTAINIX_ROLE` 为 `api`/`worker`（即拆分进程）。任一条件成立即触发 ADR 0006/0008/0014 的 fail-closed 判定。单副本角色拆分的唯一例外：`ROLE=api`/`worker` 且 `HA_ENABLED=false`、`INTERNAL_URL`/`INTERNAL_TOKEN` 均为空时允许单 `api` + 单 `worker` 启动（仍要求 PostgreSQL、显式非默认绝对 `STORAGE_DIR` 与密钥环；`/internal/*` 返回 404、不内部转发）；多副本必须 `HA_ENABLED=true`，详见部署基线 §2.1/§3.3。
 
 ## 3. 各域可执行规格
 

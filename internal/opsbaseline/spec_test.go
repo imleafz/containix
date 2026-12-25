@@ -9,20 +9,35 @@ import (
 )
 
 func TestOpsEndpointsBaseline(t *testing.T) {
+	if AuthPublic != "public" || AuthOpsToken != "ops_token" {
+		t.Errorf("RouteMeta auth literals drifted: public=%q ops=%q", AuthPublic, AuthOpsToken)
+	}
 	if len(OpsEndpoints) == 0 {
 		t.Fatal("OpsEndpoints must not be empty")
 	}
-	seen := make(map[string]bool, len(OpsEndpoints))
+	seenPath := make(map[string]bool, len(OpsEndpoints))
+	seenID := make(map[string]bool, len(OpsEndpoints))
+	seenOp := make(map[string]bool, len(OpsEndpoints))
+	byPath := make(map[string]Endpoint, len(OpsEndpoints))
+	idPattern := regexp.MustCompile(`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`)
+	opPattern := regexp.MustCompile(`^[a-z][a-zA-Z0-9]*$`)
+
 	anonymous := map[string]bool{PathHealth: true, PathReady: true}
+	pprofPaths := map[string]bool{
+		PathPprofIndex: true, PathPprofCmdline: true,
+		PathPprofProfile: true, PathPprofSymbol: true, PathPprofTrace: true,
+	}
+	namedProfilePattern := regexp.MustCompile(`^/debug/pprof/\{[a-z][a-z0-9_]*\}$`)
 	for _, ep := range OpsEndpoints {
 		if !strings.HasPrefix(ep.Path, "/") {
 			t.Errorf("endpoint path %q must be absolute", ep.Path)
 		}
 		key := ep.Method + " " + ep.Path
-		if seen[key] {
+		if seenPath[key] {
 			t.Errorf("duplicate endpoint %q", key)
 		}
-		seen[key] = true
+		seenPath[key] = true
+		byPath[ep.Path] = ep
 		if ep.Method != http.MethodGet {
 			t.Errorf("%s: baseline ops endpoints must be GET, got %q", ep.Path, ep.Method)
 		}
@@ -32,35 +47,82 @@ func TestOpsEndpointsBaseline(t *testing.T) {
 		if !ep.RateLimitExempt {
 			t.Errorf("%s: probes/metrics/pprof must be rate-limit exempt", ep.Path)
 		}
+		if !idPattern.MatchString(ep.ID) {
+			t.Errorf("%s: invalid route id %q", ep.Path, ep.ID)
+		}
+		if seenID[ep.ID] {
+			t.Errorf("duplicate route id %q", ep.ID)
+		}
+		seenID[ep.ID] = true
+		if !opPattern.MatchString(ep.OperationID) {
+			t.Errorf("%s: invalid operation id %q", ep.Path, ep.OperationID)
+		}
+		if seenOp[ep.OperationID] {
+			t.Errorf("duplicate operation id %q", ep.OperationID)
+		}
+		seenOp[ep.OperationID] = true
+		if ep.PathPrefix {
+			if ep.Path != PathPprofPrefix {
+				t.Errorf("%s: only %s may be declared as a prefix path", ep.Path, PathPprofPrefix)
+			}
+		} else if strings.HasSuffix(ep.Path, "/") {
+			t.Errorf("%s: path must not end with / unless explicitly exempted", ep.Path)
+		}
+		if strings.Contains(ep.Path, "{") {
+			t.Errorf("%s: baseline ops endpoints must use literal paths; named pprof profiles are covered by the fixed prefix exception", ep.Path)
+		}
+
 		if anonymous[ep.Path] {
-			if ep.Auth != AuthAnonymous || ep.DisabledByDefault {
-				t.Errorf("%s: must be anonymous and enabled by default", ep.Path)
+			if ep.Auth != AuthPublic || ep.DisabledByDefault || ep.RequiresConfiguredToken || ep.TokenEnv != "" {
+				t.Errorf("%s: must be anonymous, enabled by default and not token-backed", ep.Path)
 			}
 			continue
 		}
-		if ep.Auth != AuthBearerToken {
-			t.Errorf("%s: must require a bearer token, got auth=%q", ep.Path, ep.Auth)
+		if ep.Auth != AuthOpsToken {
+			t.Errorf("%s: must require ops_token, got auth=%q", ep.Path, ep.Auth)
 		}
+		if !ep.RequiresConfiguredToken || ep.TokenEnv == "" {
+			t.Errorf("%s: ops_token endpoint must declare RequiresConfiguredToken and TokenEnv", ep.Path)
+		}
+		if pprofPaths[ep.Path] {
+			if !ep.DisabledByDefault {
+				t.Errorf("%s: pprof must be disabled by default", ep.Path)
+			}
+			if ep.TokenEnv != EnvPprofToken {
+				t.Errorf("%s: pprof TokenEnv = %q, want %q", ep.Path, ep.TokenEnv, EnvPprofToken)
+			}
+		}
+	}
+	for _, path := range []string{PathHealth, PathReady, PathMetrics, PathPprofIndex, PathPprofCmdline, PathPprofProfile, PathPprofSymbol, PathPprofTrace} {
+		if _, ok := byPath[path]; !ok {
+			t.Errorf("required endpoint %q missing from baseline", path)
+		}
+	}
+	wantNamedProfiles := []string{"heap", "goroutine", "allocs", "block", "mutex", "threadcreate"}
+	if strings.Join(PprofNamedProfiles, ",") != strings.Join(wantNamedProfiles, ",") {
+		t.Errorf("PprofNamedProfiles = %v, want %v", PprofNamedProfiles, wantNamedProfiles)
+	}
+	if !namedProfilePattern.MatchString(PathPprofNamed) {
+		t.Errorf("PathPprofNamed %q must be a single-segment parameter route", PathPprofNamed)
+	}
+	if !strings.HasPrefix(PathPprofNamed, PathPprofPrefix) {
+		t.Errorf("PathPprofNamed %q must be under %q", PathPprofNamed, PathPprofPrefix)
+	}
+	if ep, ok := byPath[PathMetrics]; ok {
+		if !ep.RequiresConfiguredToken || ep.TokenEnv != EnvMetricsToken {
+			t.Errorf("%s: must require configured token from %s", PathMetrics, EnvMetricsToken)
+		}
+	}
+	if ep, ok := byPath[PathPprofIndex]; ok && !ep.PathPrefix {
+		t.Errorf("%s: must carry the fixed prefix-path exemption", PathPprofIndex)
 	}
 	for _, path := range []string{PathPprofIndex, PathPprofCmdline, PathPprofProfile, PathPprofSymbol, PathPprofTrace} {
 		if !strings.HasPrefix(path, PathPprofPrefix) {
 			t.Errorf("pprof path %q must be under %q", path, PathPprofPrefix)
 		}
-		found := false
-		for _, ep := range OpsEndpoints {
-			if ep.Path == path {
-				found = true
-				if !ep.DisabledByDefault {
-					t.Errorf("%s: pprof must be disabled by default", path)
-				}
-			}
-		}
-		if !found {
-			t.Errorf("pprof endpoint %q missing from baseline", path)
-		}
 	}
-	if len(seen) != len(OpsEndpoints) {
-		t.Errorf("endpoint count mismatch: %d", len(OpsEndpoints))
+	if len(seenPath) != len(OpsEndpoints) || len(seenID) != len(OpsEndpoints) || len(seenOp) != len(OpsEndpoints) {
+		t.Errorf("endpoint/id/operation uniqueness mismatch")
 	}
 }
 
@@ -70,6 +132,9 @@ func TestObservabilityDefaults(t *testing.T) {
 	}
 	if DefaultPprofEnabled {
 		t.Error("pprof must default to disabled")
+	}
+	if DefaultTLSEnabled {
+		t.Error("built-in TLS must default to disabled (TLS terminates at trusted proxy by default)")
 	}
 	if DefaultTLSMinVersion != "1.2" {
 		t.Errorf("default minimum TLS version = %q, want 1.2", DefaultTLSMinVersion)
@@ -113,6 +178,27 @@ func TestConfigEnvNames(t *testing.T) {
 			t.Errorf("required config env %q missing from ServerConfigEnvs", required)
 		}
 	}
+
+	wantFileEnvs := map[string]bool{
+		EnvDatabaseURLFile:   true,
+		EnvInternalTokenFile: true,
+		EnvMetricsTokenFile:  true,
+		EnvPprofTokenFile:    true,
+	}
+	if len(ServerSecretFileEnvs) != len(wantFileEnvs) {
+		t.Errorf("ServerSecretFileEnvs = %v, want exactly the four server secret _FILE variants", ServerSecretFileEnvs)
+	}
+	for _, name := range ServerSecretFileEnvs {
+		if !wantFileEnvs[name] {
+			t.Errorf("unexpected server secret _FILE variant %q", name)
+		}
+		if !seen[name] {
+			t.Errorf("server secret _FILE variant %q missing from ServerConfigEnvs", name)
+		}
+		if strings.Contains(name, "CONTAINIX_AGENT_") {
+			t.Errorf("Agent secrets must not derive _FILE variants: %q", name)
+		}
+	}
 }
 
 func TestToolBaseline(t *testing.T) {
@@ -140,6 +226,12 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if DefaultDataDir != ".tmp/data" {
 		t.Errorf("default data dir = %q, want .tmp/data", DefaultDataDir)
+	}
+	if DefaultStorageSubdir != "storage" {
+		t.Errorf("default storage subdir = %q, want storage", DefaultStorageSubdir)
+	}
+	if DefaultTrivyCacheSubdir != "trivy-cache" {
+		t.Errorf("default Trivy cache subdir = %q, want trivy-cache", DefaultTrivyCacheSubdir)
 	}
 	if DefaultEventRetention != 24*time.Hour {
 		t.Errorf("default event retention = %v, want 24h", DefaultEventRetention)
