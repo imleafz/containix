@@ -1,11 +1,19 @@
-// Package testdb 为 #44+ 双方言测试提供隔离的 SQLite 临时文件库与 PostgreSQL
+// Package testdb 为双方言测试提供隔离的 SQLite 临时文件库与 PostgreSQL
 // 独立 schema 辅助（PostgreSQL 需要 CONTAINIX_TEST_POSTGRES_DSN；未设置时跳过）。
+//
+// 约定：
+//   - SQLite 始终使用 t.TempDir() 下的临时文件路径（禁止 :memory:），保持 WAL、
+//     共享内存与进程锁语义与生产一致；测试结束由 testing 包清理目录。
+//   - PostgreSQL 每个测试在独立随机 schema 内运行（search_path 绑定），清理时
+//     DROP SCHEMA ... CASCADE；并发测试互不共享表状态。
+//   - 每个辅助都通过 testing.TB 注册清理，不泄漏连接或 schema。
 package testdb
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,7 +26,13 @@ import (
 	"github.com/imleafz/containix/internal/store"
 )
 
+var errInvalidPostgresDSN = errors.New("invalid postgres DSN")
+
+// PostgresDSNEnv 是 PostgreSQL 测试连接串的环境变量名。
 const PostgresDSNEnv = "CONTAINIX_TEST_POSTGRES_DSN"
+
+// TestSchemaPrefix 是测试创建 PostgreSQL schema 的固定前缀，便于清理与识别。
+const TestSchemaPrefix = "containix_test_"
 
 // DB 描述一个隔离测试数据库目标。
 type DB struct {
@@ -30,8 +44,13 @@ type DB struct {
 	pgDSN      string
 }
 
+// PostgresConfigured 报告是否设置了 PostgreSQL 测试 DSN。
+func PostgresConfigured() bool {
+	return strings.TrimSpace(os.Getenv(PostgresDSNEnv)) != ""
+}
+
 // SQLite 创建 t.TempDir() 下的临时文件库（禁止 :memory:）。
-func SQLite(t *testing.T) *DB {
+func SQLite(t testing.TB) *DB {
 	t.Helper()
 	return &DB{
 		Dialect:    store.DialectSQLite,
@@ -41,21 +60,17 @@ func SQLite(t *testing.T) *DB {
 
 // Postgres 在 CONTAINIX_TEST_POSTGRES_DSN 指向的 PostgreSQL 上创建独立随机 schema；
 // 未设置环境变量时跳过当前测试并在清理时 DROP SCHEMA CASCADE。
-func Postgres(t *testing.T) *DB {
+func Postgres(t testing.TB) *DB {
 	t.Helper()
 	base := strings.TrimSpace(os.Getenv(PostgresDSNEnv))
 	if base == "" {
 		t.Skipf("%s not set; run `mise run db-up` and export the DSN (see docs/zh-CN/dev/testing.md)", PostgresDSNEnv)
 	}
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+	u, err := parsePostgresDSN(base)
+	if err != nil {
 		t.Fatalf("%s is not a valid postgres:// URL", PostgresDSNEnv)
 	}
-	var random [6]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		t.Fatalf("random schema name: %v", err)
-	}
-	schema := "containix_t44_" + hex.EncodeToString(random[:])
+	schema := TestSchemaPrefix + randomSuffix(t)
 	adminCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	conn, err := pgx.Connect(adminCtx, base)
@@ -93,6 +108,26 @@ func Postgres(t *testing.T) *DB {
 	return db
 }
 
+func parsePostgresDSN(base string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(base))
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		if err != nil {
+			return nil, err
+		}
+		return nil, &url.Error{Op: "parse", URL: "", Err: errInvalidPostgresDSN}
+	}
+	return u, nil
+}
+
+func randomSuffix(t testing.TB) string {
+	t.Helper()
+	var random [6]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatalf("random schema name: %v", err)
+	}
+	return hex.EncodeToString(random[:])
+}
+
 // EachDialect 在 SQLite 与 PostgreSQL 上分别运行子测试（PG 未配置时跳过）。
 func EachDialect(t *testing.T, fn func(t *testing.T, db *DB)) {
 	t.Helper()
@@ -101,7 +136,7 @@ func EachDialect(t *testing.T, fn func(t *testing.T, db *DB)) {
 }
 
 // Open 打开并初始化 schema（Initialize），并在测试结束时关闭 Store。
-func (d *DB) Open(t *testing.T, opts ...store.Option) *store.Store {
+func (d *DB) Open(t testing.TB, opts ...store.Option) *store.Store {
 	t.Helper()
 	ctx := context.Background()
 	var (

@@ -76,6 +76,10 @@ run = "go test ./..."
 description = "Run store/schema shape tests (PostgreSQL cases use CONTAINIX_TEST_POSTGRES_DSN; see docs/zh-CN/dev/testing.md)"
 run = "go test ./internal/schemashape ./internal/store ./tools/schemacheck"
 
+[tasks.test-testutil]
+description = "Run test infrastructure fakes, test keys and SQLite/PostgreSQL isolation tests"
+run = "go test ./internal/testutil/..."
+
 [tasks.test-race]
 description = "Full tests with race detector (requires CGO toolchain)"
 run = "CGO_ENABLED=1 go test -race ./..."

@@ -25,3 +25,5 @@ mise run dev
 - [语言选择页](./docs/README.md)
 
 Web 界面由 templ 与 htmx 4 服务端渲染；`/` 当前提供系统总览与组件示例页，演示公共布局、locale/主题切换、CSRF、`hx-status:422` 校验片段、`<hx-partial>` 多区域更新与 `HX-Trigger` 约定（#45），业务页面由后续 issue 实现。同时提供版本化 JSON API 供自动化与 API Key 使用，两者共用同一 service 层。
+
+测试基础设施（#47）位于 `internal/testutil`（假 Docker daemon、假 Kubernetes API server、假 Helm 运行器/可执行文件、测试密钥、SQLite/PostgreSQL 隔离）与 `e2e/harness_test.go`（统一 chromedp 启动器、夹具/种子与问题收集）；见[测试文档](./docs/zh-CN/dev/testing.md)与 [internal/testutil/README.md](./internal/testutil/README.md)。

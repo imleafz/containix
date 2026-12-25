@@ -1,0 +1,569 @@
+package fakek8s
+
+import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+func logKey(namespace, pod, container string) string {
+	return namespace + "\x00" + pod + "\x00" + container
+}
+
+func normalizeLines(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if line == "" {
+			out = append(out, line)
+			continue
+		}
+		if !strings.HasSuffix(line, "\n") {
+			line += "\n"
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// SetPodLog 替换指定 pod 容器（container 为空表示默认/未命名容器）的当前日志。
+// 每个字符串视为一行，缺少尾部换行时自动补齐。
+func (s *Server) SetPodLog(namespace, pod, container string, lines ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := logKey(namespace, pod, container)
+	state := s.ensurePodLogLocked(key)
+	state.lines = s.makePodLinesLocked(normalizeLines(lines))
+	s.notifyLogLocked(key)
+}
+
+// AppendPodLog 追加一条 pod 日志并唤醒 follow 流；缺少尾部换行时自动补齐。
+func (s *Server) AppendPodLog(namespace, pod, container, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := logKey(namespace, pod, container)
+	state := s.ensurePodLogLocked(key)
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	state.lines = append(state.lines, podLogLine{text: text, at: s.now().UTC()})
+	s.notifyLogLocked(key)
+}
+
+// SetPodPreviousLog 设置 previous=true 时返回的日志。
+func (s *Server) SetPodPreviousLog(namespace, pod, container string, lines ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := logKey(namespace, pod, container)
+	state := s.ensurePodLogLocked(key)
+	state.previous = s.makePodLinesLocked(normalizeLines(lines))
+}
+
+func (s *Server) makePodLinesLocked(lines []string) []podLogLine {
+	now := s.now().UTC()
+	out := make([]podLogLine, len(lines))
+	for i, line := range lines {
+		out[i] = podLogLine{text: line, at: now}
+	}
+	return out
+}
+
+func (s *Server) ensurePodLogLocked(key string) *podLogState {
+	state, ok := s.logs[key]
+	if !ok {
+		state = &podLogState{}
+		s.logs[key] = state
+	}
+	return state
+}
+
+func (s *Server) notifyLogLocked(key string) {
+	if ch, ok := s.logWaiters[key]; ok {
+		close(ch)
+	}
+	s.logWaiters[key] = make(chan struct{})
+}
+
+func (s *Server) logWaitLocked(key string) <-chan struct{} {
+	ch, ok := s.logWaiters[key]
+	if !ok {
+		ch = make(chan struct{})
+		s.logWaiters[key] = ch
+	}
+	return ch
+}
+
+func (s *Server) podContainersLocked(namespace, pod string) (map[string]any, []string, bool) {
+	podDef := s.defs.byKey["|v1|pods"]
+	obj := s.objects[objectRef{def: podDef, namespace: namespace, name: pod}]
+	if obj == nil {
+		return nil, nil, false
+	}
+	spec, _ := obj["spec"].(map[string]any)
+	rawList, _ := spec["containers"].([]any)
+	names := make([]string, 0, len(rawList))
+	for _, item := range rawList {
+		container, _ := item.(map[string]any)
+		if name, _ := container["name"].(string); name != "" {
+			names = append(names, name)
+		}
+	}
+	return obj, names, true
+}
+
+func resolvePodContainer(requested string, names []string) (string, error) {
+	if requested != "" {
+		if len(names) == 0 {
+			return requested, nil
+		}
+		for _, name := range names {
+			if name == requested {
+				return requested, nil
+			}
+		}
+		return "", fmt.Errorf("container %s is not valid for pod: choose one of %v", requested, names)
+	}
+	switch len(names) {
+	case 0:
+		return "", nil
+	case 1:
+		return names[0], nil
+	default:
+		return "", fmt.Errorf("a container name must be specified for pod, choose one of: %v", names)
+	}
+}
+
+func (s *Server) handlePodLog(w http.ResponseWriter, r *http.Request, namespace, pod string) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	q := r.URL.Query()
+	s.mu.Lock()
+	_, names, ok := s.podContainersLocked(namespace, pod)
+	if !ok {
+		s.mu.Unlock()
+		notFound(w, s.defs.byKey["|v1|pods"], pod)
+		return
+	}
+	container, err := resolvePodContainer(q.Get("container"), names)
+	if err != nil {
+		s.mu.Unlock()
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", err.Error())
+		return
+	}
+	key := logKey(namespace, pod, container)
+	follow := queryBool(q, "follow", false)
+	timestamps := queryBool(q, "timestamps", false)
+	previous := queryBool(q, "previous", false)
+	tailLines := -1
+	if raw := strings.TrimSpace(q.Get("tailLines")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			s.mu.Unlock()
+			writeStatusError(w, http.StatusBadRequest, "BadRequest", fmt.Sprintf("invalid tailLines %q", raw))
+			return
+		}
+		tailLines = n
+	}
+	sinceSeconds := -1
+	if raw := strings.TrimSpace(q.Get("sinceSeconds")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			s.mu.Unlock()
+			writeStatusError(w, http.StatusBadRequest, "BadRequest", fmt.Sprintf("invalid sinceSeconds %q", raw))
+			return
+		}
+		sinceSeconds = n
+	}
+	limitBytes := int64(-1)
+	if raw := strings.TrimSpace(q.Get("limitBytes")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			s.mu.Unlock()
+			writeStatusError(w, http.StatusBadRequest, "BadRequest", fmt.Sprintf("invalid limitBytes %q", raw))
+			return
+		}
+		limitBytes = n
+	}
+	state := s.logs[key]
+	var initial []podLogLine
+	startIdx := 0
+	if state != nil {
+		if previous {
+			initial = append([]podLogLine(nil), state.previous...)
+		} else {
+			initial = append([]podLogLine(nil), state.lines...)
+			startIdx = len(state.lines)
+		}
+	}
+	if previous && len(initial) == 0 {
+		s.mu.Unlock()
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", fmt.Sprintf("previous terminated container %q in pod %q not found", container, pod))
+		return
+	}
+	now := s.now()
+	s.mu.Unlock()
+
+	if previous {
+		follow = false
+	}
+	if sinceSeconds > 0 {
+		cutoff := now.Add(-time.Duration(sinceSeconds) * time.Second)
+		filtered := initial[:0]
+		for _, line := range initial {
+			if !line.at.Before(cutoff) {
+				filtered = append(filtered, line)
+			}
+		}
+		initial = filtered
+	}
+	if tailLines >= 0 && tailLines < len(initial) {
+		initial = initial[len(initial)-tailLines:]
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	flush := func() {
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	flush()
+	written := int64(0)
+	writeLine := func(line podLogLine) bool {
+		payload := line.text
+		if timestamps {
+			ts := line.at
+			if ts.IsZero() {
+				ts = s.now()
+			}
+			payload = ts.UTC().Format(time.RFC3339Nano) + " " + payload
+		}
+		data := []byte(payload)
+		if limitBytes >= 0 {
+			remaining := limitBytes - written
+			if remaining <= 0 {
+				return false
+			}
+			if int64(len(data)) > remaining {
+				data = data[:remaining]
+			}
+		}
+		if _, err := w.Write(data); err != nil {
+			return false
+		}
+		written += int64(len(data))
+		flush()
+		if limitBytes >= 0 && written >= limitBytes {
+			return false
+		}
+		return true
+	}
+	for _, line := range initial {
+		if !writeLine(line) {
+			return
+		}
+	}
+	if !follow {
+		return
+	}
+	for {
+		s.mu.Lock()
+		cur := s.logs[key]
+		if cur == nil {
+			s.mu.Unlock()
+			return
+		}
+		next := append([]podLogLine(nil), cur.lines[startIdx:]...)
+		startIdx += len(next)
+		waitCh := s.logWaitLocked(key)
+		s.mu.Unlock()
+		limitReached := false
+		for _, line := range next {
+			if !writeLine(line) {
+				limitReached = true
+				break
+			}
+		}
+		if limitReached {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.closeCh:
+			return
+		case <-waitCh:
+		}
+	}
+}
+
+// ---------------- pod exec (minimal WebSocket channel protocol) ----------------
+
+func headerHasToken(values []string, token string) bool {
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func negotiateWSSubprotocol(values []string) (chosen string, offered bool, ok bool) {
+	var offeredTokens []string
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			token := strings.TrimSpace(part)
+			if token != "" {
+				offeredTokens = append(offeredTokens, token)
+			}
+		}
+	}
+	if len(offeredTokens) == 0 {
+		return "", false, true
+	}
+	supported := map[string]bool{
+		"v5.channel.k8s.io": true,
+		"v4.channel.k8s.io": true,
+		"channel.k8s.io":    true,
+	}
+	for _, token := range offeredTokens {
+		if supported[token] {
+			return token, true, true
+		}
+	}
+	return "", true, false
+}
+
+func (s *Server) handlePodExec(w http.ResponseWriter, r *http.Request, namespace, pod string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	s.mu.Lock()
+	_, names, ok := s.podContainersLocked(namespace, pod)
+	if !ok {
+		s.mu.Unlock()
+		notFound(w, s.defs.byKey["|v1|pods"], pod)
+		return
+	}
+	if _, err := resolvePodContainer(r.URL.Query().Get("container"), names); err != nil {
+		s.mu.Unlock()
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", err.Error())
+		return
+	}
+	echo := s.execEcho
+	greeting := append([]byte(nil), s.execGreeting...)
+	s.mu.Unlock()
+
+	if !headerHasToken(r.Header.Values("Connection"), "upgrade") || !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", "Upgrade request required")
+		return
+	}
+	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if wsKey == "" {
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", "missing Sec-WebSocket-Key")
+		return
+	}
+	if version := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")); version != "" && version != "13" {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		writeStatusError(w, http.StatusUpgradeRequired, "UpgradeRequired", "unsupported websocket version")
+		return
+	}
+	protocol, _, protoOK := negotiateWSSubprotocol(r.Header.Values("Sec-WebSocket-Protocol"))
+	if !protoOK {
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", "unsupported websocket subprotocol")
+		return
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		writeStatusError(w, http.StatusInternalServerError, "InternalError", "hijack not supported")
+		return
+	}
+	conn, brw, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.hijacked[conn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.hijacked, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	sum := sha1.Sum([]byte(wsKey + wsGUID))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	if _, err := fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n", accept); err != nil {
+		return
+	}
+	if protocol != "" {
+		if _, err := fmt.Fprintf(brw, "Sec-WebSocket-Protocol: %s\r\n", protocol); err != nil {
+			return
+		}
+	}
+	if _, err := io.WriteString(brw, "\r\n"); err != nil {
+		return
+	}
+	if err := brw.Flush(); err != nil {
+		return
+	}
+	sendBinary := func(channel byte, data []byte) error {
+		payload := make([]byte, 1+len(data))
+		payload[0] = channel
+		copy(payload[1:], data)
+		return writeWSFrame(brw.Writer, 0x2, payload)
+	}
+	if len(greeting) > 0 {
+		if err := sendBinary(1, greeting); err != nil {
+			return
+		}
+	}
+	for {
+		frames, err := readWSMessage(brw.Reader)
+		if err != nil {
+			return
+		}
+		opcode, payload := frames.opcode, frames.payload
+		if opcode == 0x8 {
+			_ = writeWSFrame(brw.Writer, 0x8, nil)
+			return
+		}
+		if opcode == 0x9 {
+			if err := writeWSFrame(brw.Writer, 0xA, payload); err != nil {
+				return
+			}
+			continue
+		}
+		if opcode == 0xA || opcode == 0x1 {
+			continue
+		}
+		if opcode != 0x2 || len(payload) == 0 {
+			continue
+		}
+		channel := payload[0]
+		data := payload[1:]
+		if channel != 0 || !echo {
+			continue
+		}
+		if err := sendBinary(1, data); err != nil {
+			return
+		}
+	}
+}
+
+type wsMessage struct {
+	opcode  byte
+	payload []byte
+}
+
+func writeWSFrame(w *bufio.Writer, opcode byte, payload []byte) error {
+	header := []byte{0x80 | opcode}
+	n := len(payload)
+	switch {
+	case n < 126:
+		header = append(header, byte(n))
+	case n <= 0xFFFF:
+		header = append(header, 126, byte(n>>8), byte(n))
+	default:
+		header = append(header, 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(n))
+		header = append(header, ext[:]...)
+	}
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	if _, err := w.Write(payload); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+// readWSMessage 读取并组装一条完整 WebSocket 消息（处理分片；客户端帧允许掩码）。
+func readWSMessage(r *bufio.Reader) (wsMessage, error) {
+	var (
+		msgOpcode byte
+		payload   []byte
+		started   bool
+	)
+	for {
+		first, err := r.ReadByte()
+		if err != nil {
+			return wsMessage{}, err
+		}
+		second, err := r.ReadByte()
+		if err != nil {
+			return wsMessage{}, err
+		}
+		fin := first&0x80 != 0
+		opcode := first & 0x0F
+		masked := second&0x80 != 0
+		length := int64(second & 0x7F)
+		switch length {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(r, ext[:]); err != nil {
+				return wsMessage{}, err
+			}
+			length = int64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(r, ext[:]); err != nil {
+				return wsMessage{}, err
+			}
+			length = int64(binary.BigEndian.Uint64(ext[:]))
+		}
+		if length < 0 || length > 8<<20 {
+			return wsMessage{}, fmt.Errorf("websocket frame too large")
+		}
+		var mask [4]byte
+		if masked {
+			if _, err := io.ReadFull(r, mask[:]); err != nil {
+				return wsMessage{}, err
+			}
+		}
+		chunk := make([]byte, length)
+		if _, err := io.ReadFull(r, chunk); err != nil {
+			return wsMessage{}, err
+		}
+		if masked {
+			for i := range chunk {
+				chunk[i] ^= mask[i%4]
+			}
+		}
+		if opcode >= 0x8 {
+			// 控制帧可穿插在分片消息之间，直接返回。
+			return wsMessage{opcode: opcode, payload: chunk}, nil
+		}
+		if !started {
+			if opcode == 0x0 {
+				return wsMessage{}, fmt.Errorf("unexpected continuation frame")
+			}
+			msgOpcode = opcode
+			started = true
+		}
+		payload = append(payload, chunk...)
+		if fin {
+			return wsMessage{opcode: msgOpcode, payload: payload}, nil
+		}
+	}
+}

@@ -25,3 +25,5 @@ Server configuration uses `CONTAINIX_*` environment variables; see [.env.example
 - [Language selector](./docs/README.md)
 
 The web UI is server-rendered with templ and htmx 4. `/` currently serves a system overview and component-gallery page demonstrating the shared layout, locale/theme switching, CSRF, `hx-status:422` validation fragments, `<hx-partial>` multi-region updates and `HX-Trigger` conventions (#45); business pages follow in later issues. A versioned JSON API is also provided for automation and API keys; both surfaces share the same service layer.
+
+Testing infrastructure (#47) lives in `internal/testutil` (fake Docker daemon, fake Kubernetes API server, fake Helm runner/executable, test keys, SQLite/PostgreSQL isolation) and `e2e/harness_test.go` (unified chromedp launcher, fixture/seed and problem collection); see [Testing](./docs/en/dev/testing.md) and [internal/testutil/README.md](./internal/testutil/README.md).
