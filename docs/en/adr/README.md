@@ -17,5 +17,8 @@
 - [0013 Audit hash chain and tamper-evidence anchors](./0013-audit-hash-chain.md) (draft, pending review)
 - [0014 Shared storage constraints and readiness write probe](./0014-shared-storage.md) (draft, pending review)
 - [0015 Task queue and worker lifecycle](./0015-task-queue-worker-lifecycle.md) (draft, pending review)
+- [0016 Authentication, sessions and API keys](./0016-authentication-sessions-and-api-keys.md) (draft, pending review)
+- [0017 Authorization chain, access surface and denial semantics](./0017-authorization-access-surface-and-denial.md) (draft, pending review)
+- [0018 Transport, content and security header baseline](./0018-transport-content-and-security-headers.md) (draft, pending review)
 
 Use [template.md](./template.md) for new records. An ADR is effective only after being listed here. Status uses "Draft (pending review)" or "Adopted (pending owner confirmation)"; records not yet reviewed must not be marked adopted.

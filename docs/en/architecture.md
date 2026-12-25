@@ -13,9 +13,9 @@ The runtime image contains the static Go binaries and required external tools (H
 
 ## Request chain
 
-Authentication → module gates → authorization → handler/service → audit → response. Authorization is evaluated per request from database facts; tokens never carry authorization.
+Request ID/recovery/security headers → route match and metadata → module gate (disabled or unreadable settings return 404 before authentication, anti-enumeration) → phase-one pre-auth rate limit (IP fallback + bounded account identifier pre-extraction on public auth endpoints) → authentication (mixed credentials 401) → CSRF/Origin (cookie and public-form unsafe methods) → phase-two principal rate limit (after auth, before authorization) → authorization → handler/service → audit → response. Authorization is evaluated per request from database facts; tokens and API keys never carry authorization and authorization results are not cached across requests.
 
-Web pages and the API call the same service layer. HTML routes must declare authentication, permissions, CSRF and audit metadata in the route registry.
+Web pages and the API call the same service layer. HTML/fragment/API/machine routes must declare authentication, permissions, CSRF, module gate and audit metadata in the route registry; `/access-surface` shares one source with menus/route guards/backend denials. The security baseline (cookie sessions, API keys, permission catalog and access surface, SSRF/upload/path, CSP/security headers/CORS/redaction) is in the [Security Baseline](./specs/security-baseline.md) and [ADR 0016–0018](./adr/README.md).
 
 ## State and HA
 

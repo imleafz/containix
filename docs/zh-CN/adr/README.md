@@ -17,5 +17,8 @@
 - [0013 审计哈希链与防篡改锚点](./0013-audit-hash-chain.md)（草案，待评审）
 - [0014 共享存储约束与就绪写探测](./0014-shared-storage.md)（草案，待评审）
 - [0015 任务队列与 worker 生命周期](./0015-task-queue-worker-lifecycle.md)（草案，待评审）
+- [0016 认证、会话与 API Key](./0016-authentication-sessions-and-api-keys.md)（草案，待评审）
+- [0017 授权判定链、访问面与拒绝语义](./0017-authorization-access-surface-and-denial.md)（草案，待评审）
+- [0018 传输、内容与安全响应头基线](./0018-transport-content-and-security-headers.md)（草案，待评审）
 
 新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。状态使用“草案（待评审）”或“已采纳（待负责人确认）”；未评审通过的记录不得标注为已采纳。

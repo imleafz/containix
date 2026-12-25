@@ -2,7 +2,7 @@
 
 [English](../en/data-model.md)
 
-> 状态：**#31 定稿**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go) 执行。本文不表示运行期 Store、驱动、DDL 执行、加密实现或 outbox/worker 已实现：这些分别由 #40、#41、#44 承接。ADR 0006–0015 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
+> 状态：**#31 定稿**。本文与 [`schema/sqlite.sql`](../../schema/sqlite.sql)、[`schema/pg.sql`](../../schema/pg.sql) 定义 v1.0.0 前的单初始 schema；形状校验由 [`tools/schemacheck`](../../tools/schemacheck/main.go) 执行。本文不表示运行期 Store、驱动、DDL 执行、加密实现或 outbox/worker 已实现：这些分别由 #40、#41、#44 承接。ADR 0006–0018 仍为草案（待评审），其行为约束已映射到本文；评审结论变化时同步修订本文与两份 DDL。
 
 ## 1. 范围与状态
 
@@ -25,7 +25,7 @@
 | 布尔与枚举 | 布尔统一 `INTEGER` 0/1 并带 `CHECK (col IN (0, 1))`；枚举用 `TEXT` + `CHECK (col IN (...))`，不使用数据库原生 enum，保证双方言等价。 |
 | JSON 文本 | 负载、配置、过滤条件、结果与清单统一存 `TEXT`（合法 UTF-8 JSON，应用层校验与版本化），不使用 SQLite JSON1 或 PostgreSQL JSONB 专有行为；写入前必须脱敏，禁止密钥、口令、令牌明文。 |
 | 加密信封 | 所有需落库的凭据/秘密列名为 `*_encrypted`，内容为 #41 定义的信封 JSON（`alg`、`key_id`、`nonce`、`ciphertext` 等）；明文仅允许在创建、轮换等有权限的管理操作响应中返回，读取/列表接口不得返回。签名/HMAC 密钥材料永不落业务表；`audit_anchors.key_id` 只存标识。涉及列：`user_totp.secret_encrypted`、`environments.kubeconfig_encrypted`、`environment_enrollment.secret_encrypted`、`identity_providers.secret_encrypted`、`audit_forwarders.secret_encrypted`、`notification_channels.secret_encrypted`、`helm_repos.secret_encrypted`、`oidc_auth_states.code_verifier_encrypted`、`stacks.git_auth`（兼容只读列，仅存密文信封）。 |
-| 哈希与令牌 | 会话、API Key、节点凭据、SCIM token、一次性挑战/兑换码只保存不可逆哈希（`token_hash`/`code_hash`/`state_hash` 等）与展示用前缀（`token_prefix` 等）；具体哈希算法与格式由 #32/#33 定稿。审计行哈希为 SHA-256，锚点为 HMAC-SHA256（ADR 0013）。 |
+| 哈希与令牌 | 会话、API Key、节点凭据、SCIM token、一次性挑战/兑换码只保存不可逆哈希（`token_hash`/`code_hash`/`state_hash` 等）与展示用前缀（`token_prefix` 等）；高熵令牌统一为 32 字节随机 base64url 明文 + SHA-256 小写十六进制哈希，展示前缀为前 12 字符，明文格式/前缀表见[安全基线](./specs/security-baseline.md)与 ADR 0016（由 #32 形成草案（待评审））。口令使用 Argon2id PHC 字符串（参数锁定见安全基线）。审计行哈希为 SHA-256，锚点为 HMAC-SHA256（ADR 0013）。 |
 | 唯一与归一化 | 邮箱、标签等归一化由 service 层负责；用户邮箱写入前归一化为小写，`users.email` 唯一约束并由数据库层 `CHECK (email = lower(email))` 拒绝非小写值（双方言形状一致），确保大小写不敏感唯一。需要“仅非空值唯一”的字段使用部分唯一索引（SQLite 与 PostgreSQL 均支持）：`tasks(idempotency_key)`、`identity_provider_bindings(provider_id, external_id)`、角色模板键。 |
 | 数据库时间 | 租约/心跳过期判定必须使用数据库时间，禁止使用副本本地时钟做跨副本比较。双方言表达式由 #40/#44 封装：SQLite `CAST(unixepoch('subsec') * 1000 AS INTEGER)`，PostgreSQL `floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`。 |
 | 外键与清理 | 引用业务实体的外键使用 `ON DELETE CASCADE` 或 `SET NULL`；审计日志/锚点与副本拥有者等历史标识不设外键或使用逻辑引用，避免清理副本或环境时丢失审计与投递记录。 |
@@ -49,25 +49,25 @@
 
 | 表 | 用途与关键列/约束/索引 | 承接 |
 | --- | --- | --- |
-| `users` | `id`、`email` 唯一（归一化小写且 `CHECK (email = lower(email))`）、`display_name`、`password_hash`、`session_generation`（默认 1，递增失效旧会话）、`is_active` 0/1、`avatar_key`（相对存储键）、`last_login_at`、`password_changed_at`、`created_at`、`updated_at`、`deleted_at`（软删除保留审计关联）。 | #68/#125/#66 |
-| `user_sessions` | 服务端不透明会话：`id`、`user_id`（CASCADE）、`token_hash` 唯一、`generation`（创建时会话代际快照）、`created_at`、`expires_at`、`last_seen_at`、`revoked_at`、`revoked_reason`；索引 `(user_id)`、`(expires_at)`。Web Cookie 采用 HttpOnly/Secure/SameSite（ADR 0004），不存 JWT refresh。 | #66/#54 |
-| `user_totp` | 每用户一行：`user_id` 主键/外键 CASCADE、`secret_encrypted` 加密信封、`enabled` 0/1、`confirmed_at`、`last_used_at`、`created_at`、`updated_at`。 | #54/#41 |
-| `auth_challenges` | 一次性预认证/密码重置挑战：`id`、`user_id`、`purpose`（`mfa_login`/`password_reset`）、`token_hash` 唯一、`attempts`、`expires_at`、`consumed_at`、`created_at`；索引 `(user_id, purpose)`、`(expires_at)`。消费为一次性。 | #54 |
-| `api_keys` | API Key：`id`、`scope`（`personal`/`team`）、`owner_user_id`、可空 `team_id`、`name`、`token_prefix`、`token_hash` 唯一、`permissions`（JSON 表达式数组，个人密钥继承持有人团队，团队密钥为独立上限集合）、`expires_at`、`last_used_at`、`revoked_at`、`revoked_reason`、`created_at`、`updated_at`。CHECK 保证 `scope=personal` 时 `team_id IS NULL`、`scope=team` 时 `team_id IS NOT NULL`；索引 `(owner_user_id)`、`(team_id)`。明文仅在创建等有权限的管理操作响应中返回，读取/列表接口不得返回；吊销保留历史行。 | #32/#33/#64 |
+| `users` | `id`、`email` 唯一（归一化小写且 `CHECK (email = lower(email))`）、`display_name`、`password_hash`（Argon2id PHC 字符串；空串表示未设置本地口令，SSO 用户本地登录拒绝）、`session_generation`（默认 1，改密/重置/停用/TOTP 变更时递增失效旧会话，见 ADR 0016）、`is_active` 0/1、`avatar_key`（相对存储键）、`last_login_at`、`password_changed_at`、`created_at`、`updated_at`、`deleted_at`（软删除保留审计关联）。 | #68/#125/#66 |
+| `user_sessions` | 服务端不透明会话：`id`、`user_id`（CASCADE）、`token_hash` 唯一（`cnxs_` 令牌的 SHA-256 hex）、`generation`（创建时会话代际快照）、`created_at`、`expires_at`、`last_seen_at`（创建时写 `created_at`；空闲判断用 `COALESCE(last_seen_at, created_at)`）、`revoked_at`、`revoked_reason`（常量原因见安全基线 2.2）；索引 `(user_id)`、`(expires_at)`。默认绝对 12h/空闲 60m；Web Cookie 为 `__Host-containix_session`（HttpOnly/Secure/SameSite=Lax，ADR 0004/0016），不存 JWT refresh。 | #66/#54/#50 |
+| `user_totp` | 每用户一行：`user_id` 主键/外键 CASCADE、`secret_encrypted` 加密信封、`enabled` 0/1、`confirmed_at`、`last_used_at`（已接受 TOTP 步边界，条件更新拒绝重放）、`created_at`、`updated_at`。 | #54/#41/#51 |
+| `auth_challenges` | 一次性预认证挑战：`id`、`user_id`、`purpose`（`mfa_login`/`password_reset`）、`token_hash` 唯一、`attempts`（最多 5 次）、`expires_at`（`mfa_login` 5 分钟）、`consumed_at`、`created_at`；索引 `(user_id, purpose)`、`(expires_at)`。失败尝试条件更新原子递增 `attempts`、成功条件更新原子消费（一次性，防并发）。**`password_reset` 仅 schema 保留、v0.1.0 未启用**：无公开自助密码重置端点/页面/投递，service 不创建/不消费该 purpose。 | #54/#51 |
+| `api_keys` | API Key：`id`、`scope`（`personal`/`team`）、`owner_user_id`、可空 `team_id`、`name`、`token_prefix`（明文前 12 字符）、`token_hash` 唯一（`cnx_` 令牌 SHA-256 hex）、`permissions`（JSON 表达式数组；个人密钥空=不收窄、非空为上限；团队密钥非空且不得超过签发人团队权限并排除平台专属动作）、`expires_at`（service 默认 90 天、最长 365 天）、`last_used_at`（每 60s 至多写一次）、`revoked_at`、`revoked_reason`、`created_at`、`updated_at`。CHECK 保证 `scope=personal` 时 `team_id IS NULL`、`scope=team` 时 `team_id IS NOT NULL`；索引 `(owner_user_id)`、`(team_id)`。明文仅在创建响应返回一次，读取/列表接口不得返回；吊销保留历史行；团队删除先软删除团队并吊销团队密钥（`team_deleted`）保留历史行（ADR 0016）。 | #32/#33/#64 |
 
 ### 3.3 团队、角色、环境授权、对象归属与共享
 
 | 表 | 用途与关键列/约束/索引 | 承接 |
 | --- | --- | --- |
-| `teams` | `id`、`name` 唯一、`description`、`created_at`、`updated_at`、`deleted_at`。 | #56/#57 |
+| `teams` | `id`、`name` 唯一、`description`、`created_at`、`updated_at`、`deleted_at`（软删除；删除事务先吊销该团队全部团队 API Key 并保留历史行，再标记 `deleted_at`）。 | #56/#57 |
 | `team_members` | 复合主键 `(team_id, user_id)`；`role`（`owner`/`member`）、`source`（`manual`/`identity`/`scim`）、可空 `identity_provider_id`（`REFERENCES identity_providers(id) ON DELETE CASCADE`，用于身份源删除时回收同步成员关系）、`created_at`、`updated_at`；CHECK 要求非手工成员必须带 `identity_provider_id`；索引 `(user_id)`、`(identity_provider_id)`。最后一个 owner 保护由 service 事务校验。 | #56/#125/#129 |
 | `roles` | `id`、可空 `team_id`（NULL 为平台/内置角色；团队自定义角色带团队）、`template_key`、`name`、`description`、`is_builtin`、`created_at`、`updated_at`。部分唯一索引 `roles_builtin_key_uq(template_key) WHERE team_id IS NULL` 与 `roles_team_key_uq(team_id, template_key) WHERE team_id IS NOT NULL`。 | #57/#54 |
-| `role_permissions` | 权限表达式集合：复合主键 `(role_id, permission)`，`role_id` CASCADE。`permission` 为 `resource:action` 或 `*`；`*` 仅限 `platform_admin`；权限目录与动作集由 #32/#57 定稿并作为静态目录校验，不另设权限目录表。 | #57/#32 |
+| `role_permissions` | 权限表达式集合：复合主键 `(role_id, permission)`，`role_id` CASCADE。`permission` 为 `resource:action` 或 `*`；`*` 仅限内置 `platform_admin`；权限目录与 6 个角色模板由 #32 形成草案（待评审，见[安全基线](./specs/security-baseline.md)、ADR 0017），由 #57 作为静态目录校验实现，不另设权限目录表。 | #57/#32 |
 | `user_roles` | 用户角色分配：复合主键 `(user_id, role_id)`，`assigned_by`、`created_at`；索引 `(role_id)`。防提权与最后平台管理员保护在 service 事务内校验。 | #54/#57 |
-| `environment_grants` | 环境授权边：`id`、`env_id`（CASCADE）、`subject_type`（`user`/`team`）、`subject_id`、`permission`（环境权限表达式，如 `environment:read`/`use`/`manage`，最终目录 #32/#57）、`granted_by`、`created_at`、`updated_at`；唯一 `(env_id, subject_type, subject_id, permission)`；索引 `(subject_type, subject_id)`。 | #55/#72 |
+| `environment_grants` | 环境授权边：`id`、`env_id`（CASCADE）、`subject_type`（`user`/`team`）、`subject_id`、`permission`（环境授权级别表达式 `environment:read`/`environment:use`/`environment:manage`，级别递增隐含，见安全基线 5.3 与 ADR 0017）、`granted_by`、`created_at`、`updated_at`；唯一 `(env_id, subject_type, subject_id, permission)`；索引 `(subject_type, subject_id)`。 | #55/#72 |
 | `environment_grant_exceptions` | 限时例外：`id`、`env_id`、`subject_type`/`subject_id`、`permission`、`reason`（必填）、`expires_at`、`granted_by`、`revoked_at`、`revoked_by`、`created_at`、`updated_at`；索引 `(env_id, expires_at)`、`(subject_type, subject_id, expires_at)`。有效例外要求 `revoked_at IS NULL AND expires_at > now`。 | #55/#72 |
-| `environment_tags` | 标签批量授权来源：复合主键 `(env_id, tag)`、`created_at`；索引 `(tag)`。 | #55/#72 |
-| `object_ownership` | 对象归属唯一事实源：复合主键 `(env_id, object_kind, object_id)`；`object_kind`（`container`/`image`/`volume`/`network`/`config`/`secret`/`service`/`stack`）、`owner_type`（`user`/`team`）、`owner_id`、`claimed_by`、`claimed_at`、`last_seen_at`、`created_at`、`updated_at`；索引 `(owner_type, owner_id)`。服务端剥离 `containix.*`/`com.docker.compose.*` 标签，归属不以标签为准（AUTH-08）。 | #66/#92 |
+| `environment_tags` | 环境标签（**仅批量授权操作选择器，不是运行时授权事实源**）：复合主键 `(env_id, tag)`、`created_at`；索引 `(tag)`。`POST /api/v1/environments/{envId}/grants/batch` 等批量操作按标签匹配环境并物化/撤销 `environment_grants` 行；运行时授权只读 `environment_grants` 与有效期内 `environment_grant_exceptions`（ADR 0017、安全基线 5.2/5.3）。 | #55/#72 |
+| `object_ownership` | 对象归属唯一事实源：复合主键 `(env_id, object_kind, object_id)`；`object_kind`（`container`/`image`/`volume`/`network`/`config`/`secret`/`service`/`stack`）、`owner_type`（`user`/`team`）、`owner_id`、`claimed_by`、`claimed_at`、`last_seen_at`、`created_at`、`updated_at`；索引 `(owner_type, owner_id)`。服务端剥离 `containix.*`/`com.docker.compose.*` 标签，归属不以标签为准（AUTH-08）；对象列表/详情不按归属额外隐藏，对象级操作校验归属/共享（ADR 0017）。 | #66/#92 |
 | `object_shares` | 对象共享（仅引用权）：`id`、`env_id`、`object_kind`、`object_id`、`grantee_type`（`user`/`team`）、`grantee_id`、`permission` 仅允许 `reference`、`granted_by`、`created_at`；复合外键 `(env_id, object_kind, object_id)` 指向 `object_ownership` 并 CASCADE；唯一 `(env_id, object_kind, object_id, grantee_type, grantee_id)`；索引 `(grantee_type, grantee_id)`。 | #66 |
 
 ### 3.4 环境、节点、Agent 与升级
@@ -109,7 +109,7 @@
 | `audit_anchors` | 锚点与裁剪标记：`id`、`chain_id`（RESTRICT）、`kind`（`anchor`/`prune`）、`from_seq`/`to_seq`（`1 <= from_seq <= to_seq`）、`head_hash`、`key_id`、`mac`、`prev_mac`、`created_at`；唯一 `(chain_id, kind, from_seq, to_seq)`；索引 `(chain_id, to_seq, created_at)`。锚点覆盖连续段；`prune` 标记记录被裁段边界哈希并用于把合法缺口判为已裁剪；不存密钥材料。 | #133/#134 |
 | `audit_retention_rules` | 分级保留规则：`id`、`name`、可空 `team_id`（逻辑引用，保留团队范围不变成全局规则）、`action_prefix`、可空 `severity`、`priority`、`retention_days`（1..3650）、`enabled`、`created_by`、`created_at`、`updated_at`；索引 `(priority)`、`(team_id)`。按优先级求值；`POST /audit/cleanup {days}` 的兼容 `days` 作为本次默认桶，不新增列。 | #134 |
 | `audit_exports` | 批量导出：`id`、`requested_by`、`format`（`csv`/`json`/`ndjson`）、`filter`（JSON）、`status`（`queued`/`running`/`succeeded`/`failed`/`canceled`/`expired`）、可空 `task_id`、`artifact_key`（相对存储键）、`artifact_size_bytes`、`row_count`、`manifest`（分块哈希与签名清单 JSON）、`error_code`、`error_message`、`expires_at`（默认 7 天）、`created_at`、`updated_at`、`started_at`、`finished_at`；索引 `(requested_by, created_at)`、`(status, expires_at)`。 | #131 |
-| `audit_forwarders` | 审计转发器：`id`、`name`、`kind`（`syslog`/`webhook`）、`config`（JSON；Syslog 仅 UDP/TCP，TLS 延期）、可空 `secret_encrypted`（Webhook HMAC 密钥等）、`enabled`、`created_by`、`created_at`、`updated_at`；索引 `(kind, enabled)`。 | #132 |
+| `audit_forwarders` | 审计转发器：`id`、`name`、`kind`（`syslog`/`webhook`）、`config`（JSON；Syslog 仅 UDP/TCP，TLS 延期；`allow_private_target` 布尔默认 false，仅解锁 RFC1918/回环/ULA-非元数据，元数据/链路本地/保留地址任何配置下拒绝；置 true 或测试发送写强制审计）、可空 `secret_encrypted`（Webhook HMAC 密钥等）、`enabled`、`created_by`、`created_at`、`updated_at`；索引 `(kind, enabled)`。 | #132 |
 | `audit_forwarder_deliveries` | 审计转发独立 outbox/投递：`id`、`forwarder_id`（CASCADE）、`audit_log_id`（逻辑引用，审计行裁剪后仍保留投递记录）、`dedupe_key` 唯一、`payload`（脱敏 JSON）、`status`（`pending`/`delivering`/`succeeded`/`dead`/`canceled`）、`attempts`、`next_attempt_at`、`lease_owner`/`lease_id`/`lease_expires_at`（`status=delivering` 时全非空，否则全空）、`last_error`、`created_at`、`updated_at`、`delivered_at`、`dead_at`；索引 `(forwarder_id, status, next_attempt_at)`、`(status, next_attempt_at)`、`(audit_log_id)`。死信可查可重放；失败不阻塞审计主路径（AUD-03）。 | #132 |
 
 ### 3.7 企业身份源
@@ -122,8 +122,8 @@
 | `identity_group_team_mappings` | 组到团队映射（只写团队成员）：复合主键 `(group_id, team_id)`、`created_at`；索引 `(team_id)`。 | #127/#129 |
 | `identity_group_members` | 外部组成员快照：复合主键 `(group_id, member_external_id)`、`created_at`；索引 `(member_external_id)`。 | #127/#129 |
 | `scim_tokens` | SCIM 独立 bearer token：`id`、`provider_id`（CASCADE）、`token_prefix`、`token_hash` 唯一、`last_used_at`、`revoked_at`、`created_at`、`updated_at`；索引 `(provider_id)`。轮换/撤销即时失效，历史行保留。 | #129 |
-| `oidc_auth_states` | OIDC 登录事务（state/nonce/PKCE）：`id`、`provider_id`、`state_hash` 唯一、`nonce`、`code_verifier_encrypted`（#41 信封加密保存 PKCE verifier，库内不存明文；加解密由 #41 承接）、`redirect_uri`、`return_to`、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`、`(expires_at)`。短期、一次性消费，过期由清理任务回收。 | #126 |
-| `saml_auth_requests` | SAML SP 发起请求事务：`id`、`provider_id`、`relay_state_hash` 唯一、`request_id`、`return_to`、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`。 | #128 |
+| `oidc_auth_states` | OIDC 登录事务（state/nonce/PKCE）：`id`、`provider_id`、`state_hash` 唯一、`nonce`、`code_verifier_encrypted`（#41 信封加密保存 PKCE verifier，库内不存明文；加解密由 #41 承接）、`redirect_uri`、`return_to`（写入/消费按安全基线 2.3 校验：单前导 `/` 同源相对路径，拒绝 `//host`/反斜杠/控制字符/绝对 URI）、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`、`(expires_at)`。短期、一次性消费，过期由清理任务回收。 | #126 |
+| `saml_auth_requests` | SAML SP 发起请求事务：`id`、`provider_id`、`relay_state_hash` 唯一、`request_id`、`return_to`（同 OIDC 校验规则）、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`。 | #128 |
 | `saml_assertion_replays` | SAML 断言重放去重：`id`、`provider_id`、`assertion_id`、`not_on_or_after`、`created_at`；唯一 `(provider_id, assertion_id)`；索引 `(not_on_or_after)`。跨副本一致防重放。 | #128 |
 | `sso_exchange_codes` | OIDC/SAML 回调一次性兑换码：`id`、`provider_id`、`user_id`（CASCADE）、`code_hash` 唯一、`expires_at`、`consumed_at`、`created_at`；索引 `(expires_at)`。兑换后建立本地会话。 | #126/#128 |
 | `identity_sync_runs` | LDAP/SCIM 等同步运行记录：`id`、`provider_id`（CASCADE）、`mode`（`full`/`incremental`）、`status`（`running`/`succeeded`/`failed`）、`stats`（JSON）、`error`、`started_at`、`finished_at`、`created_at`；索引 `(provider_id, started_at)`。 | #127/#129 |
@@ -132,7 +132,7 @@
 
 | 表 | 用途与关键列/约束/索引 | 承接 |
 | --- | --- | --- |
-| `notification_channels` | 通知通道：`id`、`name`、`kind`（`webhook`/`smtp`/`sendmail`/`resend`）、`config`（JSON）、可空 `secret_encrypted`、`enabled`、`allow_private_target`（默认 0，显式放行私网/环回/元数据目标并审计）、`last_test_at`、`last_test_ok`、`last_test_error`、`created_by`、`created_at`、`updated_at`；索引 `(kind, enabled)`。 | #136/#137/#138 |
+| `notification_channels` | 通知通道：`id`、`name`、`kind`（`webhook`/`smtp`/`sendmail`/`resend`）、`config`（JSON）、可空 `secret_encrypted`、`enabled`、`allow_private_target`（默认 0；置 1 仅解锁 RFC1918/回环/ULA-非元数据，元数据/链路本地/保留地址任何配置下拒绝；置 1 或测试发送写强制审计）、`last_test_at`、`last_test_ok`、`last_test_error`、`created_by`、`created_at`、`updated_at`；索引 `(kind, enabled)`。 | #136/#137/#138 |
 | `notification_deliveries` | 通知独立 outbox/投递：`id`、`channel_id`（CASCADE）、`source_event`（`stack_deploy`/`image_pull`/`image_build`/`agent_upgrade`/`quota`）、`source_id`、`dedupe_key` 唯一（终态/去重窗口）、`payload`（JSON）、`status`（`pending`/`delivering`/`succeeded`/`dead`/`suppressed`/`canceled`）、`attempts`、`next_attempt_at`、`lease_owner`/`lease_id`/`lease_expires_at`（`status=delivering` 时全非空，否则全空）、`last_error`、`created_at`、`updated_at`、`delivered_at`、`dead_at`；索引 `(channel_id, status, next_attempt_at)`、`(status, next_attempt_at)`。死信只读不重放；至少一次交付按 `dedupe_key` 幂等（NTF-02）。 | #136 |
 | `notification_suppressions` | 每通道抑制名单：复合主键 `(channel_id, recipient)`、`reason`、`created_at`、`updated_at`。 | #136/#139 |
 
@@ -148,7 +148,7 @@
 
 | 表 | 用途与关键列/约束/索引 | 承接 |
 | --- | --- | --- |
-| `system_settings` | 单行 JSON 文档：`id=1`、`version`（默认 1，条件写 `WHERE version = ?` 冲突 409）、`document`（JSON：`modules.*`、`security.*`、`agent`、`theme`、`login`、`system_name`、品牌/登录背景相对键等）、`updated_by`、`created_at`、`updated_at`。`GET /settings/public` 的 6 字段白名单与 `modules.*` fail-closed 由 service 解析生成，不另设表；`modules.*` 是唯一运营门控，无许可/capability 表。 | #68/#121/#123 |
+| `system_settings` | 单行 JSON 文档：`id=1`、`version`（默认 1，条件写 `WHERE version = ?` 冲突 409）、`document`（JSON：`modules.*`、`security.*`（含 `registration_enabled`、`single_session`、`otp_enabled`；`otp_enabled=false` 时 TOTP 自助端点 403 `FEATURE_DISABLED` 且登录不要求 TOTP，见安全基线 3.2）、`agent`、`theme`、`login`、`system_name`、品牌/登录背景相对键等）、`updated_by`、`created_at`、`updated_at`。`GET /settings/public` 的 6 字段白名单与 `modules.*` fail-closed 由 service 解析生成，不另设表；`modules.*` 是唯一运营门控，无许可/capability 表。 | #68/#121/#123 |
 | `user_preferences` | 每用户偏好：`user_id` 主键（CASCADE）、可空 `active_environment_id`（`SET NULL`，活动环境）、`locale`、`created_at`、`updated_at`。 | #71/#34 |
 | 兼容字段 | `stacks.git_url`/`git_branch`/`git_auth` 保留列但只读（写前端 422 `GIT_SOURCE_DEFERRED`）；`environment_security_policies.allow_devices` 保留列默认 1 但无实际直通效果；审计清理 `days` 兼容参数不落列。上述已回写[功能-页面-API 对齐矩阵](./specs/feature-page-api-matrix.md)兼容表。 | #31/#33 |
 
@@ -172,12 +172,12 @@
 | 项 | 旧模型 / 既有要求 | 处置 | 新落点与理由 |
 | --- | --- | --- | --- |
 | 主键与时间 | UUIDv7 主键、UTC 毫秒时间戳 | 保留 | 全部业务表 `TEXT` UUIDv7 与整数毫秒时间；SQLite `INTEGER`/PG `BIGINT` 同族。 |
-| 用户会话与吊销 | 会话、会话代际、吊销原因、单会话策略 | 改版 | 旧 JWT access/refresh 放弃（ADR 0004），改为 `user_sessions` 不透明会话 + `users.session_generation` + `revoked_reason`；Cookie/CSRF 由 #54 落地。 |
-| API Key | 只存前缀与哈希，明文仅在创建等有权限管理操作响应中返回，读取/列表不返回；个人/团队密钥与历史 | 保留 | `api_keys(token_prefix, token_hash, scope, team_id, permissions, revoked_at)`；不存明文；团队密钥权限上限与失效由 service 校验。 |
-| TOTP / 预认证 | 一次性预认证、管理员重置 | 改版 | 新增 `user_totp`（加密秘密）与 `auth_challenges`（一次性哈希、尝试次数、消费时间）；旧格式无迁移。 |
-| 团队、成员与角色 | 团队多租户、6 个内置角色模板、RBAC 防提权、最后管理员保护 | 改版 | 团队/成员/角色正规化为 `teams`、`team_members`、`roles`、`role_permissions`、`user_roles`；权限目录静态（#57），角色表达式逐行存储；旧角色数据迁移放弃。 |
-| 权限表达式 | `resource:action` 表达式与 `*` 仅平台管理员 | 保留 | `role_permissions.permission` 与 `api_keys.permissions` JSON；表达式语法与目录由 #32/#57 定稿。 |
-| 环境授权与例外 | 环境授权边、标签批量授权、限时例外、团队通道分别求值 | 保留 | `environment_grants`、`environment_tags`、`environment_grant_exceptions`（含到期与理由）；可见性与集合求值在 service 层，数据库不存权限缓存。 |
+| 用户会话与吊销 | 会话、会话代际、吊销原因、单会话策略 | 改版 | 旧 JWT access/refresh 放弃（ADR 0004），改为 `user_sessions` 不透明会话 + `users.session_generation` + `revoked_reason`；Cookie/CSRF 与重校验由 #54/#50 落地，规则见 ADR 0016 与安全基线。 |
+| API Key | 只存前缀与哈希，明文仅在创建等有权限管理操作响应中返回，读取/列表不返回；个人/团队密钥与历史 | 保留 | `api_keys(token_prefix, token_hash, scope, team_id, permissions, revoked_at)`；不存明文；Bearer 格式、权限上限与失效由 service 校验（ADR 0016）。 |
+| TOTP / 预认证 | 一次性预认证、管理员重置 | 改版 | 新增 `user_totp`（加密秘密）与 `auth_challenges`（一次性哈希、尝试次数、消费时间）；规则见 ADR 0016，旧格式无迁移。 |
+| 团队、成员与角色 | 团队多租户、6 个内置角色模板、RBAC 防提权、最后管理员保护 | 改版 | 团队/成员/角色正规化为 `teams`、`team_members`、`roles`、`role_permissions`、`user_roles`；权限目录与 6 个模板由 #32 形成草案（待评审）、#57 实现静态校验（ADR 0017），角色表达式逐行存储；旧角色数据迁移放弃。 |
+| 权限表达式 | `resource:action` 表达式与 `*` 仅平台管理员 | 保留 | `role_permissions.permission` 与 `api_keys.permissions` JSON；语法、目录与模板由 #32 形成草案（待评审，安全基线/ADR 0017）、#57 实现校验；环境范围级别与目录动作命名空间隔离。 |
+| 环境授权与例外 | 环境授权边、标签批量授权、限时例外、团队通道分别求值 | 保留 | `environment_grants`、`environment_tags`（仅批量操作选择器，不参与运行时）、`environment_grant_exceptions`（含到期与理由）；运行时范围只来自授权边与有效例外，级别 read<use<manage 与目录动作命名空间隔离，数据库不存权限缓存（ADR 0017）。 |
 | 对象归属与共享 | 对象归属唯一事实源、共享仅引用权、标签不可伪造、对账三类漂移 | 保留 | `object_ownership` 以 `(env_id, object_kind, object_id)` 唯一归属；`object_shares` 仅 `permission=reference`；服务端剥离标签；对账任务由 #66/#92 实现。 |
 | 审计日志 | 变更/拒绝/认证事件入库、敏感值打码、查询与导出 | 改版 | `audit_logs` 增加 `chain_id`/`chain_seq`/`prev_hash`/`row_hash`/`severity`/`outcome`/`actor_type`；旧库迁移与旧混合版本 seq 冲突处理不继承（矩阵第 4 节），新实现与业务同事务写入。 |
 | 审计防篡改 | 本地哈希链 + HMAC-SHA256 锚点、保留裁剪标记、密钥轮换与已知尾部/HMAC 边界 | 改版 | 新增 `audit_chains`、`audit_anchors(kind=anchor/prune)`、`audit_retention_rules`；每副本独立链，历史 `key_id` 可验签但密钥不落库；旧锚点回填不继承（ADR 0013）。 |
