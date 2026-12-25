@@ -360,48 +360,102 @@ func TestBuiltInTLS(t *testing.T) {
 }
 
 func TestStartWaitReleasesConfigLockWithoutFDLeak(t *testing.T) {
+	dataDir := t.TempDir()
 	vars := []string{
-		opsbaseline.EnvDataDir + "=" + t.TempDir(),
+		opsbaseline.EnvDataDir + "=" + dataDir,
 		opsbaseline.EnvAddr + "=127.0.0.1:0",
 		opsbaseline.EnvWorkerAddr + "=127.0.0.1:0",
 	}
+	lockPath := filepath.Join(dataDir, "containix.lock")
+	// Linux 使用 /proc/self/fd（readlink 可精确识别锁文件描述符）；
+	// macOS 仅有 /dev/fd 设备克隆，改用 flock 独占重入与监听拨号验证资源释放。
+	fdRoot := "/dev/fd"
+	if _, err := os.Stat("/proc/self/fd"); err == nil {
+		fdRoot = "/proc/self/fd"
+	}
 	openFDs := func() int {
-		entries, err := os.ReadDir("/dev/fd")
+		entries, err := os.ReadDir(fdRoot)
 		if err != nil {
-			t.Skipf("cannot inspect /dev/fd: %v", err)
+			t.Skipf("cannot inspect %s: %v", fdRoot, err)
 		}
 		return len(entries)
 	}
-	before := openFDs()
-	for i := 0; i < 5; i++ {
+	resolvedLock := lockPath
+	if p, err := filepath.EvalSymlinks(dataDir); err == nil {
+		resolvedLock = filepath.Join(p, "containix.lock")
+	}
+	openLockFDs := func() int {
+		if fdRoot != "/proc/self/fd" {
+			return -1
+		}
+		entries, err := os.ReadDir(fdRoot)
+		if err != nil {
+			return -1
+		}
+		count := 0
+		for _, e := range entries {
+			target, err := os.Readlink(filepath.Join(fdRoot, e.Name()))
+			if err == nil {
+				target = filepath.Clean(target)
+				if target == lockPath || target == resolvedLock {
+					count++
+				}
+			}
+		}
+		return count
+	}
+	runCycle := func(t *testing.T, assertClosed bool) {
+		t.Helper()
 		cfg, err := config.LoadFromEnviron(vars)
 		if err != nil {
-			t.Fatalf("cycle %d load: %v", i, err)
+			t.Fatalf("load: %v", err)
+		}
+		if assertClosed && openLockFDs() >= 0 && openLockFDs() != 1 {
+			t.Fatalf("expected exactly one open lock fd after load, got %d", openLockFDs())
 		}
 		a, err := app.New(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role))
 		if err != nil {
-			t.Fatalf("cycle %d new: %v", i, err)
+			t.Fatalf("new: %v", err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		if err := a.Start(); err != nil {
 			cancel()
-			t.Fatalf("cycle %d start: %v", i, err)
+			t.Fatalf("start: %v", err)
 		}
+		addr := a.Addr()
 		cancel()
 		if err := a.Wait(ctx); err != nil {
-			t.Fatalf("cycle %d wait: %v", i, err)
+			t.Fatalf("wait: %v", err)
 		}
-		// 不手动调用 cfg.Close()：Start/Wait 路径自身必须释放 SQLite 锁与文件描述符。
+		if assertClosed {
+			// 不手动调用 cfg.Close()：Start/Wait 路径自身必须释放 SQLite 锁与监听套接字。
+			if n := openLockFDs(); n > 0 {
+				t.Fatalf("lock fd not closed after Wait: %d", n)
+			}
+			conn, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+			if err == nil {
+				_ = conn.Close()
+				t.Fatalf("listener %s still accepts connections after Wait", addr)
+			}
+		}
+		// 验证锁已释放且可再次加载；probe 必须立即关闭以免测试自身泄漏。
 		probe, err := config.LoadFromEnviron(vars)
 		if err != nil {
-			t.Fatalf("cycle %d lock not released after Wait: %v", i, err)
+			t.Fatalf("lock not released after Wait: %v", err)
 		}
 		if err := probe.Close(); err != nil {
-			t.Fatalf("cycle %d close probe: %v", i, err)
+			t.Fatalf("close probe: %v", err)
 		}
 	}
-	if after := openFDs(); after > before+2 {
-		t.Fatalf("fd leak across Start/Wait cycles: before=%d after=%d", before, after)
+	// 预热一次并执行全部资源释放断言，避免把 Go runtime/标准库首次 socket/random
+	// 操作产生的惰性 fd（Linux netpoller epoll/eventfd 等）误判为 Start/Wait 的泄漏。
+	runCycle(t, true)
+	before := openFDs()
+	for i := 0; i < 5; i++ {
+		runCycle(t, true)
+	}
+	if after := openFDs(); after > before+1 {
+		t.Fatalf("fd growth across 5 Start/Wait cycles after warm-up: before=%d after=%d", before, after)
 	}
 }
 
