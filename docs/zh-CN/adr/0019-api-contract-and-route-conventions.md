@@ -34,9 +34,9 @@
 
 ## 后果
 
-- #39 实现 UUIDv7/UTC 毫秒/统一错误类型/字段错误/信封原语；#43 实现 `RouteMeta`、注册表、中间件顺序、访问面服务并迁移骨架 `/api/v1/version`；#42 已实现探针/指标/pprof 运维端点 handler、`ops_token` 认证/纯文本 401 例外与上下文路由标记（对应探针 `RouteMeta` 登记与校验由 #43 注册表接入）；#62 实现 `internal/contract`、`tools/openapigen`、`tools/openapicheck`、`mise run openapi-generate|openapi-check`、分页/校验/幂等/并发/批量公共组件、CI/`verify` 接入与契约测试；#38 组装中间件与启动；#49/#54/#57/#58/#60 等按码表实现领域错误；#34/#45 按第 6 节做浏览器验证与前端接入（Web UI 约定见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](./0020-web-ui-engineering-conventions.md)）；#66 定稿审计事件名并映射 `audit` token。
+- #39 实现 UUIDv7/UTC 毫秒/统一错误类型/字段错误/信封原语；#43 已落地 `internal/httpx` 的 `RouteMeta`、`Registry`、固定网关顺序、探针/首页/版本/访问面注册、`/api/v1/version` 外壳迁移与 `/api/v1/access-surface`（认证/授权/限流/CSRF/审计实现仍为可注入接口，由 #49/#54/#57/#58/#63/#66 承接）；#42 已实现探针/指标/pprof 运维端点 handler、`ops_token` 认证/纯文本 401 例外与上下文路由标记（探针 `RouteMeta` 已由 #43 注册表登记与校验）；#62 实现 `internal/contract`、`tools/openapigen`、`tools/openapicheck`、`mise run openapi-generate|openapi-check`、分页/校验/幂等/并发/批量公共组件、CI/`verify` 接入与契约测试；#38 组装中间件与启动；#49/#54/#57/#58/#60 等按码表实现领域错误；#34/#45 按第 6 节做浏览器验证与前端接入（Web UI 约定见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](./0020-web-ui-engineering-conventions.md)）；#66 定稿审计事件名并映射 `audit` token。
 - 不新增 schema/表/列：幂等复用 `tasks.idempotency_key` 与 `tasks.payload._containix_idempotency` 保留成员（worker 必须忽略 `_containix_*` 预留键），并发复用 `system_settings.version` 与各资源现有状态；游标签名密钥来自服务端配置/密钥环（#36/#38 汇总变量，不落库）；ETag 由 service 在事务内基于持久化状态计算，不落新列。
-- 当前骨架 `GET /api/v1/version` 的裸 JSON 响应属于待迁移偏差，由 #43/#62 改为统一外壳并登记元数据；在此之前文档明确标注为未实现/草案。
+- `GET /api/v1/version` 已由 #43 迁移为统一外壳并登记匿名只读元数据，不再存在裸 JSON 偏差；OpenAPI 生成与契约门禁仍由 #62 承接。
 - 矩阵中与 #32 安全基线冲突的旧表述（如 K8S-01 模块关闭 403 `FEATURE_DISABLED`、FILE-01 小写 `node_required`）已按 ADR 0017/本文统一修订；下游新增错误码/`data` 字段必须走契约变更评审。
 - 测试落点见[API 契约规格](../specs/api-contract.md)第 9 节；`mise run verify` 在 #62 后增加 `openapi-check`，`docs-check` 继续校验双语镜像/链接/ADR 索引。
 - 风险与未决：草案待评审；OpenAPI 3.2.1 工具生态较新（门禁采用自实现检查器）；ETag 计算成本/事务锁语义需各领域 service 验证；幂等 JCS 规范化黄金向量、`tasks.payload` 保留成员与游标签名密钥配置需评审（#36/#38 汇总配置）；幂等键保留窗口与任务保留策略绑定；htmx 4.0.2 的 `hx-status:422`、`HX-Redirect` 在 401、纯 `<hx-partial>` 与 `HX-Request-Type` 语义需 #34/#45 浏览器测试确认（`HX-Trigger` 在 `finally` 处理所有响应、仅 3xx 不处理响应头已核对 4.0.2 源码）；错误码全集随下游领域补全但不得改名既有码。

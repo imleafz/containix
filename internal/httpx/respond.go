@@ -85,6 +85,9 @@ func WriteError(w http.ResponseWriter, r *http.Request, appErr *core.Error, requ
 		writePlainError(w, status, statusText+"\n")
 	default:
 		mapping := core.HTMLMappingOf(appErr, requestID)
+		if mapping.Code == core.CodeUnauthenticated && isHTMXRequest(r) {
+			mapping.SetLoginRedirect(r.URL.RequestURI())
+		}
 		for k, vals := range mapping.Headers() {
 			w.Header().Del(k)
 			for _, v := range vals {
@@ -99,16 +102,36 @@ func WriteError(w http.ResponseWriter, r *http.Request, appErr *core.Error, requ
 			message = http.StatusText(status)
 		}
 		code := string(mapping.Code)
+		fieldsHTML := renderHTMLFieldErrors(mapping.Fields)
 		w.WriteHeader(status)
 		if isHTMXFragmentRequest(r) {
-			_, _ = w.Write([]byte(`<div role="alert" data-error-code="` + html.EscapeString(code) + `">` + html.EscapeString(message) + `</div>` + "\n"))
+			_, _ = w.Write([]byte(`<div role="alert" data-error-code="` + html.EscapeString(code) + `">` +
+				html.EscapeString(message) + fieldsHTML + `</div>` + "\n"))
 			return
 		}
 		title := html.EscapeString(http.StatusText(status))
 		_, _ = w.Write([]byte("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>" +
 			title + "</title></head><body><main id=\"app\"><h1>" + title + "</h1><p>" +
-			html.EscapeString(message) + "</p></main></body></html>\n"))
+			html.EscapeString(message) + "</p>" + fieldsHTML + "</main></body></html>\n"))
 	}
+}
+
+// renderHTMLFieldErrors 将与 API data.fields 同源的字段错误渲染为转义后的 HTML 列表，
+// 保证页面/片段与 JSON 外壳字段集合一致且不回显未转义输入/秘密。
+func renderHTMLFieldErrors(fields []core.FieldError) string {
+	if len(fields) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`<ul data-error-fields>`)
+	for _, field := range fields {
+		name := html.EscapeString(SanitizeText(field.Field, 128))
+		code := html.EscapeString(SanitizeText(string(field.Code), 64))
+		msg := html.EscapeString(SanitizeText(field.Message, 256))
+		b.WriteString(`<li data-field="` + name + `" data-code="` + code + `">` + msg + `</li>`)
+	}
+	b.WriteString(`</ul>`)
+	return b.String()
 }
 
 // isHTMXFragmentRequest 按 API 契约 §6.1 判断 htmx 片段表示：必须同时满足

@@ -30,6 +30,12 @@
 
 [部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md) 与 [ADR 0023/0024](../adr/README.md) 的可执行基线与端点声明位于 `internal/opsbaseline`，测试随 `mise run test`/`mise run verify` 运行（默认地址/端口、探针/指标/pprof 保护与 pprof 默认关闭、配置变量 `CONTAINIX_` 前缀与唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定与默认超时）。该包不实现配置加载、HTTP 中间件、指标采集、CLI 调用或镜像构建；#38 配置/启动矩阵、#42 可观测性/中间件、#122 存储探测、#103/#104 扫描适配、#117/#118 Helm 后端、#153 镜像、#154 部署资产、#156 发布/SBOM/签名、#157 许可/脱敏与 #155 运维文档必须在各自 issue 将规格 §6–§9 转化为单元/规格/集成/镜像检查并接入 `mise run verify` 与 CI。CLI 适配器测试使用假二进制，不要求本机安装 Helm/Trivy；#38 已落地 `internal/config` 与 `internal/app` 的配置/角色启动矩阵测试；#42 已落地 `internal/metrics`、`internal/httpx` 与 `internal/server`/`internal/app` 的可观测性/中间件测试（请求 ID、脱敏日志与采样、指标暴露与低基数、`/metrics` 保护、CSP/安全头/HSTS/CORS、可信代理、请求体 413、`/ready` 真实 SQLite 临时库 + 存储写探测/5s 缓存/排空立即 503、pprof 保护），均随 `mise run test`/`mise run verify` 运行；在其余 issue 完成前，不视为完整运维/镜像验收已实现。
 
+## 路由注册表与访问面门禁（#43，已落地）
+
+- 唯一注册入口 `internal/httpx.Registry`：`RouteMeta.Validate()` 在注册时同步校验全部字段/枚举/路径/组合约束与固定探针元数据（含 `probe.*` id/operation_id、唯一 `/debug/pprof/` 固定前缀白名单、`ops_token` 仅限固定探针 GET、尾斜杠/catch-all 拒绝、根路径 `/` 仅 page/fragment GET/HEAD），非法/重复 `id`/`operation_id`/`(method,path)` 或空 handler 导致启动 fail-closed（`server.NewHandler` 返回错误，不监听端口）；`Snapshot`/`Lookup` 只读深拷贝供 `/access-surface`、测试与 #62 OpenAPI 生成使用。
+- 已注册路由覆盖断言随 `mise run test`/`mise run verify` 运行（`internal/server/registry_test.go`、`internal/httpx/routemeta_test.go`、`internal/httpx/registry_test.go`、`internal/api/accesssurface_test.go`）：当前 server 注册 7 条元数据（4 固定探针 + `api.version.get` + `api.access_surface.get` + `page.home`；worker 仅 4 探针），全部元数据完整且与 `internal/opsbaseline` 一致；`/api/v1/version` 匿名统一外壳；`/access-surface` 互斥作用域 422（字段 `team_id`，`code=required`/`conflict`）、未知/非法参数 422、不可访问作用域 403、同源校验 403、过滤与菜单输出稳定；网关门禁顺序（模块门控认证前 404 与未注册同体、阶段一/二限流 429 与限流器错误 fail-open、混合凭据 401、CSRF/Origin 403/默认 fail-closed、授权 403/防枚举 404、elevation 规则、审计 token 钩子）与 HTML/htmx/API/探针错误响应面、405 Allow、尾斜杠 404 不重定向、静态资源豁免与现有安全头/日志/指标回归均由测试固化。
+- 真实认证/授权/限流/CSRF/审计落库与 OpenAPI 生成分别由 #49/#54/#57/#58/#63/#66/#62 注入或实现；在它们落地前，默认认证/授权/模块门控/CSRF fail-closed、限流器缺省不计数，不宣称这些下游能力已实现。
+
 ## Crypto 与 no-SM 门禁（#37 草案，待评审）
 
 [密码套件、私有装配与密钥环规格](../specs/crypto-suite-and-keyring.md)与 [ADR 0025](../adr/0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）固定公开构建不得包含国密/私有实现，并提供纯 Go 检查工具 `tools/cryptocheck`：

@@ -17,6 +17,8 @@
 
 页面与 API 调用同一 service 层；HTML/片段/API/机器路由必须在路由表中声明认证、权限、CSRF、模块门控、审计、限流、并发与幂等元数据；`/access-surface` 与菜单/路由守卫/后端拒绝同源。安全基线（Cookie 会话、API Key、权限目录与访问面、SSRF/上传/路径、CSP/安全头/CORS/脱敏）见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)。
 
+固定请求链由 `internal/httpx` 基础中间件与 `Registry` 路由网关实现（#43 已落地 `RouteMeta` 校验、注册表、路由匹配/405/404、固定网关顺序、探针/首页/版本/访问面注册、`/api/v1/version` 统一外壳与 `/api/v1/access-surface`）；认证、授权、模块门控、两阶段限流、CSRF 校验、elevation 与审计落库通过可注入接口由 #49/#54/#57/#58/#63/#66 实现，未注入时认证/授权/模块门控/CSRF 按 fail-closed 返回 401/403/404（限流器未注入不计流）。静态资源 `/static/*` 显式豁免 `RouteMeta`（不登记/不限流/不审计/不进访问面菜单），仍经基础中间件获得安全头/CSP/缓存/ETag/HEAD。
+
 JSON API 的版本化、响应外壳、错误码、分页/过滤、幂等/并发/批量、OpenAPI 3.2.1 生成与校验门禁、路由元数据与 htmx 4 响应约定见[API 契约、错误模型与路由约定](./specs/api-contract.md)与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）；契约以 Go 源码/路由描述符为事实源生成 `docs/openapi/openapi-v1.json` 并在 CI 比对实现与契约。
 
 Web 页面由 templ 组件库（primitive/layout/feature/page）渲染，页面与 htmx 片段共用 service/授权与错误翻译；HTML/片段响应遵循显式属性继承、`HX-Request-Type`、`hx-status:422` 错误片段、`<hx-partial>`/`HX-Trigger` 与 SSE 片段流约定，JS 仅用于封闭清单的交互岛，静态资源由 esbuild/Tailwind 构建为内容哈希并经 `go:embed` 内嵌（无 CDN）；主题/白标 token、locale、文案与无障碍/浏览器矩阵见[Web UI 工程规范](./specs/web-ui-conventions.md)与 [ADR 0020](./adr/0020-web-ui-engineering-conventions.md)（草案，待评审）。

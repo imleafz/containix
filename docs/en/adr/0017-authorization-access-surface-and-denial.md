@@ -41,7 +41,7 @@ Normative catalog, templates, metadata fields and denial matrix are in the [Secu
 ## Consequences
 
 - Each request reads multiple authorization tables and evaluates them (request-scoped memoization allowed), increasing database reads in exchange for immediate revocation, multi-replica consistency and a simple invalidation model. Indexing/batching is allowed but must not relax fact sources or time boundaries.
-- The route registry becomes a mandatory contract: #43 builds metadata and coverage tests first; #60 verifies pages/fragments/APIs/machine routes all declare permissions and no privilege leak; new routes without metadata fail tests.
+- The route registry becomes a mandatory contract: #43 landed `RouteMeta`/`Registry`/fixed gateway gate ordering, the `/api/v1/version` envelope migration, `/api/v1/access-surface` and coverage tests; #60 continues verifying pages/fragments/APIs/machine routes all declare permissions and no privilege leak; new routes without metadata fail tests. Real authentication/authorization/rate-limit/CSRF/audit implementations are still injected by downstream #49/#54/#57/#58/#63/#66.
 - #57 implements the permission catalog/templates as static validation; catalog changes must sync the Security Baseline and tests; `*` and platform-only boundaries are pinned by tests.
 - `config:share`/`secret:share` can be granted only by platform-channel roles; team owners need a platform admin. Team self-service sharing is narrower than some legacy behavior, an intentional tightening.
 - Object-layer 404 internal audits may create many denial records; handle with #66 retention/drop policy; rate-limit rejections are not audited to avoid flooding.
