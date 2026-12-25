@@ -1,0 +1,166 @@
+package primitive
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/imleafz/containix/internal/i18n"
+)
+
+// Column / TableCell / TableRow / TableProps 提供强类型表格 Props，
+// 不含 any/map[string]any；未知与已知 0 通过 Known 显式区分。
+type Column struct {
+	Key      string
+	Label    string
+	Sortable bool
+	SortDir  SortDirection
+	SortHref string
+	Numeric  bool
+}
+
+type TableCell struct {
+	Text   string
+	Known  bool // 仅 Numeric 列为 true 时展示数值，false 展示“未知”
+	Count  int64
+	Href   string
+	Badge  *BadgeProps
+	Muted  bool
+}
+
+type TableRow struct {
+	ID    string
+	Cells []TableCell
+}
+
+type TableProps struct {
+	ID          string
+	Caption     string
+	Columns     []Column
+	Rows        []TableRow
+	State       ViewState
+	Empty       *EmptyStateProps
+	Error       *ErrorStateProps
+	Loading     *LoadingStateProps
+	CaptionHidden bool
+}
+
+templ Table(p TableProps) {
+	<div id={ p.ID } class="cx-table-wrap">
+		if p.State == StateEmpty && p.Empty != nil {
+			@EmptyState(*p.Empty)
+		} else if p.State == StateError && p.Error != nil {
+			@ErrorState(*p.Error)
+		} else if p.State == StateLoading {
+			if p.Loading != nil {
+				@LoadingState(*p.Loading)
+			} else {
+				@LoadingState(LoadingStateProps{Message: i18n.T(ctx, "state.loading")})
+			}
+		} else {
+			<table class="cx-table">
+				<caption class={ "cx-caption" + ternary(p.CaptionHidden, " cx-sr-only", "") }>{ p.Caption }</caption>
+				<thead>
+					<tr>
+						for _, col := range p.Columns {
+							<th
+								scope="col"
+								class={ ternary(col.Numeric, "cx-num", "") }
+								{ sortAttrs(col.SortDir)... }
+							>
+								if col.Sortable && SafePath(col.SortHref) != "" {
+									<a class="cx-sort-link" href={ SafePath(col.SortHref) }>
+										{ col.Label }
+										@SortHint(col.SortDir)
+									</a>
+								} else {
+									{ col.Label }
+								}
+							</th>
+						}
+					</tr>
+				</thead>
+				<tbody>
+					for _, row := range p.Rows {
+						<tr id={ row.ID }>
+							for idx, cell := range row.Cells {
+								<td class={ cellClass(idx, p.Columns, cell) }>
+									if cell.Badge != nil {
+										@Badge(*cell.Badge)
+									} else if cell.Href != "" {
+										if u := SafePath(cell.Href); u != "" {
+											<a href={ u }>{ cell.Text }</a>
+										} else {
+											{ cell.Text }
+										}
+									} else if numericColumn(idx, p.Columns) {
+										if cell.Known {
+											{ formatInt(cell.Count) }
+										} else {
+											{ i18n.T(ctx, "common.unknown") }
+										}
+									} else {
+										{ cell.Text }
+									}
+								</td>
+							}
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+	</div>
+}
+
+func ternary(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+// sortAttrs 仅返回固定的 aria-sort 枚举值（无用户输入/style/on*）。
+func sortAttrs(dir SortDirection) templ.Attributes {
+	switch dir {
+	case SortAscending:
+		return templ.Attributes{"aria-sort": "ascending"}
+	case SortDescending:
+		return templ.Attributes{"aria-sort": "descending"}
+	default:
+		return nil
+	}
+}
+
+func numericColumn(idx int, cols []Column) bool {
+	return idx >= 0 && idx < len(cols) && cols[idx].Numeric
+}
+
+func cellClass(idx int, cols []Column, cell TableCell) string {
+	classes := []string{}
+	if numericColumn(idx, cols) {
+		classes = append(classes, "cx-num")
+	}
+	if cell.Muted {
+		classes = append(classes, "cx-muted")
+	}
+	if len(classes) == 0 {
+		return ""
+	}
+	return strings.Join(classes, " ")
+}
+
+func formatInt(n int64) string {
+	// 使用 strconv；按 locale 的数字分组由 #149 i18n.FormatNumber 统一扩展。
+	return strconv.FormatInt(n, 10)
+}
+
+templ SortHint(dir SortDirection) {
+	<span class="cx-sort-hint">
+		if dir == SortAscending {
+			({ i18n.T(ctx, "table.sort_ascending") })
+		} else if dir == SortDescending {
+			({ i18n.T(ctx, "table.sort_descending") })
+		} else {
+			(<span class="cx-sr-only">{ i18n.T(ctx, "table.sortable") }</span>↕)
+		}
+	</span>
+}

@@ -97,6 +97,12 @@ func WriteError(w http.ResponseWriter, r *http.Request, appErr *core.Error, requ
 		w.Header().Set("Content-Type", contentTypeHTML)
 		w.Header().Set("Cache-Control", core.CacheControlNoStore)
 		w.Header().Del("WWW-Authenticate")
+		if r != nil {
+			if render := htmlErrorRenderer(r.Context()); render != nil {
+				render(w, r, mapping)
+				return
+			}
+		}
 		message := SanitizeText(mapping.Message, 256)
 		if strings.TrimSpace(message) == "" {
 			message = http.StatusText(status)

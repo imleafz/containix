@@ -71,7 +71,7 @@
 - 页面与片段一律先用 `templ` 渲染到缓冲区，成功后再写状态码、头和响应体；不得直接把未缓冲的 `templ.Component` 写入 `http.ResponseWriter` 导致错误时半截 HTML。渲染错误返回通用 500（不泄露模板路径/堆栈/用户数据）并记录 `request_id`。
 - 不用 templ 的 `WithStreaming()`/`templ.Flush()` 输出普通页面（保持状态码/头可改、错误可回退）；SSE 流由服务端逐事件缓冲渲染片段后按 SSE 帧写出（第 3.6 节）。
 - 片段响应是完整 HTML 片段（`text/html; charset=utf-8`），带稳定根元素 id 以匹配目标；不得包含 `<!DOCTYPE>`、`<html>`、`<head>`、`<body>`、`<script>`、`<style>`（非页面）、`style="..."`、`on*`/`hx-on*`、`js:`/`javascript:` 属性值或 `<hx-partial>` 之外的布局壳。
-- 页面 `layout` 统一输出 `<!DOCTYPE html>`、`<html lang="<locale>" data-theme="<system|light|dark>">`、`<meta name="csrf-token" content="<token>">`（或 `<body hx-headers:inherited=...>`，二选一由 #45 定稿；同一页面不双写）、`<meta name="viewport" content="width=device-width, initial-scale=1">`、标题、资源 `<link>`/`<script nonce>`、skip link、`<main id="main" tabindex="-1">`。
+- 页面 `layout` 统一输出 `<!DOCTYPE html>`、`<html lang="<locale>" data-theme="<system|light|dark>">`、`<meta name="viewport" content="width=device-width, initial-scale=1">`、标题、资源 `<link>`/`<script nonce>`、skip link、`<main id="main" tabindex="-1">`。#45 已定稿：CSRF 仅通过 `<body hx-headers:inherited>` 传递（JSON 由 Go `encoding/json` 生成），**同一页面不双写** `<meta name="csrf-token">`；表单另含隐藏 `_csrf` 字段以兼容无 JS/非 htmx 提交。
 
 ## 3. htmx 4 约定
 
@@ -107,7 +107,7 @@
 - **其他错误（403/404/409/412/413/415/428/429/5xx）**：非 htmx 返回整页错误状态（保留布局/导航，不泄露内部细节；429 带整数秒 `Retry-After`；404 防枚举）。htmx 请求返回与请求主目标兼容的错误状态片段（根元素 id 与目标容器稳定匹配，含本地化说明与安全的返回/重试链接）；除上述 401 登录跳转外不发送 `HX-Redirect`，且非 2xx 一律不发送 `HX-Trigger`（422 及其他错误不得携带 `HX-Trigger`/`HX-Redirect`，否则 htmx 在状态码/`hx-status:422` 前处理 `HX-Redirect` 会破坏错误交换）。若触发元素显式声明了 `hx-status` 覆盖（如 `hx-status:429="target:#toast-region"`），响应片段形状须匹配该目标。
 - **`HX-Trigger`**：仅 2xx 响应发送；值必须是合法 JSON 对象（事件名以 `containix-` 前缀，如 `{"containix-toast":{"level":"success","message":"已保存"}}`）或逗号分隔的事件名列表；事件名稳定、无用户输入；消息由服务端按当前 locale 生成纯文本；不含秘密。监听端注意标量事件的 detail 为 `{value: ...}`，对象事件 detail 为对象本身，`target` 键保留给选择器（htmx 源行为）。禁止在 3xx/4xx/5xx 发送或依赖 `HX-Trigger`。
 - **`HX-Redirect`/`HX-Location`**：业务跳转仅 2xx，唯一例外是未认证/会话失效 401 登录跳转按 §3.3/API 契约 6.4 携带 `HX-Redirect`；422 及其他错误不得携带 `HX-Redirect`/`HX-Location`（否则在状态码/`hx-status:422` 前被处理会破坏错误交换）。`HX-Redirect` 用于整页强制重载/登录/登出/语言切换等；`HX-Location` 仅用于同源 GET 站内导航（参数只传路径或受控 JSON，不传用户可构造的绝对 URL）；目标必须经同源相对路径校验，禁止开放重定向。htmx 4 在 3xx 不处理响应头，所以 htmx 请求不得依赖 303/302 完成业务跳转。`HX-Push-Url`/`HX-Replace-Url`/`HX-Reswap`/`HX-Retarget`/`HX-Reselect`/`HX-Refresh` 未在 [API 契约规格](./api-contract.md) 约定，v0.1.0 页面模板默认不使用；需要时必须先更新契约/浏览器测试。
-- **登出/会话失效**：htmx 登出可返回 204 + `Clear-Site-Data` 后由客户端整页跳转，或 2xx + `HX-Redirect: /login`（需浏览器测试确认），由 #45 选定并固定；会话过期 401 走上述登录跳转；不得在片段中渲染旧用户数据。
+- **登出/会话失效**：#45 选定 htmx 会话失效/登出跳转使用 2xx + `HX-Redirect: /login?return_to=...`（与 401 登录跳转一致，由真实 Chrome 验证）；会话过期 401 走上述登录跳转；不得在片段中渲染旧用户数据。真实登出端点的 `Clear-Site-Data` 与会话吊销仍由 #50/#55 实现。
 
 ### 3.4 多区域更新：`<hx-partial>`、OOB 与 morph
 
@@ -125,15 +125,15 @@
 - **不加载 `hx-csp` 扩展**：它要求所有 htmx 元素带与页面 nonce 匹配的 `hx-nonce` 并在片段响应重写 nonce；本规范通过禁止内联脚本/eval 特性、templ 转义与 CSP 达成同等或更强边界。未来若确需 htmx eval 依赖特性，必须另立 ADR 采用 `hx-csp` + `safeEval:true` + 证据链，不得回退 `unsafe-eval`。
 - **`style` 属性**：模板/片段/服务端生成的 HTML 不得包含 `style="..."`；运行时 JS 只能通过 CSSOM 属性赋值（如 `el.style.height = ...`，CSP 实测允许）或 class/`adoptedStyleSheets` 调整样式，禁止 `setAttribute("style", ...)`。唯一允许的内联样式块是页面 head 中带每响应 nonce 的主题/品牌 token `<style nonce>`（内容来自服务端验证过的 token，见第 7 节）。
 - **脚本 nonce 与读取**：页面 `<script src="/static/generated/app-<hash>.js" defer nonce="{nonce}">` 由服务端渲染 nonce；岛运行时从该 script 元素的 `.nonce` IDL 属性读取当前页 nonce（不写入 URL、日志或非 nonce 属性）。片段响应各自带 CSP 头，但片段不得依赖执行脚本或内联样式；被 htmx 交换进页面后沿用主页 CSP。
-- 原 `internal/ui/page.templ` 骨架中的固定 `/static/app.css`、`/static/app.js` 路径与无 nonce 写法是待迁移偏差，由 #45/#46 替换，不得沿用。
+- 原 `internal/ui/page.templ` 骨架已由 #45 删除；过渡期页面按 `<script src="/static/app.js" defer nonce>`、`<link rel="stylesheet" href="/static/app.css">` 注入（#46 将迁移到内容哈希清单并移除固定路径）。
 
 ### 3.6 SSE 流与 HTML 片段渲染
 
 - **单一事件流**：可续传流固定为 `GET /api/v1/events/stream`（`RouteMeta` surface=`sse`、auth=`session`、rate_limit=`exempt`，按 [API 契约规格](./api-contract.md)与 [ADR 0010](../adr/0010-sse-cursor-and-reconnect.md)）。非 htmx/API 客户端得到 JSON SSE 事件流（OpenAPI `text/event-stream` + `StreamEvent`，游标/`reset`/心跳按 ADR 0010/NF-05）；不得新增另一条可续传 SSE URL。
 - **htmx HTML 片段表示**：同一路由仅当 `HX-Request: true` 且 `HX-Request-Type: partial` 且 `Accept`（大小写/空白规则按 HTTP）**包含** `text/html`（不要求精确相等；核心初始 `text/html`，加载 `hx-sse` 后为 `text/html, text/event-stream`）时，选择 HTML 片段表示：`Content-Type: text/event-stream; charset=utf-8`，非 `text/html` 全页响应；非 htmx（含 API、`Accept: text/event-stream`、`*/*`）始终返回 JSON SSE。响应必须带 `Cache-Control: no-store`、安全头（SSE 非 HTML CSP 基线）与 `Vary: Accept, HX-Request, HX-Request-Type, Cookie`；HTML 片段表示属于页面/htmx 表示，不进入公开 OpenAPI 的 `StreamEvent` 约束，但共享同一路由元数据、认证/授权、模块门控、游标与 `id:` 语义。预连接认证失败按 [API 契约规格](./api-contract.md) 6.4 返回 401 JSON 外壳（不发送 `HX-Redirect`/`WWW-Authenticate`），客户端 htmx SSE 小助手负责跳转登录页。
 - **连接与交换**：页面使用 `<div id="sse-activity" hx-sse:connect="/api/v1/events/stream?<已声明过滤参数>" hx-swap="none" hidden aria-hidden="true"></div>`（连接元素不得是 `<body>`，确保 `HX-Request-Type: partial`；`hidden` 元素仍被 htmx 处理）；不接受未声明的查询参数（服务端按契约校验，非法返回 422/400）。默认 `hx-trigger="load"`，重连参数由 §3.1 配置。每个 HTTP 响应只建立一条连接；活动中心/页面离开由 `hx-sse` 清理（`htmx:sse:close`）。`hx-sse` 用 fetch 流而非 `EventSource`，同源 Cookie 自动携带，CSP `connect-src 'self'` 允许；`Origin`/CSRF 语义遵循[安全基线](./security-baseline.md) 2.3。
-- **无 `event:` 的 HTML 片段消息**：`data:` 为一个完整 HTML 片段，根为一个或多个 `<hx-partial hx-target="#id" hx-swap="...">...</hx-partial>`（htmx 按源逻辑转为 template partial）；不得包含 `<script>`/`<style>`/`style=`/事件处理器，不得发送不完整 HTML；所有文本经 templ 转义与本地化；如需表单字段，片段内表单携带服务端当前 CSRF token。单条消息渲染后大小必须受控（模板不得在单个事件渲染无界列表；服务端对渲染缓冲设明确上限并在超限时记录告警、**不发送截断 HTML**，按下一 `reset`/权威快照恢复；上限值与降级断言由 #45/#47 落地）。
-- **`reset` 命名事件**：服务端发送 `event: reset`、`id: <新基线游标>`、`data: {"reason":"cursor_expired|cursor_ahead|auth_changed","oldest_retained":"...","latest":"..."}`（字段按 ADR 0010/NF-05；数据是 JSON 对象）。因为它带 `event:`，`hx-sse` 不交换而是派发名为 `reset` 的 DOM 事件（detail `{data, id}`，bubbles）；客户端小助手监听并处理：认定失效时整页重新加载或回到登录（`auth_changed`）；若页面有未保存编辑（岛通过 `data-dirty="true"` 标记），先显示可访问的提示（`role="alert"`/`<dialog>`，提供“重新加载/取消”），用户确认后重载；不得继续消费失效后的增量，也不得静默丢弃用户输入。`reset` 之后流按新基线继续，客户端必须从权威快照重建状态。
+- **无 `event:` 的 HTML 片段消息**：`data:` 为一个完整 HTML 片段，根为一个或多个 `<hx-partial hx-target="#id" hx-swap="...">...</hx-partial>`（htmx 按源逻辑转为 template partial）；不得包含 `<script>`/`<style>`/`style=`/事件处理器，不得发送不完整 HTML；所有文本经 templ 转义与本地化；如需表单字段，片段内表单携带服务端当前 CSRF token。单条消息渲染后大小必须受控（模板不得在单个事件渲染无界列表；服务端对渲染缓冲设明确上限并在超限时记录告警、**不发送截断 HTML**，按下一 `reset`/权威快照恢复；#45 已将上限定为 64 KiB（`htmxresp.MaxSSEFragmentBytes`），降级与流式连接断言由 #47/#151 落地）。
+- **`reset` 命名事件**（#45 已对齐小助手事件名为 `reset`，与 `hx-sse` 派发一致）：服务端发送 `event: reset`、`id: <新基线游标>`、`data: {"reason":"cursor_expired|cursor_ahead|auth_changed","oldest_retained":"...","latest":"..."}`（字段按 ADR 0010/NF-05；数据是 JSON 对象）。因为它带 `event:`，`hx-sse` 不交换而是派发名为 `reset` 的 DOM 事件（detail `{data, id}`，bubbles）；客户端小助手监听并处理：认定失效时整页重新加载或回到登录（`auth_changed`）；若页面有未保存编辑（岛通过 `data-dirty="true"` 标记），先显示可访问的提示（`role="alert"`/`<dialog>`，提供“重新加载/取消”），用户确认后重载；不得继续消费失效后的增量，也不得静默丢弃用户输入。`reset` 之后流按新基线继续，客户端必须从权威快照重建状态。
 - **帧格式**：所有 SSE 事件由服务端统一写入器输出：`id:`（每个数据事件与 `reset` 必填，值为游标，不透明字符串）、可选 `event: reset`、每个换行前加 `data: `（支持多行片段，不得让片段中的空行提前结束事件）、末尾空行。心跳 `: ping` 每 15s；起始 `retry: 3000`。命名事件（如 `reset`）不交换；`hx-sse` 只对无名 `data:` 执行交换。单次连接不重发已发送游标之前的事件；游标校验/截断/补发/授权重校验由 #44/ADR 0010 实现，#45/#47/#151 覆盖测试。
 - **重连与背景**：`hx-sse` 默认 `pauseOnBackground:true` 会在页面隐藏时关闭流并在可见时带 `Last-Event-ID` 重连；服务端按 `Last-Event-ID > ?cursor > 无游标` 处理。`sse.reconnectDelay` 配为 3s，避免默认 500ms 过密重连；`retry: 3000` 同时保留给 JSON/API 客户端。重连可能落到任意副本，不依赖粘性会话。
 - **JSON 表示**：非 htmx SSE 的帧使用 `data: <StreamEvent JSON>`（含事件类型/负载/游标语义由 #44/#62 在契约内定稿）；`reset`/心跳/授权行为与 HTML 表示一致。
@@ -142,7 +142,7 @@
 
 ### 4.1 组件库分层
 
-目标目录结构（#45 落地；当前 `internal/ui` 单包骨架由 #45 拆分，生成 `*_templ.go` 与 `.templ` 同包提交）：
+目标目录结构（#45 已落地 `internal/ui`、`internal/ui/primitive`、`internal/ui/layout`、`internal/ui/page`、`internal/ui/htmxresp`、`internal/ui/errorpage`、`internal/ui/csrf` 与 `internal/i18n`；生成 `*_templ.go` 与 `.templ` 同包提交；`feature` 层与业务页面随 #58/#70/#147 扩展）：
 
 | 层 | 位置（建议包） | 职责 | 禁止 |
 | --- | --- | --- | --- |
@@ -206,7 +206,7 @@ v0.1.0 只允许以下 JS 岛；新增岛必须先更新本文/ADR 并评审：
 
 ### 5.3 事件通信与数据边界
 
-- **服务端 → 客户端**：(a) 服务端渲染的 `data-*` 属性/Props；(b) 2xx 响应的 `HX-Trigger` JSON 事件（§3.3）；(c) SSE 命名事件（htmx 派发 DOM 事件，detail `{data, id}` 或 `hx-sse` 文档所述 `{connection, message}` 事件名）；(d) htmx 生命周期事件 `htmx:after:process`/`htmx:after:swap`/`htmx:before:cleanup` 等。应用事件统一 `containix-` 前缀（如 `containix-toast`、`containix-activity`、`containix-refresh`、`containix-reset`）；不得使用 `htmx:` 前缀作为自定义事件名。事件 detail 只含展示所需纯文本/结构化无秘密数据，不得含 HTML 字符串或 token；监听端用 `textContent`/属性赋值，不拼 `innerHTML`。
+- **服务端 → 客户端**：(a) 服务端渲染的 `data-*` 属性/Props；(b) 2xx 响应的 `HX-Trigger` JSON 事件（§3.3）；(c) SSE 命名事件（htmx 派发 DOM 事件，detail `{data, id}` 或 `hx-sse` 文档所述 `{connection, message}` 事件名）；(d) htmx 生命周期事件 `htmx:after:process`/`htmx:after:swap`/`htmx:before:cleanup` 等。应用事件统一 `containix-` 前缀（如 `containix-toast`、`containix-activity`、`containix-refresh`；SSE `reset` 由 hx-sse 派发同名 DOM 事件，不另造 `containix-reset`）；不得使用 `htmx:` 前缀作为自定义事件名。事件 detail 只含展示所需纯文本/结构化无秘密数据，不得含 HTML 字符串或 token；监听端用 `textContent`/属性赋值，不拼 `innerHTML`。
 - **客户端 → 服务端**：正常写操作通过 htmx 表单/`hx-post` 或小助手 `fetch` 同源请求（`credentials: "same-origin"`、`X-CSRF-Token` 从页面读取、`Accept` 明确、`Content-Type` 明确）；响应只接受本页约定的状态码/片段/头；不把 JSON API 页面化调用作为渲染通道（API Key/JSON API 面向自动化，页面用 Cookie 会话 + service）。
 - **客户端内部**：岛之间不共享可变全局 store；需要协作时由页面上层小助手通过 `document.dispatchEvent(new CustomEvent("containix-...", {detail}))` 或明确 DOM 元素事件转发，detail 只读、无秘密；监听必须随岛销毁清理。页面级 `data-*` 状态（如 `data-dirty="true"`）用于 `reset` 提示。
 - **CSRF/凭据**：CSRF token 通过服务端渲染 meta/`hx-headers` + 表单隐藏字段提供；小助手 `fetch` 写请求发送 `X-CSRF-Token`；不得从 `localStorage` 读 token，不把会话/CSRF 打印到日志；token 变更/登出后旧页面请求应得 401/403 且按 §3.3 处理。
@@ -252,7 +252,7 @@ v0.1.0 只允许以下 JS 岛；新增岛必须先更新本文/ADR 并评审：
 ### 7.2 主题注入与非页面外置
 
 - 每个 HTML 响应生成新的 CSP nonce；主题/白标 token 在 `<head>` 的本地 CSS `<link>` 之后经带 nonce 的 `<style nonce="{nonce}">` 注入，且**只注入经过服务端校验/规范化的声明**：品牌主色等为 6 位十六进制颜色（`^#[0-9a-fA-F]{6}$`）、圆角为 0..32 的整数映射为 `px`/rem，token 名固定常量；不得拼接任意 CSS/用户输入，不写 `style="..."` 属性，不把 token 写入 `<script>` 或 URL。默认（无白标配置）只渲染静态 CSS，不产生内联 `<style>`。
-- 注入点仅限品牌可覆盖的变量（例如 `--cx-brand-primary-light`/`--cx-brand-primary-dark`、对应前景色、`--cx-radius-brand`），由静态 token 层映射到语义 token；缺失/非法/读取失败时回退默认 token，不产生半套主题。品牌主色的亮/暗成对与写路径对比度（文本 4.5:1）由 #121 校验；前端渲染还需保证焦点环等非文本对比度 ≥3:1——若注入的主色与背景/表面不足 3:1，`--cx-color-focus-ring` 回退到满足对比的默认 focusing token，并在设置页提示（焦点环 3:1 仅前端提示，符合矩阵 BRAND-01）。
+- 注入点仅限品牌可覆盖的变量（例如 `--cx-brand-primary-light`/`--cx-brand-primary-dark`、对应前景色、`--cx-radius-brand`），由静态 token 层映射到语义 token；缺失/非法/读取失败时回退默认 token，不产生半套主题。#45 布局已强制亮/暗主色成对校验（单侧有效即双双回退）、用 `RadiusProvided` 区分未提供与显式 `0px`，Logo 仅接受 `/files/branding/<单层安全文件名>`（拒绝百分号编码与点段）。品牌主色的亮/暗成对与写路径对比度（文本 4.5:1）由 #121 校验；前端渲染还需保证焦点环等非文本对比度 ≥3:1——若注入的主色与背景/表面不足 3:1，`--cx-color-focus-ring` 回退到满足对比的默认 focusing token，并在设置页提示（焦点环 3:1 仅前端提示，符合矩阵 BRAND-01）。
 - 页面 head 不内联可执行脚本；主题模式已由服务端 cookie 决定，无首屏 FOUC 脚本需求；若未来增加首屏脚本必须为本地哈希 bundle + nonce，且不能使用内联脚本。
 - 公共/认证页面与设置页同源使用同一 token 集；不允许页面局部覆盖 token 形成第二主题。
 
@@ -285,7 +285,7 @@ v0.1.0 只允许以下 JS 岛；新增岛必须先更新本文/ADR 并评审：
 - **切换方式**：`POST /preferences/locale`（普通表单 POST，非 JSON API；字段 `_csrf`、`locale`、`return_to`，`action` 同源相对路径）：
   - CSRF/Origin 按[安全基线](./security-baseline.md) 2.3（会话/公开表单）校验；`return_to` 只接受通过同源相对路径校验的值，否则回退 `/`（防止开放重定向）。
   - `locale` 非支持值返回 422（整页表单错误或本地化 422 页面）；合法时设置 `__Host-containix_locale`；若已认证则通过 service 更新 `user_preferences.locale`（复用既有表，不新增 schema）。
-  - 非 htmx 返回 `303 See Other` 到 `return_to`；无名 `no-store`；不返回 JSON。若使用 htmx 提交，仅 2xx + `HX-Redirect`，同一业务语义由 #45 选定并做浏览器测试（v0.1.0 默认普通表单 303 最简）。
+  - 非 htmx 返回 `303 See Other` 到 `return_to`；`Cache-Control: no-store`；不返回 JSON。若使用 htmx 提交，仅 2xx + `HX-Redirect`；#45 已选定并实现两者，且经真实 Chrome 与 OpenChamber Web 验证（已认证用户偏好表更新仍由 #149 接入）。
   - 页面上的语言切换控件是原生表单（含 `_csrf` 与 `return_to=当前相对路径`），无 JS 也可用。
 - 切换 locale 必须整页重载/重定向（服务端渲染语言变化），不尝试局部字符串替换；htmx 片段只使用请求解析出的 locale。
 

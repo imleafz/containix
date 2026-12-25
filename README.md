@@ -24,4 +24,4 @@ Server configuration uses `CONTAINIX_*` environment variables; see [.env.example
 - [中文文档索引](./docs/zh-CN/README.md)
 - [Language selector](./docs/README.md)
 
-The web UI is server-rendered with templ and htmx 4. A versioned JSON API is also provided for automation and API keys; both surfaces share the same service layer.
+The web UI is server-rendered with templ and htmx 4. `/` currently serves a system overview and component-gallery page demonstrating the shared layout, locale/theme switching, CSRF, `hx-status:422` validation fragments, `<hx-partial>` multi-region updates and `HX-Trigger` conventions (#45); business pages follow in later issues. A versioned JSON API is also provided for automation and API keys; both surfaces share the same service layer.

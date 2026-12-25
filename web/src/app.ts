@@ -1,5 +1,134 @@
-// 浏览器运行时入口。htmx 4 负责 HTML 片段，JS 仅保留少量交互岛。
+// 浏览器运行时入口：htmx 4 + hx-sse + 少量 CSP 安全小助手（Web UI 工程规范 §3.1/§5.1）。
+// 禁止 CDN、内联脚本、eval/new Function、innerHTML 与 setAttribute("style", ...)。
 import "htmx.org";
+import "htmx.org/dist/ext/hx-sse";
 
-// 终端、YAML 编辑器、图表、上传等交互岛在此逐步注册。
-export {};
+declare const htmx: {
+  config: Record<string, unknown>;
+  on(event: string, listener: (evt: Event) => void): void;
+};
+
+// htmx 4.0.2：implicitInheritance 保持默认 false；includeIndicatorCSS=false 由本地 CSS 控制。
+htmx.config.includeIndicatorCSS = false;
+htmx.config.morphIgnore = ["data-htmx-powered", "style"];
+htmx.config.sse = {
+  reconnectDelay: "3s",
+  reconnectMaxDelay: "60s",
+  reconnectJitter: 0.3,
+  pauseOnBackground: true,
+};
+
+type ToastDetail = { level?: string; message?: string };
+
+export function setupDialogs(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>("[data-dialog-open]").forEach((trigger) => {
+    if (trigger.dataset.dialogReady === "true") return;
+    trigger.dataset.dialogReady = "true";
+    trigger.addEventListener("click", () => {
+      const id = trigger.dataset.dialogOpen;
+      if (!id) return;
+      const dialog = document.getElementById(id);
+      if (!(dialog instanceof HTMLDialogElement)) return;
+      const restore = () => trigger.focus({ preventScroll: true });
+      dialog.addEventListener("close", restore, { once: true });
+      dialog.showModal();
+    });
+  });
+
+  root.querySelectorAll<HTMLElement>("[data-dialog-close]").forEach((button) => {
+    if (button.dataset.dialogCloseReady === "true") return;
+    button.dataset.dialogCloseReady = "true";
+    button.addEventListener("click", () => {
+      button.closest("dialog")?.close();
+    });
+  });
+}
+
+export function setupPrefForms(root: ParentNode): void {
+  root.querySelectorAll<HTMLFormElement>("[data-pref-form]").forEach((form) => {
+    if (form.dataset.prefReady === "true") return;
+    form.dataset.prefReady = "true";
+    const select = form.querySelector("select");
+    select?.addEventListener("change", () => form.requestSubmit());
+  });
+}
+
+// htmx 4 交换 422 错误块后，将字段标为 aria-invalid 并关联 aria-describedby，聚焦错误汇总；
+// 成功替换干净表单（错误汇总为空）时清除旧 ARIA 状态并把焦点移至新结果标题。
+export function applyValidationFocus(root: ParentNode, afterSwap = false): void {
+  root.querySelectorAll<HTMLElement>('[role="alert"][id$="-errors"]').forEach((summary) => {
+    const formId = summary.id.slice(0, -"-errors".length);
+    const form = document.getElementById(formId);
+    const hasErrors = !!summary.textContent && !!summary.textContent.trim();
+    if (!hasErrors) {
+      form?.querySelectorAll<HTMLElement>('[aria-invalid="true"]').forEach((control) => {
+        control.removeAttribute("aria-invalid");
+        const described = (control.getAttribute("aria-describedby") || "")
+          .split(/\s+/).filter((id) => id && id !== summary.id);
+        if (described.length) control.setAttribute("aria-describedby", described.join(" "));
+        else control.removeAttribute("aria-describedby");
+      });
+      return;
+    }
+    summary.querySelectorAll<HTMLElement>("[data-field]").forEach((item) => {
+      const field = item.dataset.field;
+      if (!field || !form) return;
+      const control = form.querySelector<HTMLElement>(
+        `[name="${CSS.escape(field)}"], #${CSS.escape(formId + "-" + field)}`,
+      );
+      if (!control) return;
+      control.setAttribute("aria-invalid", "true");
+      const described = (control.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+      // 422 片段仅交换错误汇总容器，关联到该容器（始终存在），避免悬空 id 引用。
+      const errId = summary.id;
+      if (!described.includes(errId)) described.push(errId);
+      control.setAttribute("aria-describedby", described.join(" "));
+    });
+    summary.focus({ preventScroll: true });
+    summary.scrollIntoView({ block: "nearest" });
+  });
+
+  if (afterSwap) {
+    const result = document.getElementById("demo-result");
+    const summary = document.getElementById("demo-form-errors");
+    if (result && (!summary || !summary.textContent?.trim()) && result.textContent?.trim()) {
+      result.focus({ preventScroll: true });
+    }
+  }
+}
+
+export function setupToastListener(): void {
+  document.addEventListener("containix-toast", (event) => {
+    const detail = (event as CustomEvent<ToastDetail>).detail;
+    if (!detail || typeof detail.message !== "string") return;
+    const region = detail.level === "danger"
+      ? document.getElementById("toast-region-error")
+      : document.getElementById("toast-region");
+    if (!region) return;
+    const node = document.createElement("div");
+    node.className = "cx-toast";
+    node.textContent = detail.message; // 纯文本，不拼 HTML
+    region.append(node);
+  });
+
+  // hx-sse 对 `event: reset` 派发名为 "reset" 的 DOM 事件（detail {data, id}）；
+  // 完整脏表单提示/401 跳转由 #82/#151 实现，骨架先整页重载以取得权威快照。
+  document.addEventListener("reset", () => window.location.reload());
+}
+
+function init(root: ParentNode, afterSwap = false): void {
+  setupDialogs(root);
+  setupPrefForms(root);
+  applyValidationFocus(root, afterSwap);
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => init(document));
+} else {
+  init(document);
+}
+setupToastListener();
+// 标记本地小助手已装载，供 E2E 等待就绪（非业务状态，不写入 URL/日志）。
+document.documentElement.dataset.uiReady = "true";
+// htmx 4 的 htmx:after:swap 事件 detail 为 { ctx }；小助手幂等扫描整个文档。
+htmx.on("htmx:after:swap", () => init(document, true));

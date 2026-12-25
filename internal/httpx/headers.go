@@ -37,6 +37,18 @@ func CSPNonce(ctx context.Context) string {
 	return nonce
 }
 
+// HTMLErrorRenderer 渲染 HTML/htmx 错误页或片段；WriteError 已先设置状态码、
+// 安全头与 core.HTMLError.Headers()，渲染器只写出响应体。
+type HTMLErrorRenderer func(w http.ResponseWriter, r *http.Request, e core.HTMLError)
+
+func htmlErrorRenderer(ctx context.Context) HTMLErrorRenderer {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(ctxKeyHTMLErrorRenderer).(HTMLErrorRenderer)
+	return fn
+}
+
 // SecurityHeadersMiddleware 设置安全基线 §8.1 的通用安全头、CSP、HSTS 与默认
 // no-store；CSP 依据响应 Content-Type 在 WriteHeader 时选择 HTML nonce 版本或非
 // HTML 默认版本；CORS 恒同源，剥离任何 Access-Control-Allow-*/Expose/Max-Age 头。
@@ -59,6 +71,9 @@ func securityHeaders(env *middlewareEnv) Middleware {
 				return
 			}
 			ctx := context.WithValue(r.Context(), ctxKeyNonce, nonce)
+			if env.opts.HTMLErrorRenderer != nil {
+				ctx = context.WithValue(ctx, ctxKeyHTMLErrorRenderer, env.opts.HTMLErrorRenderer)
+			}
 			writer := &securityHeadersWriter{
 				ResponseWriter: w,
 				htmlCSP:        CSPHTML(nonce),

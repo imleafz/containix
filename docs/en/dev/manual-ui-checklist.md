@@ -4,6 +4,8 @@
 
 Use OpenChamber Web for optional or edge screens. Keep screenshots in `.tmp/screenshots/`; do not add them to CI.
 
+- #45 baseline checked via OpenChamber Web (Chrome 156) and chromedp (Chrome 159) on the root system/component gallery page: theme and locale switching, demo form 422 swap and focus, `<hx-partial>` multi-region updates, `HX-Trigger` toast, and native `<dialog>`, with no console errors and zero CSP violations (evidence in `.tmp/screenshots/`, not committed). Remaining items continue in #147–#152.
+
 - Login, logout, session expiry and CSRF-protected forms
 - Navigation, locale switch, theme and white-label branding
 - List tables: filters, pagination, column state, empty and error states (including unknown vs known 0)

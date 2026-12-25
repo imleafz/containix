@@ -1,0 +1,40 @@
+package errorpage
+
+import (
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/layout"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+templ errorFragment(state primitive.ErrorStateProps, formErrors templ.Component, retryAfter string, retry primitive.ButtonProps) {
+	<div id="error-fragment" data-error-status="true">
+		@primitive.ErrorState(state)
+		if retryAfter != "" {
+			<p role="status">{ retryAfter }</p>
+		}
+		if formErrors != nil {
+			@formErrors
+		}
+		@primitive.Button(retry)
+	</div>
+}
+
+templ errorPage(shell layout.ShellProps, pageTitle string, state primitive.ErrorStateProps, formErrors templ.Component, retryAfter, requestID string, retry primitive.ButtonProps) {
+	<section class="cx-error-page">
+		<h1>{ pageTitle }</h1>
+		@primitive.ErrorState(state)
+		if retryAfter != "" {
+			<p role="status">{ retryAfter }</p>
+		}
+		if formErrors != nil {
+			@formErrors
+		}
+		<div class="cx-error-actions">
+			@primitive.Button(retry)
+			@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "error.return_home"), Href: "/"})
+		</div>
+		if requestID != "" {
+			<p class="cx-muted">{ i18n.T(ctx, "error.request_id", i18n.Vars{"id": requestID}) }</p>
+		}
+	</section>
+}

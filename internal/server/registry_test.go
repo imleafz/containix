@@ -41,8 +41,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 7 {
-		t.Fatalf("registered routes = %d, want 7: %+v", len(metas), metas)
+	if len(metas) != 10 {
+		t.Fatalf("registered routes = %d, want 10: %+v", len(metas), metas)
 	}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}

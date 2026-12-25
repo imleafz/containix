@@ -34,6 +34,7 @@ const (
 	ctxKeyState ctxKey = iota
 	ctxKeyRequestID
 	ctxKeyNonce
+	ctxKeyHTMLErrorRenderer
 )
 
 // RequestState 是一次请求的可变元数据，供中间件与下游（#43 路由元数据/处理器）

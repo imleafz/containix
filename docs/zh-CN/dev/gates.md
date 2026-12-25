@@ -55,4 +55,8 @@
 
 ## Web 与文档门禁（#34 草案，待评审）
 
-Web UI 工程规范（[ADR 0020](../adr/0020-web-ui-engineering-conventions.md)、[Web UI 工程规范](../specs/web-ui-conventions.md)）要求 #45/#46 将以下检查纳入 `mise run verify` 与 CI，并由 #150/#151 复审：i18n 文案目录缺键/多余键/占位符一致性；资源 manifest 与内容哈希确定性、`//go:embed` 清单完整性；静态规则禁止 CDN、内联脚本/样式、`style` 属性、`on*`/`hx-on`/`js:`/`javascript:`；页面/片段 `Vary`、`Cache-Control: no-store`、仅 2xx `HX-Trigger`、422/401 约定与 CSP nonce 响应测试；`templ generate` 生成代码漂移检查（`*_templ.go` 与 `.templ` 同步）；chromedp 关键 E2E（#151）。当前 `mise run verify` 只包含既有格式、lint、单测与 `docs-check`；上述 Web 检查在对应 issue 落地前不视为已存在。
+Web UI 工程规范（[ADR 0020](../adr/0020-web-ui-engineering-conventions.md)、[Web UI 工程规范](../specs/web-ui-conventions.md)）要求 #45/#46 将以下检查纳入 `mise run verify` 与 CI，并由 #150/#151 复审：i18n 文案目录缺键/多余键/占位符一致性；资源 manifest 与内容哈希确定性、`//go:embed` 清单完整性；静态规则禁止 CDN、内联脚本/样式、`style` 属性、`on*`/`hx-on`/`js:`/`javascript:`；页面/片段 `Vary`、`Cache-Control: no-store`、仅 2xx `HX-Trigger`、422/401 约定与 CSP nonce 响应测试；`templ generate` 生成代码漂移检查（`*_templ.go` 与 `.templ` 同步）；chromedp 关键 E2E（#151）。
+
+**资产前置条件（#45 审阅修复）**：`mise run verify` 在干净检出下无需前端构建产物（`internal/ui/static/app.js`/`app.css` 未入库，单测仅在产物存在时断言其可服务）；`mise run test-e2e` 需要浏览器加载 htmx，任务自动执行 `pnpm -C web install --frozen-lockfile && mise run assets`，CI `e2e` 与 nightly `e2e`/`test` job 也显式执行该前置步骤。
+
+**#45 已落地**：`internal/i18n` 双语文案校验（键集合/占位符/重复键/空值）、`internal/ui` 模板与 `web/src` 静态安全扫描、`internal/ui/{primitive,layout,htmxresp,errorpage,page,csrf}` 与 `internal/server` 的渲染/响应约定测试随 `mise run test` 运行；`e2e/ui_flow_test.go`（`CONTAINIX_E2E=1`）在真实 Chrome 验证主题/locale 切换、422 片段与 ARIA 聚焦、`<hx-partial>` 多区域更新、`HX-Trigger` Toast、原生 `<dialog>` 与 CSP 零违规。仍待 #46 落地内容哈希 manifest/确定性构建与 `templ generate` 漂移门禁，#149/#150/#151 扩展完整文案、无障碍与全量浏览器套件；过渡期仍使用固定 `/static/app.css`、`/static/app.js`，不代表 #46 资产管线验收完成。

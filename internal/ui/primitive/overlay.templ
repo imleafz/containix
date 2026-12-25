@@ -1,0 +1,110 @@
+package primitive
+
+import "github.com/imleafz/containix/internal/i18n"
+
+// ModalProps 使用原生 <dialog> 提供焦点限制与 Esc 关闭；动作通过普通表单 POST 回退，
+// data-dialog-open / data-dialog-close 由本地小助手处理（不生成内联脚本）。
+type ModalProps struct {
+	ID          string
+	Title       string
+	Description string
+	CloseLabel  string
+}
+
+templ Modal(p ModalProps, body templ.Component, footer templ.Component) {
+	<dialog id={ p.ID } class="cx-dialog" aria-labelledby={ p.ID + "-title" } if p.Description != "" { aria-describedby={ p.ID + "-desc" } }>
+		<div class="cx-dialog-header">
+			<h2 id={ p.ID + "-title" }>{ p.Title }</h2>
+			<button type="button" class="cx-btn cx-btn-ghost" data-dialog-close aria-label={ p.CloseLabel }>
+				@IconClose()
+			</button>
+		</div>
+		if p.Description != "" {
+			<p id={ p.ID + "-desc" } class="cx-muted">{ p.Description }</p>
+		}
+		<div class="cx-dialog-body">
+			@body
+		</div>
+		if footer != nil {
+			<div class="cx-dialog-footer">
+				@footer
+			</div>
+		}
+	</dialog>
+}
+
+// ConfirmDialogProps 是服务端渲染的确认对话框（含 CSRF 隐藏字段，不依赖浏览器弹窗）。
+type ConfirmDialogProps struct {
+	ID          string
+	Title       string
+	Description string
+	Action      string
+	CSRF        string
+	SubmitLabel string
+	CancelLabel string
+}
+
+templ ConfirmDialog(p ConfirmDialogProps) {
+	@Modal(ModalProps{ID: p.ID, Title: p.Title, Description: p.Description, CloseLabel: p.CancelLabel}, emptyBody(), confirmFooter(p))
+}
+
+templ emptyBody() {
+}
+
+templ confirmFooter(p ConfirmDialogProps) {
+	if action := SafePath(p.Action); action != "" {
+		<form id={ p.ID + "-form" } method="post" action={ action } class="cx-inline-form"
+			hx-post={ action } hx-target={ "#" + p.ID } hx-swap="outerHTML">
+			@HiddenCSRF(p.CSRF)
+			<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ p.CancelLabel }</button>
+			<button type="submit" class="cx-btn cx-btn-danger">{ p.SubmitLabel }</button>
+		</form>
+	} else {
+		<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ p.CancelLabel }</button>
+	}
+}
+
+// AccordionItem 是可访问的原生 <details>/<summary> 折叠项。
+type AccordionItem struct {
+	ID      string
+	Title   string
+	Content templ.Component
+}
+
+templ Accordion(items []AccordionItem) {
+	<div class="cx-accordion">
+		for _, item := range items {
+			<details id={ item.ID } class="cx-accordion-item">
+				<summary>{ item.Title }</summary>
+				<div class="cx-accordion-content">
+					if item.Content != nil {
+						@item.Content
+					}
+				</div>
+			</details>
+		}
+	</div>
+}
+
+// TabItem 是语义化标签项（使用链接 GET 回退，不依赖 JS 状态仓库）。
+type TabItem struct {
+	Label  string
+	Href   string
+	Active bool
+}
+
+templ Tabs(items []TabItem, label string) {
+	<nav class="cx-tabs" aria-label={ label }>
+		<ul>
+			for _, item := range items {
+				<li>
+					@Link(LinkProps{Label: item.Label, Href: item.Href, Active: item.Active, Class: "cx-tab"})
+				</li>
+			}
+		</ul>
+	</nav>
+}
+
+templ DefaultCloseLabel() {
+	{ i18n.T(ctx, "common.close") }
+}
