@@ -8,7 +8,7 @@
 >
 > 来源快照：旧实现（Rust 版）私有仓库的审阅快照（具体仓库位置与提交标识仅保存在评审归档，按[发布脱敏口径](../dev/release.md)不写入公开文档），在本次工作树以浅克隆查阅：`.tmp/containix-rust-old/`（不入库，仅作审阅输入）。依据文件：`docs/SPEC.md`（声明版本 v0.10.0，更新 2026-11-23）、`docs/KNOWN_LIMITATIONS.md`（同版本/日期）、`docs/specs/01..28`、`contract/openapi-3.0.3.json`（366 path+method、244 条路径）、`crates/http/src/routes/access_surface.rs`、`crates/authz/src/catalog.rs`、`crates/http/src/settings.rs`。
 >
-> 关系：产品范围见[产品规格](../spec.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)与 [ADR](../adr/README.md)，测试分层见[测试](../dev/testing.md)，人工界面验收见[人工界面验收清单](../dev/manual-ui-checklist.md)。具体 OpenAPI 契约、错误外壳与路由元数据由 #33/#43 定稿；权限目录与认证细节由 #32 定稿；schema 由 #31 定稿；本文只固定功能面映射与处置，不替代这些文档。
+> 关系：产品范围见[产品规格](../spec.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)与 [ADR](../adr/README.md)，测试分层见[测试](../dev/testing.md)，人工界面验收见[人工界面验收清单](../dev/manual-ui-checklist.md)。具体 OpenAPI 契约、错误外壳与路由元数据由 #33/#43 定稿；权限目录与认证细节由 #32 定稿；schema 已由 #31 定稿（见[数据模型](../data-model.md)）；本文只固定功能面映射与处置，不替代这些文档。
 >
 > 约定：页面路由写完整规范路径，不带 locale 前缀；本地化前缀/切换方式由 Web 工程规范（#34/#45）决定。API 路径统一省略 `/api/v1` 前缀后**完整书写**，不省略资源段、环境前缀或对象段（例：`/environments/{envId}/files/content`，而非 `/files/content`）；SSE 事件流同样位于 `/api/v1/events/stream`（表中按本约定写作 `/events/stream`）。非 `/api/v1` 路由（`/health`、`/ready`、`/metrics`、`/internal/...`）写完整根路径。权限表达式沿用旧实现 `resource:action` 命名，最终目录与动作集以 #32/#57 为准。
 
@@ -156,8 +156,8 @@
 
 | 项 | 处置 | 行为约定 | 落点 |
 | --- | --- | --- | --- |
-| Stack Git 来源字段 `git_url` / `git_branch` / `git_auth` | 兼容保留（只读） | 创建/更新携带任一非空值在写库前 422 `GIT_SOURCE_DEFERRED`；无 Git 页签/表单；既有记录只读回显且部署/重部署同样 422；列是否保留由 schema #31 决定，API 行为固定 | DKR-07、#31、#99 |
-| 环境安全策略 `allow_devices` | 兼容保留（保留字段） | 继续出现在策略 JSON/DB，默认 `true`，响应与更新可接受，但 `devices` 直通已移出，不再产生实际放行效果；新 UI 不把它作为有效控制项 | ENV-03、第 5 节 |
+| Stack Git 来源字段 `git_url` / `git_branch` / `git_auth` | 兼容保留（只读） | 创建/更新携带任一非空值在写库前 422 `GIT_SOURCE_DEFERRED`；无 Git 页签/表单；既有记录只读回显且部署/重部署同样 422；#31 已定稿 `stacks` 保留三列（`git_auth` 仅存密文信封，不存明文），API 行为固定 | DKR-07、#31、#99 |
+| 环境安全策略 `allow_devices` | 兼容保留（保留字段） | 继续出现在策略 JSON/DB，默认 `true`，响应与更新可接受，但 `devices` 直通已移出，不再产生实际放行效果；新 UI 不把它作为有效控制项；#31 已定稿为 `environment_security_policies.allow_devices` 列 | ENV-03、第 5 节 |
 | 审计清理 `POST /api/v1/audit/cleanup {days}` | 兼容保留 | `days` 作为本次默认桶（1..3650，缺省 90），分级规则仍优先生效；空体/非法 JSON/未知字段/越界 422；后续以保留规则为主入口 | AUD-04 |
 | WebSocket 子协议 `containix.exec.binary.v1` | 兼容保留 | 客户端 offer 且服务端回显后使用二进制帧（1 字节流标识 + 原始字节）；不协商则保持文本帧 + resize 控制帧；不得强制新帧破坏旧客户端 | DKR-02、K8S-03 |
 | 隧道扩展 `x-containix-service: files` / `tcp` | 兼容保留 | 协议版本仍为 v1，不新增消息类型；Agent 未声明能力时服务端不拨号（节点文件跳过/Helm 写 503 `HELM_AGENT_MODE_UNSUPPORTED` + `agent_capability_missing`） | ENV-08、FILE-01、HELM-02、#35 |
@@ -228,7 +228,7 @@
 
 | 事项 | 承接 issue | 约定 / 待定 |
 | --- | --- | --- |
-| 单初始 schema 的表与列（含 `stacks.git_*` 是否落列、`allow_devices`、outbox/审计/配额/身份/扫描表） | #31 | 功能面矩阵已固定行为；列取舍与索引在 schema 定稿时回写本文兼容表 |
+| 单初始 schema 的表与列（含 `stacks.git_*` 是否落列、`allow_devices`、outbox/审计/配额/身份/扫描表） | #31（已定稿） | 功能面已固定行为；表列/索引形状见[数据模型](../data-model.md)与 `schema/*.sql`，兼容字段列取舍已回写第 4 节，形状断言见 `tools/schemacheck` |
 | 认证/会话/CSRF/API Key 载体、break-glass 头、限流档位、权限目录与角色表达式 | #32/#54/#57/#58 | 本文的权限名称为目标表达式；最终目录、动作集与头格式以 #32 为准 |
 | API 契约、错误外壳、错误码全集、分页/过滤、OpenAPI 3.2.1 校验与路由注册表 | #33/#43/#62 | `/api/v1` 保留；外壳与错误码是否逐字沿用旧实现由 #33 决定；每个 HTML/API 路由必须在路由表声明认证/权限/CSRF/审计元数据 |
 | Web 工程规范：页面路由/locale 前缀、htmx 4 片段、422 片段、静态资源、JS 岛、主题/白标注入 | #34/#45/#46 | 本文页面路径为规范路径；locale 前缀、片段 URL 与组件分层由 Web 规范统一 |
@@ -242,5 +242,5 @@
 ## 7. 本文验收与变更纪律
 
 - 本文为双语文档，`mise run docs-check` 校验镜像、语言切换链接、相对链接与索引；合并前 `mise run verify` 必须通过。
-- 评审通过前状态保持“草案，待评审”；评审时必须逐项确认第 3–5 节处置，尤其是 #33 对外壳/错误码、#31 对兼容字段、#35 对 K8s exec 帧的定稿。
+- 评审通过前状态保持“草案，待评审”；评审时必须逐项确认第 3–5 节处置，尤其是 #33 对外壳/错误码、#31 已落于[数据模型](../data-model.md)的兼容字段列、#35 对 K8s exec 帧的定稿。
 - 能力新增、移除或变更时，同步更新本矩阵、双语镜像、[规格索引](./README.md) 与对应 ADR/规格，不得只改代码。
