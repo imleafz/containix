@@ -471,7 +471,7 @@ CONTAINIX_PPROF_ENABLED=false
 
 | 资产 | 位置 | 备份责任与方式 | 恢复要点 |
 | --- | --- | --- | --- |
-| SQLite 数据库（+WAL/SHM/锁） | `<DATA_DIR>/containix.db`、`containix.db-wal`、`containix.db-shm`、`containix.lock`（本地文件系统，禁止网络 FS） | 本应用不自动备份；使用 SQLite 在线备份 API（§7.2）或停服后复制整个 `DATA_DIR`；`containix.lock` 无需恢复 | 停服恢复；在线快照恢复时删除旧 `-wal`/`-shm`；校验 `PRAGMA integrity_check`、`/ready` 200。 |
+| SQLite 数据库（+WAL/SHM/锁） | `<DATA_DIR>/containix.db`、`containix.db-wal`、`containix.db-shm`、`containix.lock`（本地文件系统，禁止网络 FS；#40 Store 在打开前将数据库/锁文件收紧为 0600，WAL/SHM 随数据库文件权限，`DATA_DIR` 目录应保持 0750 或更严格） | 本应用不自动备份；使用 SQLite 在线备份 API（§7.2）或停服后复制整个 `DATA_DIR`；`containix.lock` 无需恢复 | 停服恢复；在线快照恢复时删除旧 `-wal`/`-shm`；校验 `PRAGMA integrity_check`、`/ready` 200。 |
 | PostgreSQL | 外部数据库（CI 基线 18.x） | 原生 `pg_dump`/`pg_dumpall`（逻辑）或 `pg_basebackup`+WAL 归档/PITR（物理）；HA 副本不是备份 | 停应用写入/维护窗口恢复；`pg_restore`/PITR 到目标后启动应用并校验 `/ready`、schema 形状。 |
 | 共享文件 `STORAGE_DIR` | 共享卷（HA 必选显式绝对非默认路径） | 与数据库**成对一致性**备份；必须采用以下之一：①静默窗口（暂停写入/覆盖/删除/孤儿 GC）内完成数据库与存储成对快照；②不可变/版本化对象存储且删除/GC 保留窗口严格大于备份时间差 Δ 与恢复目标窗口；③卷级一致性快照/双写暂停覆盖数据库与存储。**仅“先数据库快照、后存储快照”只覆盖创建竞态，不防止删除/覆盖/GC 导致快照引用缺失** | 与数据库快照成对恢复；先恢复存储再启动应用；恢复后必须验证数据库对象键无缺失引用（`/ready` 写探测、公开品牌/头像等读取正常）；孤儿文件由清理/GC 处理。 |
 | 密钥环 `CONTAINIX_KEYRING_FILE` | 只读挂载的 Secret/文件，不在 DB/STORAGE_DIR/镜像中 | **单独**加密离线备份（含所有历史 `key_id` 与密钥），不放入数据库/存储备份包；密钥轮换保留旧 key；访问受控 | 与数据库/存储配套但分开存储恢复；丢失将导致 `*_encrypted` 列不可解密（TOTP/kubeconfig/入网/仓库凭据等）与锚点不可验证；恢复后验证加解密/验签。 |

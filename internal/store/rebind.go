@@ -6,7 +6,15 @@ import (
 )
 
 // rebind converts canonical '?' placeholders into PostgreSQL $1..$n positions.
-// It skips quoted strings/identifiers, comments and dollar-quoted strings.
+// It skips quoted strings/identifiers, line/block comments (including nested
+// block comments), E'...' escape strings, dollar-quoted strings, and the
+// PostgreSQL JSON operators ?| and ?&.
+//
+// Limitation: the standalone PostgreSQL JSONB '?' operator is not
+// distinguishable from a placeholder and must not be used here; the schema
+// stores JSON in TEXT columns and the data model forbids JSONB-specific
+// behaviour. Callers needing exotic PostgreSQL-only SQL should keep it in a
+// separate internal helper rather than passing '?' to the shared Store API.
 func rebind(query string) string {
 	if !strings.Contains(query, "?") {
 		return query
@@ -16,35 +24,21 @@ func rebind(query string) string {
 	position := 0
 	for i := 0; i < len(query); {
 		ch := query[i]
+		if (ch == 'E' || ch == 'e') && i+1 < len(query) && query[i+1] == '\'' {
+			if i == 0 || !isIdentPart(query[i-1]) {
+				j := scanSingleQuoted(query, i+1, true)
+				b.WriteString(query[i:j])
+				i = j
+				continue
+			}
+		}
 		switch ch {
 		case '\'':
-			j := i + 1
-			for j < len(query) {
-				if query[j] == '\'' {
-					if j+1 < len(query) && query[j+1] == '\'' {
-						j += 2
-						continue
-					}
-					j++
-					break
-				}
-				j++
-			}
+			j := scanSingleQuoted(query, i, false)
 			b.WriteString(query[i:j])
 			i = j
 		case '"':
-			j := i + 1
-			for j < len(query) {
-				if query[j] == '"' {
-					if j+1 < len(query) && query[j+1] == '"' {
-						j += 2
-						continue
-					}
-					j++
-					break
-				}
-				j++
-			}
+			j := scanDoubleQuoted(query, i)
 			b.WriteString(query[i:j])
 			i = j
 		case '-':
@@ -64,12 +58,7 @@ func rebind(query string) string {
 			i++
 		case '/':
 			if i+1 < len(query) && query[i+1] == '*' {
-				end := strings.Index(query[i+2:], "*/")
-				if end < 0 {
-					b.WriteString(query[i:])
-					return b.String()
-				}
-				j := i + 2 + end + 2
+				j := scanBlockComment(query, i)
 				b.WriteString(query[i:j])
 				i = j
 				continue
@@ -89,6 +78,11 @@ func rebind(query string) string {
 			b.WriteByte(ch)
 			i++
 		case '?':
+			if i+1 < len(query) && (query[i+1] == '|' || query[i+1] == '&') {
+				b.WriteByte('?')
+				i++
+				continue
+			}
 			position++
 			b.WriteByte('$')
 			b.WriteString(strconv.Itoa(position))
@@ -99,6 +93,69 @@ func rebind(query string) string {
 		}
 	}
 	return b.String()
+}
+
+func isIdentPart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func scanSingleQuoted(s string, quoteIdx int, backslashEscapes bool) int {
+	j := quoteIdx + 1
+	for j < len(s) {
+		if backslashEscapes && s[j] == '\\' && j+1 < len(s) {
+			j += 2
+			continue
+		}
+		if s[j] == '\'' {
+			if j+1 < len(s) && s[j+1] == '\'' {
+				j += 2
+				continue
+			}
+			return j + 1
+		}
+		j++
+	}
+	return len(s)
+}
+
+func scanDoubleQuoted(s string, quoteIdx int) int {
+	j := quoteIdx + 1
+	for j < len(s) {
+		if s[j] == '"' {
+			if j+1 < len(s) && s[j+1] == '"' {
+				j += 2
+				continue
+			}
+			return j + 1
+		}
+		j++
+	}
+	return len(s)
+}
+
+func scanBlockComment(s string, start int) int {
+	depth := 1
+	j := start + 2
+	for j < len(s) {
+		if j+1 < len(s) {
+			pair := s[j : j+2]
+			switch pair {
+			case "/*":
+				depth++
+				j += 2
+				continue
+			case "*/":
+				depth--
+				j += 2
+				if depth == 0 {
+					return j
+				}
+				continue
+			}
+		}
+		j++
+	}
+	return len(s)
 }
 
 func isDollarTagStart(c byte) bool {

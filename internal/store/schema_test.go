@@ -160,3 +160,16 @@ func TestSchemaRejectsUnknownTables(t *testing.T) {
 		})
 	})
 }
+
+func TestSQLiteRejectsUnknownTrigger(t *testing.T) {
+	db := newSQLiteTestDB(t)
+	s := db.init(t)
+	mustExec(t, s, "CREATE TRIGGER alien_trigger AFTER INSERT ON users BEGIN SELECT 1; END")
+	ctx := context.Background()
+	if err := s.VerifySchema(ctx); !errors.Is(err, ErrUnknownTables) {
+		t.Fatalf("VerifySchema error=%v, want ErrUnknownTables", err)
+	}
+	if err := s.Initialize(ctx); !errors.Is(err, ErrUnknownTables) {
+		t.Fatalf("Initialize error=%v, want ErrUnknownTables", err)
+	}
+}

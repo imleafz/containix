@@ -56,6 +56,9 @@ func acquireSQLiteLock(lockPath string, held *os.File) (*os.File, bool, error) {
 		if err != nil || !os.SameFile(info, heldInfo) {
 			return nil, false, errors.New("store: held lock file does not match the sqlite data directory")
 		}
+		if err := os.Chmod(lockPath, 0o600); err != nil {
+			return nil, false, errors.New("store: cannot secure sqlite process lock")
+		}
 		if err := registerLockKey(lockPath); err != nil {
 			return nil, false, err
 		}
@@ -69,6 +72,11 @@ func acquireSQLiteLock(lockPath string, held *os.File) (*os.File, bool, error) {
 	if err != nil {
 		unregisterLockKey(lockPath)
 		return nil, false, errors.New("store: cannot open sqlite process lock")
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		unregisterLockKey(lockPath)
+		return nil, false, errors.New("store: cannot secure sqlite process lock")
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
@@ -124,6 +132,30 @@ func validateSQLitePath(path string) (absPath, lockPath string, err error) {
 	return absPath, lockPath, nil
 }
 
+func prepareSQLiteFile(absPath string) error {
+	if info, err := os.Lstat(absPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("store: sqlite path must not be a symlink")
+		}
+		if info.IsDir() {
+			return errors.New("store: sqlite path is a directory")
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("store: cannot inspect sqlite path")
+	}
+	f, err := os.OpenFile(absPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return errors.New("store: cannot create or open sqlite database file")
+	}
+	if err := f.Close(); err != nil {
+		return errors.New("store: cannot prepare sqlite database file")
+	}
+	if err := os.Chmod(absPath, 0o600); err != nil {
+		return errors.New("store: cannot set sqlite database file permissions")
+	}
+	return nil
+}
+
 func sqliteDSN(absPath string) string {
 	q := url.Values{}
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMS))
@@ -138,6 +170,8 @@ func sqliteDSN(absPath string) string {
 // OpenSQLite 打开本地 SQLite 文件数据库（拒绝 :memory: 与内存 URI），启用
 // WAL、busy_timeout=5000、foreign_keys=ON、synchronous=FULL、BEGIN IMMEDIATE，
 // 并通过 <DATA_DIR>/containix.lock 的独占 flock 与连接池单连接约束 fail-closed。
+// 数据库文件在打开前创建/收紧为 0600；目录权限（DATA_DIR 通常 0750 或更严格）
+// 仍是保护 WAL/SHM/锁文件与防止其他用户进入目录的第一层边界。
 func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error) {
 	o, err := resolveOptions(opts)
 	if err != nil {
@@ -161,6 +195,9 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 		}
 		unregisterLockKey(lockPath)
 	}()
+	if err := prepareSQLiteFile(absPath); err != nil {
+		return nil, err
+	}
 
 	db, err := sql.Open("sqlite", sqliteDSN(absPath))
 	if err != nil {

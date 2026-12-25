@@ -364,6 +364,22 @@ func TestClassifyErrors(t *testing.T) {
 	if uniqueErr.Constraint != "users.email" || uniqueErr.Table != "users" || uniqueErr.Column != "email" {
 		t.Fatalf("unexpected SQLite constraint metadata: %+v", uniqueErr)
 	}
+	compositeUnique := classifySQLiteError(fakeSQLiteError{
+		code: sqliteConstraintUnique,
+		msg:  "constraint failed: UNIQUE constraint failed: tasks.team_id, tasks.slug (2067)",
+	})
+	if compositeUnique.Kind != KindUniqueViolation || compositeUnique.Constraint != "tasks.team_id, tasks.slug" ||
+		compositeUnique.Table != "" || compositeUnique.Column != "" {
+		t.Fatalf("unexpected composite unique metadata: %+v", compositeUnique)
+	}
+	compositePrimary := classifySQLiteError(fakeSQLiteError{
+		code: sqliteConstraintPrimary,
+		msg:  "constraint failed: PRIMARY KEY constraint failed: team_members.team_id, team_members.user_id (1555)",
+	})
+	if compositePrimary.Kind != KindUniqueViolation || compositePrimary.Constraint != "team_members.team_id, team_members.user_id" ||
+		compositePrimary.Table != "" || compositePrimary.Column != "" {
+		t.Fatalf("unexpected composite primary-key metadata: %+v", compositePrimary)
+	}
 }
 
 type fakeSQLiteError struct {
@@ -376,14 +392,19 @@ func (e fakeSQLiteError) Code() int     { return e.code }
 
 func TestRebindPlaceholders(t *testing.T) {
 	cases := map[string]string{
-		"SELECT ?, ?, ?":             `SELECT $1, $2, $3`,
-		"SELECT '?', ?":              `SELECT '?', $1`,
-		`SELECT "?", ?`:              `SELECT "?", $1`,
-		"SELECT 'it''s ?', ?":        `SELECT 'it''s ?', $1`,
-		"SELECT 1 -- ?\nWHERE a = ?": "SELECT 1 -- ?\nWHERE a = $1",
-		"SELECT /* ? */ ?":           "SELECT /* ? */ $1",
-		"SELECT $tag$ ? $tag$, ?":    "SELECT $tag$ ? $tag$, $1",
-		"SELECT $1, ?":               "SELECT $1, $1",
+		"SELECT ?, ?, ?":                 `SELECT $1, $2, $3`,
+		"SELECT '?', ?":                  `SELECT '?', $1`,
+		`SELECT "?", ?`:                  `SELECT "?", $1`,
+		"SELECT 'it''s ?', ?":            `SELECT 'it''s ?', $1`,
+		"SELECT 1 -- ?\nWHERE a = ?":     "SELECT 1 -- ?\nWHERE a = $1",
+		"SELECT /* ? */ ?":               "SELECT /* ? */ $1",
+		"SELECT /* outer /* ? */ ? */ ?": "SELECT /* outer /* ? */ ? */ $1",
+		"SELECT $tag$ ? $tag$, ?":        "SELECT $tag$ ? $tag$, $1",
+		"SELECT $1, ?":                   "SELECT $1, $1",
+		`SELECT E'it\'s ?', ?`:           `SELECT E'it\'s ?', $1`,
+		`SELECT e'it\'s ?', ?`:           `SELECT e'it\'s ?', $1`,
+		`SELECT data ?| array['a'], ?`:   `SELECT data ?| array['a'], $1`,
+		`SELECT data ?& array['a'], ?`:   `SELECT data ?& array['a'], $1`,
 	}
 	for input, want := range cases {
 		if got := rebind(input); got != want {

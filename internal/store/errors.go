@@ -290,8 +290,8 @@ func classifySQLiteError(err error) *Error {
 		e.Kind = KindCheckViolation
 	case sqliteConstraintNotNull:
 		e.Kind = KindNotNullViolation
-		if _, table, column := parseSQLiteConstraintTarget(err.Error()); table != "" || column != "" {
-			e.Table, e.Column = table, column
+		if constraint, table, column := parseSQLiteConstraintTarget(err.Error()); constraint != "" {
+			e.Constraint, e.Table, e.Column = constraint, table, column
 		}
 	case sqliteBusy, sqliteLocked:
 		e.Kind = KindConflict
@@ -325,10 +325,15 @@ func parseSQLiteConstraintTarget(msg string) (constraint, table, column string) 
 				return "", "", ""
 			}
 			target = strings.TrimSuffix(target, ".")
-			if dot := strings.LastIndex(target, "."); dot >= 0 {
-				return target, target[:dot], target[dot+1:]
+			// 复合目标（如 "t.a, t.b"）保留完整 Constraint 字符串；仅单个 table.column 时填 Table/Column。
+			if strings.Contains(target, ",") {
+				return target, "", ""
 			}
-			return target, "", target
+			dot := strings.IndexByte(target, '.')
+			if dot <= 0 || dot == len(target)-1 || strings.Contains(target[dot+1:], ".") {
+				return target, "", ""
+			}
+			return target, target[:dot], target[dot+1:]
 		}
 	}
 	return "", "", ""

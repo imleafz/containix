@@ -55,7 +55,11 @@ func (s *Store) SchemaFingerprint(ctx context.Context) (string, error) {
 	if err := s.ensureOpen(); err != nil {
 		return "", err
 	}
-	objects, err := listObjects(ctx, s, s.dialect)
+	expected, _, err := expectedSchemaFor(s.dialect)
+	if err != nil {
+		return "", err
+	}
+	objects, err := listObjects(ctx, s, s.dialect, expected)
 	if err != nil {
 		return "", err
 	}
@@ -105,12 +109,17 @@ func (s *Store) Initialize(ctx context.Context) error {
 			_ = tx.Rollback(context.Background())
 		}
 	}()
+	if s.dialect == DialectPostgres {
+		if err := acquirePostgresInitializationLock(ctx, tx); err != nil {
+			return err
+		}
+	}
 
 	expected, expectedFP, err := expectedSchemaFor(s.dialect)
 	if err != nil {
 		return err
 	}
-	objects, err := listObjects(ctx, tx, s.dialect)
+	objects, err := listObjects(ctx, tx, s.dialect, expected)
 	if err != nil {
 		return err
 	}
@@ -139,6 +148,12 @@ func (s *Store) Initialize(ctx context.Context) error {
 	return nil
 }
 
+func acquirePostgresInitializationLock(ctx context.Context, tx Tx) error {
+	// 事务级 advisory lock 串行化同一 database + schema 的初始化；事务结束自动释放。
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('containix-schema-initialize:' || current_database() || ':' || COALESCE(current_schema(), ''), 0))`)
+	return err
+}
+
 func (s *Store) verifyState(ctx context.Context, q queryer) error {
 	expected, expectedFP, err := expectedSchemaFor(s.dialect)
 	if err != nil {
@@ -148,7 +163,7 @@ func (s *Store) verifyState(ctx context.Context, q queryer) error {
 }
 
 func verifyStateWithExpected(ctx context.Context, q queryer, dialect Dialect, expected *schemashape.Schema, expectedFP string) error {
-	objects, err := listObjects(ctx, q, dialect)
+	objects, err := listObjects(ctx, q, dialect, expected)
 	if err != nil {
 		return err
 	}
@@ -189,6 +204,9 @@ func verifyStateWithExpected(ctx context.Context, q queryer, dialect Dialect, ex
 	if err != nil {
 		return err
 	}
+	if err := validateStrictColumnTypes(dialect, actual); err != nil {
+		return err
+	}
 	actualFP, err := schemashape.Fingerprint(actual)
 	if err != nil {
 		return fmt.Errorf("%w: cannot fingerprint database schema", ErrSchemaMismatch)
@@ -197,6 +215,42 @@ func verifyStateWithExpected(ctx context.Context, q queryer, dialect Dialect, ex
 		return fmt.Errorf("%w: expected %s, got %s", ErrSchemaMismatch, expectedFP, actualFP)
 	}
 	return nil
+}
+
+func validateStrictColumnTypes(dialect Dialect, schema *schemashape.Schema) error {
+	tableNames := make([]string, 0, len(schema.Tables))
+	for name := range schema.Tables {
+		tableNames = append(tableNames, name)
+	}
+	sort.Strings(tableNames)
+	for _, tableName := range tableNames {
+		table := schema.Tables[tableName]
+		colNames := make([]string, 0, len(table.Columns))
+		for name := range table.Columns {
+			colNames = append(colNames, name)
+		}
+		sort.Strings(colNames)
+		for _, colName := range colNames {
+			rawType := strings.TrimSpace(table.Columns[colName].RawType)
+			if !strictColumnTypeAllowed(dialect, rawType) {
+				return fmt.Errorf("%w: column %s.%s has disallowed %s type %q",
+					ErrSchemaMismatch, tableName, colName, dialect, rawType)
+			}
+		}
+	}
+	return nil
+}
+
+func strictColumnTypeAllowed(dialect Dialect, rawType string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(rawType))
+	switch dialect {
+	case DialectSQLite:
+		return upper == "INTEGER" || upper == "TEXT"
+	case DialectPostgres:
+		return upper == "BIGINT" || upper == "TEXT"
+	default:
+		return false
+	}
 }
 
 func validateSchemaMeta(ctx context.Context, q queryer) error {
@@ -283,11 +337,29 @@ func applyInitialDDL(ctx context.Context, tx Tx, dialect Dialect) error {
 	return nil
 }
 
-func listObjects(ctx context.Context, q queryer, dialect Dialect) (schemaObjects, error) {
+func listObjects(ctx context.Context, q queryer, dialect Dialect, expected *schemashape.Schema) (schemaObjects, error) {
 	if dialect == DialectSQLite {
 		return listSQLiteObjects(ctx, q)
 	}
-	return listPostgresObjects(ctx, q)
+	return listPostgresObjects(ctx, q, expected)
+}
+
+func scanRows(ctx context.Context, q queryer, query string, args []any, scan func(Rows) error) error {
+	rows, err := q.Query(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		if err := scan(rows); err != nil {
+			_ = rows.Close()
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	return rows.Close()
 }
 
 func listSQLiteObjects(ctx context.Context, q queryer) (schemaObjects, error) {
@@ -317,7 +389,7 @@ func listSQLiteObjects(ctx context.Context, q queryer) (schemaObjects, error) {
 	return out, nil
 }
 
-func listPostgresObjects(ctx context.Context, q queryer) (schemaObjects, error) {
+func listPostgresObjects(ctx context.Context, q queryer, expected *schemashape.Schema) (schemaObjects, error) {
 	var schemaName string
 	if err := q.QueryRow(ctx, "SELECT COALESCE(current_schema(), '')").Scan(&schemaName); err != nil {
 		return schemaObjects{}, err
@@ -325,31 +397,123 @@ func listPostgresObjects(ctx context.Context, q queryer) (schemaObjects, error) 
 	if schemaName == "" {
 		return schemaObjects{}, errors.New("store: no current PostgreSQL schema in search_path")
 	}
-	rows, err := q.Query(ctx, `
+	out := schemaObjects{schemaName: schemaName}
+
+	if err := scanRows(ctx, q, `
 		SELECT c.relname, c.relkind::text
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-		ORDER BY c.relname`, schemaName)
-	if err != nil {
-		return schemaObjects{}, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := schemaObjects{schemaName: schemaName}
-	for rows.Next() {
+		ORDER BY c.relname`, []any{schemaName}, func(rows Rows) error {
 		var name, kind string
 		if err := rows.Scan(&name, &kind); err != nil {
-			return schemaObjects{}, err
+			return err
 		}
 		if kind == "r" {
 			out.tables = append(out.tables, name)
 		} else {
 			out.unsupported = append(out.unsupported, "relkind:"+kind+":"+name)
 		}
-	}
-	if err := rows.Err(); err != nil {
+		return nil
+	}); err != nil {
 		return schemaObjects{}, err
 	}
+
+	if err := scanRows(ctx, q, `
+		SELECT c.relname, t.tgname
+		FROM pg_trigger t
+		JOIN pg_class c ON c.oid = t.tgrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = ? AND NOT t.tgisinternal
+		ORDER BY c.relname, t.tgname`, []any{schemaName}, func(rows Rows) error {
+		var tableName, triggerName string
+		if err := rows.Scan(&tableName, &triggerName); err != nil {
+			return err
+		}
+		out.unsupported = append(out.unsupported, "trigger:"+tableName+"."+triggerName)
+		return nil
+	}); err != nil {
+		return schemaObjects{}, err
+	}
+
+	if err := scanRows(ctx, q, `
+		SELECT DISTINCT p.proname
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = ? AND p.prokind IN ('f', 'p', 'a', 'w')
+		ORDER BY p.proname`, []any{schemaName}, func(rows Rows) error {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		out.unsupported = append(out.unsupported, "function:"+name)
+		return nil
+	}); err != nil {
+		return schemaObjects{}, err
+	}
+
+	if err := scanRows(ctx, q, `
+		SELECT c.relname,
+		       COALESCE((
+		           SELECT tc.relname || '.' || a.attname
+		           FROM pg_depend d
+		           JOIN pg_class tc ON tc.oid = d.refobjid
+		           JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+		           WHERE d.classid = 'pg_class'::regclass
+		             AND d.objid = c.oid
+		             AND d.refclassid = 'pg_class'::regclass
+		             AND d.deptype IN ('i', 'a')
+		           ORDER BY CASE d.deptype WHEN 'i' THEN 0 ELSE 1 END
+		           LIMIT 1
+		       ), '')
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = ? AND c.relkind = 'S'
+		ORDER BY c.relname`, []any{schemaName}, func(rows Rows) error {
+		var name, owner string
+		if err := rows.Scan(&name, &owner); err != nil {
+			return err
+		}
+		allowed := false
+		if owner != "" && expected != nil {
+			if tableName, colName, ok := strings.Cut(owner, "."); ok {
+				if table := expected.Tables[tableName]; table != nil {
+					if col := table.Columns[colName]; col != nil && col.Auto {
+						allowed = true
+					}
+				}
+			}
+		}
+		if !allowed {
+			out.unsupported = append(out.unsupported, "sequence:"+name)
+		}
+		return nil
+	}); err != nil {
+		return schemaObjects{}, err
+	}
+
+	if err := scanRows(ctx, q, `
+		SELECT t.typname, t.typtype::text
+		FROM pg_type t
+		JOIN pg_namespace n ON n.oid = t.typnamespace
+		WHERE n.nspname = ?
+		  AND t.typtype IN ('e', 'd', 'c', 'r', 'm')
+		  AND NOT (
+		      t.typtype = 'c' AND EXISTS (
+		          SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind <> 'c'
+		      )
+		  )
+		ORDER BY t.typname`, []any{schemaName}, func(rows Rows) error {
+		var name, typType string
+		if err := rows.Scan(&name, &typType); err != nil {
+			return err
+		}
+		out.unsupported = append(out.unsupported, "type:"+typType+":"+name)
+		return nil
+	}); err != nil {
+		return schemaObjects{}, err
+	}
+
 	return out, nil
 }
 
@@ -460,7 +624,9 @@ func introspectPostgres(ctx context.Context, q queryer, schemaName string) (*sch
 		       END, ''),
 		       COALESCE(con.confdeltype::text, ''),
 		       COALESCE(con.confupdtype::text, ''),
-		       COALESCE(CASE WHEN con.contype = 'c' THEN pg_get_expr(con.conbin, con.conrelid, true) ELSE '' END, '')
+		       COALESCE(CASE WHEN con.contype = 'c' THEN pg_get_expr(con.conbin, con.conrelid, true) ELSE '' END, ''),
+		       con.condeferrable, con.condeferred, con.convalidated, con.connoinherit,
+		       COALESCE(CASE WHEN con.contype = 'f' THEN con.confmatchtype::text ELSE '' END, '')
 		FROM pg_constraint con
 		JOIN pg_class rel ON rel.oid = con.conrelid
 		JOIN pg_namespace ns ON ns.oid = rel.relnamespace
@@ -472,8 +638,10 @@ func introspectPostgres(ctx context.Context, q queryer, schemaName string) (*sch
 		return nil, err
 	}
 	for constraintRows.Next() {
-		var tableName, conType, colsCSV, refTable, refSchema, refColsCSV, delType, updType, checkExpr string
-		if err := constraintRows.Scan(&tableName, &conType, &colsCSV, &refTable, &refSchema, &refColsCSV, &delType, &updType, &checkExpr); err != nil {
+		var tableName, conType, colsCSV, refTable, refSchema, refColsCSV, delType, updType, checkExpr, matchType string
+		var deferrable, deferred, validated, noInherit bool
+		if err := constraintRows.Scan(&tableName, &conType, &colsCSV, &refTable, &refSchema, &refColsCSV, &delType, &updType, &checkExpr,
+			&deferrable, &deferred, &validated, &noInherit, &matchType); err != nil {
 			_ = constraintRows.Close()
 			return nil, err
 		}
@@ -481,6 +649,10 @@ func introspectPostgres(ctx context.Context, q queryer, schemaName string) (*sch
 		if table == nil {
 			_ = constraintRows.Close()
 			return nil, fmt.Errorf("%w: constraint on unknown table %s", ErrSchemaMismatch, tableName)
+		}
+		if deferrable || deferred || !validated || (conType == "c" && noInherit) || (conType == "f" && matchType != "s") {
+			_ = constraintRows.Close()
+			return nil, fmt.Errorf("%w: constraint metadata drifted on %s", ErrSchemaMismatch, tableName)
 		}
 		switch conType {
 		case "p":
@@ -542,9 +714,11 @@ func introspectPostgres(ctx context.Context, q queryer, schemaName string) (*sch
 		                 FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
 		                 JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
 		                 WHERE k.ord <= ix.indnkeyatts), ''),
-		       COALESCE(pg_get_expr(ix.indpred, ix.indrelid, true), '')
+		       COALESCE(pg_get_expr(ix.indpred, ix.indrelid, true), ''),
+		       am.amname::text, ix.indisvalid, ix.indnatts, ix.indnkeyatts, ix.indnullsnotdistinct
 		FROM pg_index ix
 		JOIN pg_class idx ON idx.oid = ix.indexrelid
+		JOIN pg_am am ON am.oid = idx.relam
 		JOIN pg_class rel ON rel.oid = ix.indrelid
 		JOIN pg_namespace ns ON ns.oid = rel.relnamespace
 		WHERE ns.nspname = ? AND rel.relkind = 'r'
@@ -555,11 +729,17 @@ func introspectPostgres(ctx context.Context, q queryer, schemaName string) (*sch
 		return nil, err
 	}
 	for indexRows.Next() {
-		var tableName, indexName, colsCSV, whereExpr string
-		var unique bool
-		if err := indexRows.Scan(&tableName, &indexName, &unique, &colsCSV, &whereExpr); err != nil {
+		var tableName, indexName, colsCSV, whereExpr, accessMethod string
+		var unique, valid, nullsNotDistinct bool
+		var totalAtts, keyAtts int64
+		if err := indexRows.Scan(&tableName, &indexName, &unique, &colsCSV, &whereExpr,
+			&accessMethod, &valid, &totalAtts, &keyAtts, &nullsNotDistinct); err != nil {
 			_ = indexRows.Close()
 			return nil, err
+		}
+		if accessMethod != "btree" || !valid || totalAtts != keyAtts || nullsNotDistinct {
+			_ = indexRows.Close()
+			return nil, fmt.Errorf("%w: index metadata drifted on %s", ErrSchemaMismatch, indexName)
 		}
 		cols := splitColumnList(colsCSV)
 		if len(cols) == 0 {

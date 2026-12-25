@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -214,4 +218,172 @@ func (h dbWithHeldLock) open(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s
+}
+
+func rawSQLiteConnection(t *testing.T, path string, busyMS int) *sql.Conn {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("abs sqlite path: %v", err)
+	}
+	q := url.Values{}
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyMS))
+	q.Add("_pragma", "foreign_keys(1)")
+	dsn := (&url.URL{Scheme: "file", Path: abs, RawQuery: q.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("raw sqlite conn: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func TestSQLiteImmediateTransactionLockSemantics(t *testing.T) {
+	ctx := context.Background()
+	db := newSQLiteTestDB(t)
+	s := db.init(t)
+
+	parsed, err := url.Parse(sqliteDSN(db.sqlitePath))
+	if err != nil {
+		t.Fatalf("parse sqlite DSN: %v", err)
+	}
+	if got := parsed.Query().Get("_txlock"); got != "immediate" {
+		t.Fatalf("sqlite DSN _txlock=%q, want immediate", got)
+	}
+
+	rawConn := rawSQLiteConnection(t, db.sqlitePath, 100)
+	tx1, err := s.Begin(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin store write tx: %v", err)
+	}
+	// No SQL has executed on tx1 yet: BEGIN IMMEDIATE must already hold the
+	// SQLite write lock, so an independent raw connection trying BEGIN IMMEDIATE
+	// (or a write) must fail with SQLITE_BUSY instead of succeeding.
+	_, err = rawConn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	if err == nil {
+		_, _ = rawConn.ExecContext(ctx, "ROLLBACK")
+		t.Fatal("raw BEGIN IMMEDIATE succeeded while store write tx active; expected SQLITE_BUSY from BEGIN IMMEDIATE")
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "locked") && !strings.Contains(lower, "busy") {
+		t.Fatalf("unexpected raw BEGIN IMMEDIATE error while store tx active: %v", err)
+	}
+	_, err = rawConn.ExecContext(ctx, "INSERT INTO teams (id, name, created_at, updated_at) VALUES ('raw', 'Raw', 1, 1)")
+	if err == nil {
+		t.Fatal("raw write succeeded while store BEGIN IMMEDIATE tx active")
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatalf("commit store write tx: %v", err)
+	}
+	if _, err := rawConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("raw BEGIN IMMEDIATE after store commit: %v", err)
+	}
+	if _, err := rawConn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("raw rollback: %v", err)
+	}
+}
+
+func TestSQLiteDatabaseFilePermissions(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "containix.db")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatalf("precreate db file: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod precreated db: %v", err)
+	}
+	lockPath := filepath.Join(dir, SQLiteLockFileName)
+	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+		t.Fatalf("precreate lock file: %v", err)
+	}
+	if err := os.Chmod(lockPath, 0o644); err != nil {
+		t.Fatalf("chmod precreated lock: %v", err)
+	}
+	s, err := OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Initialize(ctx); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	if _, err := s.Exec(ctx, "INSERT INTO teams (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+		"perm-team", "Permissions", int64(1), int64(1)); err != nil {
+		t.Fatalf("write after init: %v", err)
+	}
+
+	for _, candidate := range []string{
+		path,
+		lockPath,
+		path + "-wal",
+		path + "-shm",
+	} {
+		info, err := os.Stat(candidate)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("stat %s: %v", filepath.Base(candidate), err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("%s mode=%04o, want 0600", filepath.Base(candidate), perm)
+		}
+	}
+}
+
+func TestSQLiteTypeDriftRejected(t *testing.T) {
+	cases := []struct {
+		name            string
+		startedAtType   string
+		internalURLType string
+	}{
+		{name: "bigint keeps integer family", startedAtType: "BIGINT", internalURLType: "TEXT"},
+		{name: "varchar keeps text family", startedAtType: "INTEGER", internalURLType: "VARCHAR(4)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newSQLiteTestDB(t)
+			s := db.init(t)
+			ctx := context.Background()
+			mustExec(t, s, "DROP INDEX replicas_state_idx")
+			mustExec(t, s, "DROP TABLE replicas")
+			mustExec(t, s, fmt.Sprintf(`CREATE TABLE replicas (
+				id TEXT NOT NULL PRIMARY KEY,
+				role TEXT NOT NULL CHECK (role IN ('api', 'worker', 'all')),
+				internal_url %s NOT NULL DEFAULT '',
+				state TEXT NOT NULL CHECK (state IN ('active', 'draining', 'left')),
+				started_at %s NOT NULL,
+				heartbeat_at INTEGER NOT NULL,
+				draining_at INTEGER,
+				left_at INTEGER,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`, tc.internalURLType, tc.startedAtType))
+			mustExec(t, s, "CREATE INDEX replicas_state_idx ON replicas (state, heartbeat_at)")
+
+			if err := s.VerifySchema(ctx); !errors.Is(err, ErrSchemaMismatch) {
+				t.Fatalf("VerifySchema error=%v, want ErrSchemaMismatch", err)
+			}
+			if err := s.Initialize(ctx); !errors.Is(err, ErrSchemaMismatch) {
+				t.Fatalf("Initialize error=%v, want ErrSchemaMismatch", err)
+			}
+			var startedAt, internalURL string
+			if err := s.QueryRow(ctx, "SELECT type FROM pragma_table_info('replicas') WHERE name = 'started_at'").Scan(&startedAt); err != nil {
+				t.Fatalf("read tampered started_at type: %v", err)
+			}
+			if err := s.QueryRow(ctx, "SELECT type FROM pragma_table_info('replicas') WHERE name = 'internal_url'").Scan(&internalURL); err != nil {
+				t.Fatalf("read tampered internal_url type: %v", err)
+			}
+			if startedAt != tc.startedAtType || internalURL != tc.internalURLType {
+				t.Fatalf("tampered types changed to %q/%q, want %q/%q", startedAt, internalURL, tc.startedAtType, tc.internalURLType)
+			}
+		})
+	}
 }
