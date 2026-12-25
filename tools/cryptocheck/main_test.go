@@ -217,6 +217,14 @@ func TestGoSumUppercaseEscaping(t *testing.T) {
 			}
 		})
 	}
+	t.Run("overlong go.sum line does not hide following module", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "go.sum", strings.Repeat("x", 70*1024)+"\n"+cases[0]+"\n")
+		code, _, stderr := runRoot(t, root)
+		if code != 1 || !strings.Contains(stderr, "forbidden-module") {
+			t.Fatalf("forbidden module after overlong go.sum line not rejected: code=%d stderr=%s", code, stderr)
+		}
+	})
 	root := minimalRepo(t)
 	writeFixture(t, root, "go.sum", "github.com/smallstep/certificates v1.0.0 h1:abc\n")
 	if code, _, stderr := runRoot(t, root); code != 0 {
@@ -227,6 +235,19 @@ func TestGoSumUppercaseEscaping(t *testing.T) {
 	}
 	if got, want := escapeModulePath("github.com/ZZMarquis/gm"), "github.com/!z!z!marquis/gm"; got != want {
 		t.Fatalf("escapeModulePath = %q, want %q", got, want)
+	}
+}
+
+func TestGoModUppercaseEscaping(t *testing.T) {
+	for _, mod := range []string{"github.com/!z!z!marquis/gm", "github.com/ZZMarquis/gm"} {
+		t.Run(mod, func(t *testing.T) {
+			root := minimalRepo(t)
+			writeFixture(t, root, "go.mod", "module "+expectedModulePath+"\n\ngo 1.27.0\n\nrequire "+mod+" v1.0.0\n")
+			code, _, stderr := runRoot(t, root)
+			if code != 1 || !strings.Contains(stderr, "forbidden-module") {
+				t.Fatalf("go.mod module %q not rejected: code=%d stderr=%s", mod, code, stderr)
+			}
+		})
 	}
 }
 
@@ -256,6 +277,67 @@ func TestPrivatePlaceholderAndConfigurableForbiddenModule(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, "forbidden-import") {
 		t.Fatalf("configured forbidden prefix not rejected: code=%d stderr=%s", code, stderr)
 	}
+	code, _, stderr = runCfg(t, config{root: root, forbidModules: []string{"example.invalid/custom-private/"}})
+	if code != 1 || !strings.Contains(stderr, "forbidden-import") {
+		t.Fatalf("trailing-slash forbidden prefix not normalized: code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestBuildConstraintHeaderEdgeCases(t *testing.T) {
+	t.Run("BOM positive build tag rejected", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "bom.go", "\xEF\xBB\xBF//go:build "+privateBuildTag+"\n\npackage bad\n")
+		code, _, stderr := runRoot(t, root)
+		if code != 1 || !strings.Contains(stderr, "private-build-tag") {
+			t.Fatalf("BOM positive tag not rejected: code=%d stderr=%s", code, stderr)
+		}
+	})
+	t.Run("BOM negative guard allowed", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "bom.go", "\xEF\xBB\xBF//go:build !"+privateBuildTag+"\n\npackage good\n")
+		if code, stdout, stderr := runRoot(t, root); code != 0 {
+			t.Fatalf("BOM negative guard rejected: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
+	t.Run("overlong first line does not hide following tag", func(t *testing.T) {
+		root := minimalRepo(t)
+		content := "// " + strings.Repeat("x", 70*1024) + "\n//go:build " + privateBuildTag + "\n\npackage bad\n"
+		writeFixture(t, root, "long.go", content)
+		code, _, stderr := runRoot(t, root)
+		if code != 1 || !strings.Contains(stderr, "private-build-tag") {
+			t.Fatalf("tag after overlong first line not rejected: code=%d stderr=%s", code, stderr)
+		}
+	})
+	t.Run("block comment containing package does not stop header", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "block.go", "/*\npackage fake\n*/\n//go:build "+privateBuildTag+"\n\npackage bad\n")
+		code, _, stderr := runRoot(t, root)
+		if code != 1 || !strings.Contains(stderr, "private-build-tag") {
+			t.Fatalf("block comment package text hid tag: code=%d stderr=%s", code, stderr)
+		}
+	})
+	t.Run("line comment containing package does not stop header", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "line.go", "// package fake\n//go:build "+privateBuildTag+"\n\npackage bad\n")
+		code, _, stderr := runRoot(t, root)
+		if code != 1 || !strings.Contains(stderr, "private-build-tag") {
+			t.Fatalf("line comment package text hid tag: code=%d stderr=%s", code, stderr)
+		}
+	})
+	t.Run("tag inside block comment is not a build constraint", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "comment.go", "/*\n//go:build "+privateBuildTag+"\npackage fake\n*/\npackage good\n")
+		if code, stdout, stderr := runRoot(t, root); code != 0 {
+			t.Fatalf("tag inside block comment false-positive: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
+	t.Run("block comment with package only is allowed", func(t *testing.T) {
+		root := minimalRepo(t)
+		writeFixture(t, root, "comment.go", "/* package fake */\npackage good\n")
+		if code, stdout, stderr := runRoot(t, root); code != 0 {
+			t.Fatalf("block comment package false-positive: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
 }
 
 func TestBuildConstraintsStrictPrivateGuard(t *testing.T) {

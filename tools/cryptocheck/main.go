@@ -64,6 +64,7 @@ var (
 	goflagsPattern      = regexp.MustCompile(`(?i)^(?:-\s*)?GOFLAGS\s*[:=]`)
 	tagChar             = regexp.MustCompile(`^[A-Za-z0-9_.\-]$`)
 	noSymbolSectionText = []string{"no symbol section", "no symbols"}
+	utf8BOM             = []byte{0xEF, 0xBB, 0xBF}
 )
 
 type issue struct {
@@ -209,7 +210,7 @@ func newChecker(cfg config) (*checker, error) {
 	forbidden := make([]string, 0, len(baseForbiddenModulePrefixes)+len(cfg.forbidModules))
 	seen := make(map[string]bool)
 	for _, prefix := range append(append([]string{}, baseForbiddenModulePrefixes...), cfg.forbidModules...) {
-		prefix = strings.TrimSpace(prefix)
+		prefix = strings.TrimSuffix(strings.TrimSpace(prefix), "/")
 		if prefix == "" || seen[prefix] {
 			continue
 		}
@@ -228,11 +229,9 @@ func (c *checker) checkGoMod() (string, []issue) {
 	var issues []issue
 	modulePath := ""
 	block := ""
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(stripLineComment(scanner.Text()))
+	for i, raw := range bytes.Split(data, []byte("\n")) {
+		lineNo := i + 1
+		line := strings.TrimSpace(stripLineComment(strings.TrimSuffix(string(raw), "\r")))
 		if line == "" {
 			continue
 		}
@@ -297,9 +296,6 @@ func (c *checker) checkGoMod() (string, []issue) {
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		issues = append(issues, issue{Rule: "go-mod-read", Path: "go.mod", Detail: err.Error()})
-	}
 	return modulePath, issues
 }
 
@@ -320,11 +316,9 @@ func (c *checker) checkGoSum() []issue {
 		return []issue{{Rule: "go-sum-read", Path: "go.sum", Detail: err.Error()}}
 	}
 	var issues []issue
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		fields := strings.Fields(scanner.Text())
+	for i, raw := range bytes.Split(data, []byte("\n")) {
+		lineNo := i + 1
+		fields := strings.Fields(strings.TrimSuffix(string(raw), "\r"))
 		if len(fields) == 0 {
 			continue
 		}
@@ -425,7 +419,8 @@ func (c *checker) checkGoFiles() []issue {
 			issues = append(issues, issue{Rule: "read-error", Path: rel, Detail: readErr.Error()})
 			return nil
 		}
-		parsed, parseErr := parser.ParseFile(fset, path, data, parser.ImportsOnly)
+		source := bytes.TrimPrefix(data, utf8BOM)
+		parsed, parseErr := parser.ParseFile(fset, path, source, parser.ImportsOnly)
 		if parseErr != nil {
 			issues = append(issues, issue{Rule: "parse-error", Path: rel, Detail: parseErr.Error()})
 			return nil
@@ -443,7 +438,7 @@ func (c *checker) checkGoFiles() []issue {
 				issues = append(issues, issue{Rule: "forbidden-import", Path: rel, Line: fset.Position(spec.Pos()).Line, Detail: fmt.Sprintf("import %q is forbidden in the public build", bad)})
 			}
 		}
-		issues = append(issues, checkBuildConstraint(rel, data)...)
+		issues = append(issues, checkBuildConstraint(rel, source)...)
 		return nil
 	})
 	if err != nil {
@@ -475,46 +470,79 @@ func (c *checker) canSkipLocalCryptoGM() bool {
 }
 
 func checkBuildConstraint(rel string, data []byte) []issue {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	var goBuild string
-	goBuildLine := 0
+	var goBuilds []commandLine
 	var plusBuild []commandLine
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		trimmed := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(trimmed, "package ") {
-			break
-		}
-		if strings.HasPrefix(trimmed, "//go:build ") {
-			goBuild = strings.TrimSpace(strings.TrimPrefix(trimmed, "//go:build "))
-			goBuildLine = lineNo
-		} else if strings.HasPrefix(trimmed, "// +build ") {
-			plusBuild = append(plusBuild, commandLine{line: lineNo, text: strings.TrimSpace(strings.TrimPrefix(trimmed, "// +build "))})
+	inBlock := false
+	lines := bytes.Split(data, []byte("\n"))
+header:
+	for i, raw := range lines {
+		lineNo := i + 1
+		line := strings.TrimSuffix(string(raw), "\r")
+		for pos := 0; pos < len(line); {
+			if inBlock {
+				end := strings.Index(line[pos:], "*/")
+				if end < 0 {
+					pos = len(line)
+					continue
+				}
+				pos += end + 2
+				inBlock = false
+				continue
+			}
+			for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r') {
+				pos++
+			}
+			if pos >= len(line) {
+				break
+			}
+			if strings.HasPrefix(line[pos:], "//") {
+				comment := strings.TrimSpace(line[pos:])
+				switch {
+				case strings.HasPrefix(comment, "//go:build") && commentBoundary(comment, len("//go:build")):
+					goBuilds = append(goBuilds, commandLine{line: lineNo, text: strings.TrimSpace(comment[len("//go:build"):])})
+				case strings.HasPrefix(comment, "// +build") && commentBoundary(comment, len("// +build")):
+					plusBuild = append(plusBuild, commandLine{line: lineNo, text: strings.TrimSpace(comment[len("// +build"):])})
+				}
+				break
+			}
+			if strings.HasPrefix(line[pos:], "/*") {
+				inBlock = true
+				pos += 2
+				continue
+			}
+			// 首个非注释 token（如真正的 package 子句）结束文件头；块注释/行注释中的
+			// "package " 不会触发提前结束。
+			break header
 		}
 	}
-	if goBuild == "" && len(plusBuild) == 0 {
-		return nil
-	}
-	if goBuild != "" {
-		if !strings.Contains(goBuild, privateBuildTag) {
-			return nil
+	var issues []issue
+	for _, gb := range goBuilds {
+		if !strings.Contains(gb.text, privateBuildTag) {
+			continue
 		}
-		expr, err := constraint.Parse("//go:build " + goBuild)
+		expr, err := constraint.Parse("//go:build " + gb.text)
 		if err != nil {
-			return []issue{{Rule: "build-constraint", Path: rel, Line: goBuildLine, Detail: err.Error()}}
+			issues = append(issues, issue{Rule: "build-constraint", Path: rel, Line: gb.line, Detail: err.Error()})
+			continue
 		}
-		if reason := validatePrivateGuard(expr, goBuild); reason != "" {
-			return []issue{{Rule: "private-build-tag", Path: rel, Line: goBuildLine, Detail: reason}}
+		if reason := validatePrivateGuard(expr, gb.text); reason != "" {
+			issues = append(issues, issue{Rule: "private-build-tag", Path: rel, Line: gb.line, Detail: reason})
 		}
-		return nil
 	}
 	for _, line := range plusBuild {
 		if strings.Contains(line.text, privateBuildTag) {
-			return []issue{{Rule: "private-build-tag", Path: rel, Line: line.line, Detail: "legacy +build tag references " + privateBuildTag}}
+			issues = append(issues, issue{Rule: "private-build-tag", Path: rel, Line: line.line, Detail: "legacy +build tag references " + privateBuildTag})
 		}
 	}
-	return nil
+	return issues
+}
+
+func commentBoundary(comment string, prefixLen int) bool {
+	if len(comment) == prefixLen {
+		return true
+	}
+	next := comment[prefixLen]
+	return next == ' ' || next == '\t'
 }
 
 // validatePrivateGuard 严格限制私有构建标签：每个出现都必须是否定形式

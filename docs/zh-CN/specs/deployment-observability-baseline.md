@@ -570,7 +570,7 @@ sqlite3 /data/containix.db ".backup '/backup/containix-$(date -u +%Y%m%dT%H%M%SZ
 ### 8.1 构建与运行时内容
 
 - **多阶段构建**：Web 资源阶段（Node/pnpm/esbuild/Tailwind）生成内嵌静态资源；Go 构建阶段 `CGO_ENABLED=0` 编译 `containix` 与 `containix-agent`（`-trimpath`、剥离符号可选）；运行阶段仅包含构建产物、必要元数据与 CA 证书，不包含 Node、npm、pnpm、Next.js、nginx、shell、包管理器或编译器。构建上下文使用白名单 `.dockerignore`，文档、测试、Git 历史与本地临时文件不进入镜像。
-- 二进制约束：服务端/Agent 二进制纯 Go 静态链接（`CGO_ENABLED=0`，公开二进制不包含国密/私有实现）；`file`/`ldd` 验证无动态解释器/共享库依赖；`mise run crypto-check`（静态）与 `mise run build`/Dockerfile 的 `go run ./tools/cryptocheck -binary ...`（二进制 build info/依赖/字符串/符号）验证公开产物无私有/SM 实现，私有构建只允许 `containix_private_crypto` 私有叠加层且不进入公开镜像。镜像内 Helm 4.3.3 与 Trivy 0.77.0 使用官方静态 Linux 二进制并校验 SHA-256；运行阶段不执行 shell 脚本。
+- 二进制约束：服务端/Agent 二进制纯 Go 静态链接（`CGO_ENABLED=0`，公开二进制不包含国密/私有实现）；`file`/`ldd` 验证无动态解释器/共享库依赖；`mise run crypto-check`（静态）与 `mise run build` 的 `go run ./tools/cryptocheck -binary dist/containix -binary dist/containix-agent` 以及 Dockerfile 构建阶段的 `go run ./tools/cryptocheck -binary-only -binary /out/containix -binary /out/containix-agent`（二进制 build info/依赖/字符串/符号）验证公开产物无私有/SM 实现，私有构建只允许 `containix_private_crypto` 私有叠加层且不进入公开镜像。镜像内 Helm 4.3.3 与 Trivy 0.77.0 使用官方静态 Linux 二进制并校验 SHA-256；运行阶段不执行 shell 脚本。
 - 运行时基础镜像：优先 `gcr.io/distroless/static`（或同等级静态只读契约的非 root 基础镜像），固定 UID/GID `65532:65532`；包含 CA 证书（供 Helm/Trivy/出站 HTTPS 校验，不关闭证书校验）。运行时镜像不含应用私有密钥、配置、数据库、备份或用户文件；`/app` 与 `/usr/local/bin` 只读。
 - 当前骨架偏差（待 #153 修复）：现有 `Dockerfile` 将 `containix` 与 `containix-agent` 同时复制进运行镜像、未包含 Helm/Trivy 二进制、运行基础镜像 tag 未固定摘要、无 SBOM/签名；现有 `deploy/docker-compose.yml` 只有 server 基础示例、无健康检查/Agent；#153/#154 必须按本节落地并更新镜像检查。基线文档不声称这些已实现。
 
