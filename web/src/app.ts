@@ -2,6 +2,7 @@
 // 禁止 CDN、内联脚本、eval/new Function、innerHTML 与 setAttribute("style", ...)。
 import "htmx.org";
 import "htmx.org/dist/ext/hx-sse";
+import { startIslandRuntime, stopIslandRuntime } from "./islands/runtime";
 
 declare const htmx: {
   config: Record<string, unknown>;
@@ -132,3 +133,34 @@ setupToastListener();
 document.documentElement.dataset.uiReady = "true";
 // htmx 4 的 htmx:after:swap 事件 detail 为 { ctx }；小助手幂等扫描整个文档。
 htmx.on("htmx:after:swap", () => init(document, true));
+
+// JS 岛运行时：静态映射按需加载 hashed chunk；不依赖 htmx 内部实现，可独立 stop/start。
+let islands = startIslandRuntime();
+Object.defineProperty(window, "ContainixIslands", {
+  value: Object.freeze({
+    scan(root: ParentNode = document): void {
+      if (islands) islands.scan(root);
+    },
+    refresh(element: Element): void {
+      if (islands) islands.refresh(element);
+    },
+    destroyAll(): void {
+      if (islands) islands.destroyAll("api");
+    },
+    stop(): void {
+      stopIslandRuntime();
+      islands = null;
+    },
+    start(): void {
+      if (!islands) islands = startIslandRuntime();
+    },
+    isRunning(): boolean {
+      return islands ? islands.isRunning() : false;
+    },
+    activeCount(): number {
+      return islands ? islands.activeCount() : 0;
+    },
+  }),
+  writable: false,
+  configurable: false,
+});

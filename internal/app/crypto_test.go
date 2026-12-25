@@ -83,7 +83,7 @@ func TestAppNewFailsClosedOnInvalidKeyring(t *testing.T) {
 	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if a, err := app.New(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role)); err == nil {
+	if a, err := app.New(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role), appTestOptions()...); err == nil {
 		_ = a
 		t.Fatal("app.New accepted invalid keyring")
 	} else if strings.Contains(err.Error(), base64.RawURLEncoding.EncodeToString(make([]byte, 32))) {

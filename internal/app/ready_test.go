@@ -38,7 +38,7 @@ func TestAppCompositionRootInjectsStoreForReadiness(t *testing.T) {
 		t.Fatalf("initialize store: %v", err)
 	}
 	log := app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role)
-	a, err := app.New(cfg, log, server.WithDB(st))
+	a, err := app.New(cfg, log, append([]server.Option{server.WithDB(st)}, appTestOptions()...)...)
 	if err != nil {
 		_ = cfg.Close()
 		t.Fatalf("new app: %v", err)

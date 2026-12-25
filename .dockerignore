@@ -18,3 +18,5 @@
 !Dockerfile
 
 web/node_modules/
+# 宿主机生成的嵌入资产不进入镜像构建上下文（由 Dockerfile assets 阶段构建）。
+internal/ui/static/generated/

@@ -27,7 +27,7 @@ func newHandler() http.Handler {
 				return []layout.NavSection{{ID: "system", Title: "系统", Items: []layout.NavItem{{ID: "page.home", Label: "总览", Href: "/"}}}}
 			},
 			Brand:  layout.BrandProps{SystemName: "Containix"},
-			Assets: ui.DefaultAssets(),
+			Assets: ui.Assets{JS: "/static/generated/app-0123456789abcdef.js", CSS: "/static/generated/app-abcdef012345.css"},
 		}),
 	}
 	return httpx.New(opts).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +71,7 @@ func TestErrorPageRendererContract(t *testing.T) {
 				t.Fatalf("code=%d want=%d body=%.300s", rec.Code, tc.code, body)
 			}
 			if !strings.Contains(body, `<html lang="zh-CN" data-theme="dark">`) ||
-				!strings.Contains(body, "<script src=\"/static/app.js\" defer nonce=") ||
+				!strings.Contains(body, `<script type="module" src="/static/generated/app-0123456789abcdef.js" nonce="`) ||
 				!strings.Contains(body, `hx-headers:inherited=`) ||
 				!strings.Contains(body, `class="cx-nav-link"`) {
 				t.Fatalf("layout/nonce/nav missing: %.300s", body)

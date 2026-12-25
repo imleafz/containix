@@ -28,7 +28,7 @@ The `changes` job emits `go`, `web`, `docs`, `actions` and `e2e`; jobs whose pat
 - mise download cache: `~/.cache/mise/downloads-cas`, keyed as `mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}`. `jdx/mise-action@v5.7.0` runs `mise install --locked` with `cache: false`; restored downloads are verified against `mise.lock`.
 - Go module and build cache: `~/go/pkg/mod` and `~/.cache/go-build`, keyed with `hashFiles('go.sum')`.
 - pnpm store cache: resolved by `pnpm store path`, keyed with `hashFiles('web/pnpm-lock.yaml')`.
-- `web` uploads `web-assets` (`internal/ui/static/app.js`, `app.css`); when `web/` changes, `go` downloads that artifact and uploads `containix-binaries` (`dist/`) after building.
+- `web` builds assets, runs `mise run assets-verify` to verify byte-identical double builds, and uploads `web-assets` (`internal/ui/static/generated/`: content-hashed JS/CSS/chunks, `manifest.json`, `THIRD_PARTY_NOTICES.txt`); when `web/` changes, `go` downloads it into `internal/ui/static/generated` and reuses it, otherwise the `go` job runs `pnpm -C web install --frozen-lockfile && mise run assets`; after building it uploads `containix-binaries` (`dist/`). `e2e` and nightly jobs still install web dependencies and build assets explicitly; `mise run verify` needs no generated assets on a clean checkout (fixtures/conditional tests), while `mise run build` requires an existing `manifest.json`.
 
 ## PostgreSQL and Chrome
 

@@ -22,10 +22,17 @@ func renderShell(t *testing.T, p ShellProps, body templ.Component) string {
 	return b.String()
 }
 
+func testAssets() ui.Assets {
+	return ui.Assets{
+		JS:  "/static/generated/app-0123456789abcdef.js",
+		CSS: "/static/generated/app-abcdef012345.css",
+	}
+}
+
 func TestAppShellNonceLocaleThemeAndCSRF(t *testing.T) {
 	p := ShellProps{
 		Nonce: "nonce-abc1234567890", Title: "System", Locale: "zh-CN", Theme: ThemeDark,
-		CSRF: "csrf-token-1", Assets: ui.Assets{JS: "/static/app.js", CSS: "/static/app.css"},
+		CSRF: "csrf-token-1", Assets: testAssets(),
 		CurrentPath: "/?q=1",
 		Brand: BrandProps{
 			SystemName: "My <Containix>", LogoURL: "/files/branding/logo.png",
@@ -41,8 +48,8 @@ func TestAppShellNonceLocaleThemeAndCSRF(t *testing.T) {
 	}))
 	for _, want := range []string{
 		"<!doctype html>", `<html lang="zh-CN" data-theme="dark">`,
-		`<link rel="stylesheet" href="/static/app.css">`,
-		`<script src="/static/app.js" defer nonce="nonce-abc1234567890"></script>`,
+		`<link rel="stylesheet" href="/static/generated/app-abcdef012345.css">`,
+		`<script type="module" src="/static/generated/app-0123456789abcdef.js" nonce="nonce-abc1234567890"></script>`,
 		`<style nonce="nonce-abc1234567890">:root {--cx-brand-primary-light: #123456; --cx-brand-primary-dark: #abcdef; --cx-radius-brand: 8px;}</style>`,
 		`hx-headers:inherited="{&#34;X-CSRF-Token&#34;:&#34;csrf-token-1&#34;}"`,
 		`<a class="cx-skip-link" href="#main">跳转到主内容</a>`,
@@ -124,6 +131,7 @@ func TestBrandValidationAndTokenEscaping(t *testing.T) {
 
 func TestAuthShellAndLocaleFallback(t *testing.T) {
 	p := ShellProps{Nonce: "n1", Locale: "invalid-locale", Theme: ThemeLight, CSRF: "tok"}
+	p.Assets = testAssets()
 	var b bytes.Buffer
 	if err := AuthShell(p, templ.ComponentFunc(func(_ context.Context, w io.Writer) error {
 		_, err := w.Write([]byte("<p>login</p>"))
@@ -137,5 +145,16 @@ func TestAuthShellAndLocaleFallback(t *testing.T) {
 	}
 	if HXHeadersJSON("") != "" || !strings.Contains(HXHeadersJSON("tok"), `"X-CSRF-Token":"tok"`) {
 		t.Fatal("hx headers JSON wrong")
+	}
+}
+
+func TestAppShellRejectsMissingOrLegacyAssets(t *testing.T) {
+	for _, assets := range []ui.Assets{{}, {JS: "/static/app.js", CSS: "/static/app.css"}, {JS: "https://cdn.example/app.js", CSS: "/static/generated/app-abcdef012345.css"}} {
+		p := ShellProps{Nonce: "nonce-abc1234567890", Locale: "en", Theme: ThemeLight, Assets: assets}
+		var b bytes.Buffer
+		err := AppShell(p, templ.ComponentFunc(func(context.Context, io.Writer) error { return nil })).Render(i18n.WithLocale(context.Background(), "en"), &b)
+		if err == nil {
+			t.Fatalf("invalid assets accepted %+v: %s", assets, b.String())
+		}
 	}
 }

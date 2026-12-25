@@ -32,9 +32,6 @@ type Options struct {
 func Renderer(opts Options) httpx.HTMLErrorRenderer {
 	brand := layout.ValidateBrand(opts.Brand)
 	assets := opts.Assets
-	if assets.JS == "" || assets.CSS == "" {
-		assets = ui.DefaultAssets()
-	}
 	return func(w http.ResponseWriter, r *http.Request, e core.HTMLError) {
 		locale := i18n.DefaultLocale
 		if opts.LocaleResolver != nil {

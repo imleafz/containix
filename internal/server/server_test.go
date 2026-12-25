@@ -11,6 +11,7 @@ import (
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/ui"
 )
 
 var uuidv7 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -19,7 +20,7 @@ const token32 = "0123456789abcdef0123456789abcdef"
 
 func newTestHandler(t *testing.T, cfg config.Config) http.Handler {
 	t.Helper()
-	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,5 +123,24 @@ func TestEnabledOpsEndpointsMethodHandling(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("empty bearer on %s: expected 401, got %d", path, rec.Code)
 		}
+	}
+}
+
+// testUIAssets 是单元测试夹具（不依赖未入库的构建产物，fail-closed 逻辑由 ui 包测试覆盖）。
+func testUIAssets() ui.Assets {
+	return ui.Assets{
+		JS:  "/static/generated/app-0123456789abcdef.js",
+		CSS: "/static/generated/app-abcdef012345.css",
+	}
+}
+
+func TestServerRejectsInvalidInjectedAssets(t *testing.T) {
+	cfg := config.Config{Role: config.RoleAll}
+	_, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(ui.Assets{
+		JS:  "https://cdn.example/app.js",
+		CSS: "/static/app.css",
+	}))
+	if err == nil {
+		t.Fatal("NewHandler accepted unsafe assets")
 	}
 }

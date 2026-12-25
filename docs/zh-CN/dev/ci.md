@@ -28,7 +28,7 @@
 - mise 下载缓存：`~/.cache/mise/downloads-cas`，键为 `mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}`。`jdx/mise-action@v5.7.0` 以 `cache: false` 运行 `mise install --locked`，恢复的下载按 `mise.lock` 校验。
 - Go 模块与构建缓存：`~/go/pkg/mod`、`~/.cache/go-build`，键含 `hashFiles('go.sum')`。
 - pnpm store 缓存：由 `pnpm store path` 解析目录，键含 `hashFiles('web/pnpm-lock.yaml')`。
-- `web` 上传 `web-assets`（`internal/ui/static/app.js`、`app.css`）；`go` 在 `web/` 变更时下载复用，构建后上传 `containix-binaries`（`dist/`）。
+- `web` 构建资源后运行 `mise run assets-verify` 校验双构建字节一致，并上传 `web-assets`（`internal/ui/static/generated/`：内容哈希 JS/CSS/chunk、`manifest.json`、`THIRD_PARTY_NOTICES.txt`）；`go` 在 `web/` 变更时下载到 `internal/ui/static/generated` 复用，否则在 `go` job 内执行 `pnpm -C web install --frozen-lockfile && mise run assets`；构建后上传 `containix-binaries`（`dist/`）。`e2e` 与 nightly job 继续显式安装 Web 依赖并构建资源；`mise run verify` 在干净检出下无需生成资产（测试夹具/条件执行），`mise run build` 要求已有 `manifest.json`。
 
 ## PostgreSQL 与 Chrome
 

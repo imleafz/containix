@@ -61,6 +61,7 @@ func TestSecurityHeadersHTMLCSPNonceAndCache(t *testing.T) {
 			"default-src 'none'",
 			"script-src 'self' 'nonce-",
 			"script-src-attr 'none'",
+			"'strict-dynamic'",
 			"style-src 'self' 'nonce-",
 			"style-src-attr 'none'",
 			"img-src 'self' data:",

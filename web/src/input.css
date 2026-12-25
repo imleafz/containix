@@ -1,6 +1,7 @@
 @import "tailwindcss" source(none);
 @source "../../internal/ui";
 @source "./";
+@source not "../../internal/ui/static";
 
 /* 语义设计 token 映射到 Tailwind 4 utilities（Web UI 工程规范 §7.1）。 */
 @theme inline {
@@ -327,6 +328,28 @@ a { color: var(--cx-color-primary); }
   .htmx-indicator { transition: none; }
   .cx-spinner { animation: none; }
 }
+
+/* JS 岛示例与骨架：只用语义类与 CSS 变量，不使用 style 属性或非 nonce <style>。 */
+.cx-island-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem; margin-top: 0.75rem; }
+.cx-island { border: 1px solid var(--cx-color-border); border-radius: var(--cx-radius-panel); padding: 0.75rem; background: var(--cx-color-surface); min-width: 0; }
+.cx-island-title { margin: 0 0 0.5rem; font-size: 1rem; }
+.cx-island[data-island-state="error"] { border-color: var(--cx-color-danger); }
+.cx-island[data-island-state="deferred"] { border-style: dashed; }
+.cx-island-fallback { margin: 0; padding-left: 1.25rem; color: var(--cx-color-muted-foreground); }
+.cx-chart { margin: 0; }
+.cx-chart-caption { font-size: 0.85rem; color: var(--cx-color-muted-foreground); margin-bottom: 0.35rem; }
+.cx-chart-svg { display: block; width: 100%; height: auto; max-height: 12rem; }
+.cx-chart-axis { stroke: var(--cx-color-border); stroke-width: 1; }
+.cx-chart-bar { fill: var(--cx-color-primary); cursor: pointer; }
+.cx-chart-bar:hover, .cx-chart-bar:focus-visible { fill: var(--cx-color-info); }
+.cx-island-editor label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
+.cx-textarea { width: 100%; min-height: 8rem; padding: 0.5rem; color: var(--cx-color-foreground); background: var(--cx-color-surface); border: 1px solid var(--cx-color-border); border-radius: var(--cx-radius-control); font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.cx-editor-host { border: 1px solid var(--cx-color-border); border-radius: var(--cx-radius-control); overflow: hidden; background: var(--cx-color-surface); }
+.cx-editor-host .cm-editor { min-height: 8rem; max-height: 18rem; color: var(--cx-color-foreground); background: var(--cx-color-surface); }
+.cx-editor-host .cm-scroller { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.cx-upload { border: 1px dashed var(--cx-color-border); border-radius: var(--cx-radius-control); padding: 0.75rem; }
+.cx-upload-dragover { border-color: var(--cx-color-primary); background: var(--cx-color-muted); }
+.cx-upload-hint { margin: 0 0 0.5rem; color: var(--cx-color-muted-foreground); font-size: 0.9rem; }
 
 @media (max-width: 48rem) {
   .cx-layout { grid-template-columns: minmax(0, 1fr); }

@@ -21,7 +21,7 @@ templ appShellDocument(p ShellProps, children templ.Component) {
 				@style
 			}
 			if p.Assets.JS != "" && p.Nonce != "" {
-				<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
+				<script type="module" src={ p.Assets.JS } nonce={ p.Nonce }></script>
 			}
 		</head>
 		<body
@@ -68,7 +68,7 @@ templ authShellDocument(p ShellProps, children templ.Component) {
 				@style
 			}
 			if p.Assets.JS != "" && p.Nonce != "" {
-				<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
+				<script type="module" src={ p.Assets.JS } nonce={ p.Nonce }></script>
 			}
 		</head>
 		<body

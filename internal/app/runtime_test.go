@@ -78,7 +78,7 @@ func TestAppSQLiteRuntimeTaskOutboxAndShutdown(t *testing.T) {
 	st := openAppStore(t, cfg)
 	buf := &syncBuffer{}
 	log := app.NewLogger(buf, cfg.LogLevel, cfg.Role)
-	a, err := app.NewWithStore(cfg, log, st)
+	a, err := app.NewWithStore(cfg, log, st, appTestOptions()...)
 	if err != nil {
 		_ = st.Close()
 		_ = cfg.Close()
@@ -225,7 +225,7 @@ func TestAppSQLiteForcedShutdownRequeuesTask(t *testing.T) {
 	cfg, dataDir := sqliteAppConfig(t, map[string]string{opsbaseline.EnvShutdownTimeout: "1s"})
 	st := openAppStore(t, cfg)
 	log := app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role)
-	a, err := app.NewWithStore(cfg, log, st)
+	a, err := app.NewWithStore(cfg, log, st, appTestOptions()...)
 	if err != nil {
 		_ = st.Close()
 		_ = cfg.Close()
@@ -326,7 +326,7 @@ func TestAppPostgresRoleSplitAPIAndWorker(t *testing.T) {
 		db := testdb.Postgres(t)
 		st := db.Open(t)
 		cfg := loadEnvConfig(t, pgSplitEnv(t, db.DSN(), "api"))
-		a, err := app.NewWithStore(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role), st)
+		a, err := app.NewWithStore(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role), st, appTestOptions()...)
 		if err != nil {
 			_ = cfg.Close()
 			t.Fatal(err)
@@ -385,7 +385,7 @@ func TestAppPostgresRoleSplitAPIAndWorker(t *testing.T) {
 		db := testdb.Postgres(t)
 		st := db.Open(t)
 		cfg := loadEnvConfig(t, pgSplitEnv(t, db.DSN(), "worker"))
-		a, err := app.NewWithStore(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role), st)
+		a, err := app.NewWithStore(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role), st, appTestOptions()...)
 		if err != nil {
 			_ = cfg.Close()
 			t.Fatal(err)
@@ -475,7 +475,7 @@ func TestRunFromEnvSQLiteInitializesStoreAndStops(t *testing.T) {
 	t.Setenv(opsbaseline.EnvShutdownTimeout, "1s")
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
-	go func() { errCh <- app.RunFromEnv(ctx) }()
+	go func() { errCh <- app.RunFromEnv(ctx, appTestOptions()...) }()
 	dbPath := filepath.Join(dataDir, store.SQLiteDatabaseFileName)
 	waitUntil(t, 5*time.Second, func() bool {
 		resp, err := (&http.Client{Timeout: 500 * time.Millisecond}).Get("http://" + addr + "/ready")

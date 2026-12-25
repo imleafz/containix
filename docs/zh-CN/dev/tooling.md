@@ -55,3 +55,7 @@ mise 在 GitHub Actions 的官方用法（`jdx/mise-action` 与按 `mise.lock` �
 Tailwind CSS 4 的官方浏览器兼容基线（Chrome 111、Safari 16.4、Firefox 128）见 https://tailwindcss.com/docs/compatibility；htmx/templ/Tailwind/esbuild 的已验证行为、CSP 约束与浏览器矩阵见 [Web UI 工程规范](../specs/web-ui-conventions.md) 与 [ADR 0020](../adr/0020-web-ui-engineering-conventions.md)（草案，待评审）。
 
 当前环境无法使用 Context7，因此编码前仍须以上述官方来源核对库的 API 细节。
+
+## Web 资源构建与依赖许可（#46）
+
+`#46` 未引入新 npm 依赖：继续锁定 `@xterm/xterm` 6.0.0、`codemirror` 6.0.2、`htmx.org` 4.0.2 与 dev 依赖 `esbuild` 0.28.2、`tailwindcss`/`@tailwindcss/cli` 4.3.5。构建脚本 `web/scripts/build-assets.mjs` 仅使用既有 Node/esbuild/Tailwind API，无新增打包器/框架；生成 `THIRD_PARTY_NOTICES.txt` 汇总实际打包依赖的 LICENSE 并随嵌入产物保留。`@xterm/xterm` 6.0.0 因严格 CSP 准入未满足按 [ADR 0028](../adr/0028-embedded-web-assets-island-runtime-and-xterm-deferral.md) 延期且不进入 bundle，升级或未来 pnpm patch 须重新审计；CodeMirror 通过 `EditorView.cspNonce` 传递页面 nonce。官方文档与锁定版本见上表；esbuild `splitting`/`entryNames`/`chunkNames`/`metafile`/`legalComments` 与 Tailwind `--minify`/`@source not` 行为以官方文档与本地实测为准。

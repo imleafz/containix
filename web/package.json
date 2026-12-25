@@ -4,9 +4,8 @@
   "private": true,
   "packageManager": "pnpm@12.30.1",
   "scripts": {
-    "assets": "pnpm run assets:js && pnpm run assets:css",
-    "assets:js": "esbuild src/app.ts --bundle --minify --target=es2022 --outfile=../internal/ui/static/app.js",
-    "assets:css": "tailwindcss -i src/input.css -o ../internal/ui/static/app.css --minify"
+    "assets": "node scripts/build-assets.mjs",
+    "assets:verify": "node scripts/build-assets.mjs --verify"
   },
   "dependencies": {
     "@xterm/xterm": "6.0.0",

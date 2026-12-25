@@ -7,8 +7,8 @@
 /dist/
 /bin/
 /build/
-internal/ui/static/app.js
-internal/ui/static/app.css
+# 内容哈希资源与 manifest 由 `mise run assets` 生成，不入库（internal/ui/static 保留占位）。
+/internal/ui/static/generated/
 *.exe
 *.exe~
 *.test

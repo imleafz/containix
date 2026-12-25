@@ -244,7 +244,8 @@ func (a *App) Run(ctx context.Context) error {
 }
 
 // RunFromEnv 从进程环境加载配置、打开并初始化 Store、构造日志与运行时，返回退出错误。
-func RunFromEnv(ctx context.Context) error {
+// 可选 server.Option 供测试/组合根注入资产或依赖。
+func RunFromEnv(ctx context.Context, opts ...server.Option) error {
 	// 初始 logger 仅含固定字段，日志级别在配置加载后应用。
 	boot := NewLogger(os.Stdout, slog.LevelInfo, "")
 	cfg, err := config.Load()
@@ -259,7 +260,7 @@ func RunFromEnv(ctx context.Context) error {
 		_ = cfg.Close()
 		return err
 	}
-	a, err := NewWithStore(cfg, log, st)
+	a, err := NewWithStore(cfg, log, st, opts...)
 	if err != nil {
 		_ = st.Close()
 		_ = cfg.Close()

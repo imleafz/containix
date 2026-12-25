@@ -297,7 +297,7 @@ func TestServerShutdownDrainsReadinessImmediately(t *testing.T) {
 	pinger := &fakePinger{}
 	cfg := config.Config{Role: config.RoleAll, StorageDir: t.TempDir(), Addr: "127.0.0.1:0", ShutdownTimeout: time.Second}
 	s, err := New(cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		WithDB(pinger), WithMetrics(base), WithClock(func() time.Time { return now }))
+		WithDB(pinger), WithMetrics(base), WithClock(func() time.Time { return now }), WithAssets(internalTestAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
