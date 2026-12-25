@@ -4,7 +4,7 @@
 
 > 状态：**草案，待评审**（issue #30）。本文记录目标模式下的可执行决策，不表示任何能力已实现或已评审通过。
 >
-> 关系：产品范围见[产品规格](../spec.md)，功能面与兼容处置见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，架构概览见[系统架构](../architecture.md)，数据不变量见[数据模型](../data-model.md)，部署与运维见[部署](../deployment.md)/[运维](../operations.md)。决策依据与备选方案记录在 [ADR 0006–0015](../adr/README.md)；schema 表名/列名/索引已由 #31 定稿（见[数据模型](../data-model.md)），错误外壳/错误码全集由 #33 定稿，认证与限流档位数值由 #32 形成草案（待评审，见[安全基线](./security-baseline.md)与 [ADR 0016–0018](../adr/README.md)），配置项汇总由 #36/#38 落地。
+> 关系：产品范围见[产品规格](../spec.md)，功能面与兼容处置见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，架构概览见[系统架构](../architecture.md)，数据不变量见[数据模型](../data-model.md)，部署与运维见[部署](../deployment.md)/[运维](../operations.md)。决策依据与备选方案记录在 [ADR 0006–0015](../adr/README.md)；schema 表名/列名/索引已由 #31 定稿（见[数据模型](../data-model.md)），错误外壳/错误码全集由 #33 定稿（见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，草案，待评审），认证与限流档位数值由 #32 形成草案（待评审，见[安全基线](./security-baseline.md)与 [ADR 0016–0018](../adr/README.md)），配置项汇总由 #36/#38 落地。
 
 ## 1. 决策总表
 
@@ -15,7 +15,7 @@
 | NF-03 | SQLite 单进程与 fail-closed | 仅允许 `DB_DRIVER=sqlite` + `ROLE=all` + 无 HA 信号；`DATA_DIR` 必须本地文件系统；独占锁文件阻止同目录第二进程；WAL + `busy_timeout=5000` + `synchronous=FULL` | 角色拆分、HA 信号、内部转发配置或第二进程启动 fail-closed（非零退出，不监听端口）；运行期不支持跨进程原语，不伪装成多副本 | `U`：`internal/config` 配置矩阵与锁冲突测试；`DB`：SQLite 临时文件库；`mise run test` | [0008](../adr/0008-sqlite-fail-closed.md) |
 | NF-04 | 事务 Outbox 与 LISTEN/NOTIFY | 领域状态与 outbox 行同事务提交；全局单调 `seq`；PG `LISTEN/NOTIFY` 仅作提交后唤醒提示，轮询兜底（默认 2s）；SQLite 进程内广播；默认保留 24h | 写事务失败连带回滚事件；`NOTIFY` 失败不影响已提交业务，由轮询补齐；事件体超限（默认 64 KiB）拒绝；数据库不可用时不产生内存伪事件 | `U` `DB` `IT`：`internal/events` 事务原子性、LISTEN 断线重连、轮询兜底与保留水位；`mise run test`、`mise run test-integration` | [0009](../adr/0009-outbox-and-listen-notify.md) |
 | NF-05 | SSE 游标与断线续传 | `/api/v1/events/stream` 的 `id:` 为不透明单调游标（当前编码为十进制 `seq`）；优先 `Last-Event-ID`，其次 `?cursor=`，否则从当前头开始；截断先发 `reset` | 未认证/越权 401/403 关闭；游标被保留策略截断或超前发 `reset` 并以当前头为新基线；数据库中断结束流由客户端重连；慢消费者（缓冲 256）断开重连 | `U` `DB` `IT` `E2E`：`internal/events` 游标/过滤/心跳/重连、浏览器活动中心断线恢复；`mise run test`、`mise run test-integration`、`mise run test-e2e` | [0010](../adr/0010-sse-cursor-and-reconnect.md) |
-| NF-06 | Agent 归属租约、内部转发与排空 | `agent_ownership` 单节点单持有者；租约 TTL 30s / 续约 10s；内部端点 `/internal/*` 使用共享服务令牌；归属变更 409 时刷新后至多重试一次；排空先停新操作、释放租约并关闭在途长连接 | 租约丢失/续约失败立即停止转发并关闭隧道；无有效归属或令牌缺失/非法 fail-closed（401/403/503）；未启用内部转发时 `/internal/*` 返回 404；已开始传输或副作用不确定时不重试；不直接回退直连 Agent | `U` `DB` `IT`：`internal/tunnel` 归属 CAS/单次重试/内部令牌、真实双副本+Agent 排空与故障转移（#78/#81）；`mise run test`、`mise run test-integration` | [0011](../adr/0011-agent-ownership-forwarding-drain.md) |
+| NF-06 | Agent 归属租约、内部转发与排空 | `agent_ownership` 单节点单持有者；租约 TTL 30s / 续约 10s；内部端点 `/internal/*` 使用共享服务令牌；归属变更 `409 AGENT_OWNERSHIP_CONFLICT` 时刷新后至多重试一次；排空先停新操作、释放租约并关闭在途长连接 | 租约丢失/续约失败立即停止转发并关闭隧道；无存活归属/Agent 离线/内部转发不可达 fail-closed（`503 AGENT_UNAVAILABLE` 或 `503 INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`）；归属变更 `409 AGENT_OWNERSHIP_CONFLICT`；内部令牌缺失/非法 `401 UNAUTHENTICATED`；未启用/未配置内部转发或内部令牌时 `/internal/*` 返回 `404 NOT_FOUND`；已开始传输或副作用不确定时不重试；不直接回退直连 Agent | `U` `DB` `IT`：`internal/tunnel` 归属 CAS/单次重试/内部令牌、真实双副本+Agent 排空与故障转移（#78/#81）；`mise run test`、`mise run test-integration` | [0011](../adr/0011-agent-ownership-forwarding-drain.md) |
 | NF-07 | 限流范围与失败语义 | 按副本本地内存令牌桶，不落库；认证/凭据类独立档位（默认 IP 20/min 突发 20、账号 10/min 突发 10），API 默认 300/min 突发 60，`utils/git-test` 固定 10/min；探针、SSE/WS/日志流、`/internal/*` 豁免 | 超限 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`；限流器自身错误 fail-open 并记日志/指标；授权/认证仍 fail-closed；多副本不保证全局精确配额 | `U` `IT` `C`：`internal/httpx`/`internal/ratelimit` 桶算法、键组成、豁免与 429 测试；`mise run test`、`mise run test-integration` | [0012](../adr/0012-rate-limit-scope.md) |
 | NF-08 | 审计哈希链与防篡改锚点 | 每副本启动生成独立链；行哈希 SHA-256 串联；锚点 HMAC-SHA256 + `key_id` 密钥轮换；leader 每 5 分钟或每 100 行封锚；保留清理先写签名 `prune` 标记再删行 | 强制审计写入失败则业务事务回滚（fail-closed）；未配置签名密钥 `enabled=false` 且校验 403 `FEATURE_DISABLED`；未知 `key_id` 校验失败；尾部整段删除与 HMAC 对称性为已知边界 | `U` `DB` `IT`：`internal/audit` 链/锚/裁剪/轮换测试、篡改检测集成；`mise run test`、`mise run test-integration` | [0013](../adr/0013-audit-hash-chain.md) |
 | NF-09 | 共享存储与就绪写探测 | 默认 `STORAGE_DIR=<DATA_DIR>/storage`；HA 信号下必须显式配置绝对路径且不得与默认 `<DATA_DIR>/storage` 同路径；持久文件写临时文件+原子重命名后提交数据库引用；`/ready` 写探测缓存 5s | 可检测错配（HA/多进程 + 默认/相对路径）启动 fail-closed；目录不可写启动失败；运行期写探测失败 `/ready` 503；共享性无法进程内验证，依赖共享卷与运维配置 | `U` `IT`：`internal/storage` 路径判定/原子写/探测、`internal/config` fail-closed 组合；`mise run test`、`mise run test-integration` | [0014](../adr/0014-shared-storage.md) |
@@ -108,13 +108,13 @@
 ### 3.6 NF-06 Agent 归属租约、内部转发与排空
 
 - `agent_ownership` 以节点为键，记录持有者副本、租约标识/围栏、获取/续约/到期时间；同一节点同一时刻至多一个有效持有者。默认 TTL 30s、续约 10s。
-- Agent 隧道只在持有租约的 `api`/`all` 副本上建立与保持；租约在连接期间持续续约。新连接遇到未过期租约时不得抢占，返回稳定冲突响应（409 或 503 + `Retry-After`，由 #33 定稿），Agent 退避重试；持有副本标记 `draining`/`left` 或租约过期后可被接管。
+- Agent 隧道只在持有租约的 `api`/`all` 副本上建立与保持；租约在连接期间持续续约。新连接遇到未过期租约时不得抢占，返回稳定冲突响应（`409 AGENT_OWNERSHIP_CONFLICT` 或 `503 AGENT_UNAVAILABLE` + `Retry-After`，由 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md) 定稿），Agent 退避重试；持有副本标记 `draining`/`left` 或租约过期后可被接管。
 - 续约失败、围栏不匹配或副本失去数据库连接时，持有者必须立即自围栏：停止新转发、取消在途代理操作并关闭隧道；不得继续以旧租约提供服务。
 - 副本登记（`replicas`）记录实例 ID、角色、`internal_url` 与心跳状态；每个副本每 5s 心跳，15s 未更新视为失联。归属路由只选择存活且 `state=active` 的持有者。
 - 内部转发：入口副本完成原始请求的认证、授权与审计记录；若 Agent 隧道在另一存活副本，则通过该副本的 `internal_url` 调用 `/internal/*` 转发并在请求上下文/请求 ID 中透传身份与分析信息；转发跳只信任内部令牌并执行传输，不重复用户授权或重复写用户审计。
-- 内部令牌：`/internal/*` 使用 `CONTAINIX_INTERNAL_TOKEN` 校验（常量时间比较、不得记日志）；未启用内部转发时 `/internal/*` 返回 404；HA 启用或配置了内部转发却缺少/过短令牌启动 fail-closed；非法/缺失令牌返回 401/403。
-- 归属变更重试：持有者发现自身不再持有租约时，在执行副作用前返回 409 归属冲突；入口副本从数据库刷新归属后至多重试一次，且仅限尚未发送请求体/尚未产生副作用、或明确连接前失败的情形。已开始流式传输或结果不确定时不得重试，返回 502/503 稳定错误码由客户端决定重试。
-- 无存活归属、Agent 离线或内部转发不可达：fail-closed 返回 503（错误码由 #33 定稿），禁止绕过租约直连 Agent 或回退旧归属。
+- 内部令牌：`/internal/*` 使用 `CONTAINIX_INTERNAL_TOKEN` 校验（常量时间比较、不得记日志），请求头为 `X-Containix-Internal-Token`（[ADR 0019](../adr/0019-api-contract-and-route-conventions.md)）；未启用内部转发时 `/internal/*` 返回 404；HA 启用或配置了内部转发却缺少/过短令牌启动 fail-closed；非法/缺失令牌返回 `401 UNAUTHENTICATED`。
+- 归属变更重试：持有者发现自身不再持有租约时，在执行副作用前返回 `409 AGENT_OWNERSHIP_CONFLICT`；入口副本从数据库刷新归属后至多重试一次，且仅限尚未发送请求体/尚未产生副作用、或明确连接前失败的情形。已开始流式传输或结果不确定时不得重试，返回 503 `INTERNAL_FORWARD_UNAVAILABLE`（或 `AGENT_UNAVAILABLE`）+ `Retry-After` 稳定错误码由客户端决定重试。
+- 无存活归属、Agent 离线或内部转发不可达：fail-closed 返回 `503 AGENT_UNAVAILABLE` 或 `503 INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`（由 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md) 定稿），禁止绕过租约直连 Agent 或回退旧归属。
 - 排空（SIGINT/SIGTERM）：1s 内将副本标记 `draining` 并停止接受新用户连接/新内部转发；释放 leader 租约（若持有）；停止认领新任务；关闭 SSE/WS/日志等长连接；停止新隧道操作并关闭本副本 Agent 隧道、在关闭后释放归属租约（Agent 尽快重连健康副本）；等待非隧道在途请求与 worker 任务至 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s），到期强制取消并退出；数据库不可用时本地关闭并依赖租约 TTL 过期。
 - 异常退出：心跳与租约按各自 TTL 过期，leader 接管，Agent 重新连接取得租约，SSE 客户端重连续传，任务回收；不要求人工介入。
 
@@ -137,7 +137,7 @@
 - 锚点：leader 周期性为各链未封段生成锚点，默认每 5 分钟或每链 100 行（先到者），锚点覆盖连续 `from_seq..to_seq` 并记录 `head_hash`、`key_id`、HMAC-SHA256 `mac` 以及前一个锚点的 MAC（用于发现锚点删除/重排）；关停让位前封锚。
 - 密钥与轮换：签名密钥来自配置/密钥环（具体变量与 CryptoSuite 接缝由 #37 定稿），至少 32 字节随机密钥；HMAC 计算输入包含 `key_id` 且使用当前活跃密钥；旧密钥保留用于校验历史锚点；未知 `key_id` 的锚点校验结果为失败/不可验证（不得当作通过）；密钥永不出现在日志/接口/审计行。未配置签名密钥：不写锚点、`GET /audit/attestation` 返回 `enabled=false`、`POST /audit/attestation/verify` 返回 403 `FEATURE_DISABLED`。
 - 保留期删除：清理事务必须为被删段写入签名 `kind=prune` 标记（记录链、删除到的序号与边界哈希）并推进链的已裁剪水位，再删除过期审计行；校验时被 `prune` 覆盖的缺口视为合法删除。清理只允许单例执行（leader 或任务队列租约），并写 `audit.retention_applied` 强制审计。
-- 校验接口：`GET /audit/attestation` 返回启用状态、活跃/历史 `key_id`（仅标识）、各链摘要（首尾序号、已封锚、已裁剪、未封尾长度）与已知限制；`POST /audit/attestation/verify` 校验保留范围内行哈希、链序、锚点 MAC 与连续覆盖、`prune` 标记；默认校验全部保留数据，可由 #33 定稿范围参数；返回 `valid`、逐链结果与首个失败位置（不泄露敏感值）。
+- 校验接口：`GET /audit/attestation` 返回启用状态、活跃/历史 `key_id`（仅标识）、各链摘要（首尾序号、已封锚、已裁剪、未封尾长度）与已知限制；`POST /audit/attestation/verify` 校验保留范围内行哈希、链序、锚点 MAC 与连续覆盖、`prune` 标记；默认校验全部保留数据，范围参数由 #66 在 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)/API 契约规格内定稿并在 OpenAPI 声明；返回 `valid`、逐链结果与首个失败位置（不泄露敏感值）。
 - 写入失败语义：变更类操作的审计行必须与业务变更同事务写入，失败则整个事务回滚（fail-closed）；认证/拒绝等独立安全事件同步写入，写入失败返回 503 并记错误日志，不得静默成功。
 - 已知边界：本地锚点可发现行篡改、缺行、断链、锚点缺失/乱序；无法发现整段尾部（未封尾或其锚点一并）删除；HMAC 为对称认证，能验签者也能伪造，第三方独立验签/外部只追加见证需另立 ADR。
 
@@ -154,7 +154,7 @@
 ### 3.10 NF-10 任务队列与 worker 生命周期
 
 - 任务持久化在数据库任务表（`tasks`，列定义见[数据模型](../data-model.md)）；状态 `queued → running → succeeded | failed | canceled`，未认领的 `queued` 可直接转为 `canceled`；终态不可逆；失败可重试时回到 `queued` 并累计尝试次数；默认最多 3 次尝试（含首次），退避基数 2s、指数 ×2、封顶 5m、±20% 抖动；永久错误直接 `failed`。
-- 入队：任务创建与触发它的领域状态变更同事务提交；失败则整体回滚（fail-closed）；支持可选唯一幂等键，重复入队返回已有任务快照（语义由 #33 定稿）；不落本地内存队列。
+- 入队：任务创建与触发它的领域状态变更同事务提交；失败则整体回滚（fail-closed）；支持可选唯一幂等键（`Idempotency-Key` 语义见 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)/API 契约规格，重复入队返回已有任务快照并带 `Idempotent-Replayed: true`）；不落本地内存队列。
 - 认领与围栏：PostgreSQL 在短事务内 `SELECT ... FOR UPDATE SKIP LOCKED` 认领就绪任务，写入持有者、`lease_id`（围栏）、`lease_expires_at=now+60s` 并 `attempts=attempts+1`；运行期间每 20s 心跳续约；所有进度/结果/状态更新必须带 `(id, lease_owner, lease_id)` 条件，旧持有者更新影响 0 行即失败并停止。worker 到达本地租约期限未续约必须自取消上下文。
 - SQLite 单进程：`BEGIN IMMEDIATE` + 进程内互斥认领，无 `SKIP LOCKED`；启动时回收本数据目录上一实例遗留的 `running` 行（尝试次数已计，未达上限回队，否则 `failed`，错误码如 `worker_crash`）；单进程锁保证无并发所有者。
 - 恢复与回收：leader 每 10s（及启动时）回收租约过期的 `running` 任务：未达最大尝试次数回队、否则 `failed`（如 `lease_expired`）；回收使用条件更新避免并发重复。
@@ -179,7 +179,7 @@
 - NF-02：双副本并发获取同一租约仅一胜；过期/释放后另一副本在 TTL 内接管；续约丢弃时旧 leader 停止维护；`term` 递增。
 - NF-04：事务回滚无事件；提交后本地/跨副本在轮询间隔内可见；LISTEN 断开后靠轮询继续；清理推进水位且不影响未过期游标补拉。
 - NF-05：无游标从当前头开始；合法游标补发不漏不重；游标低于水位发 `reset` 后新基线；损坏游标 400；授权撤销 30s 内断流；慢消费者溢出断开可重连续传。
-- NF-06：同一节点两个副本竞争仅一个持有；归属变更返回 409 后至多一次刷新重试且仅在未产生副作用时；内部令牌错误 401/403；排空释放租约并在途请求受宽限；旧持有者续约失败关闭隧道。
+- NF-06：同一节点两个副本竞争仅一个持有；归属变更返回 `409 AGENT_OWNERSHIP_CONFLICT` 后至多一次刷新重试且仅在未产生副作用时；内部令牌缺失/非法 `401 UNAUTHENTICATED`、未启用/未配置 `404 NOT_FOUND`；无存活归属/Agent 离线/内部转发不可达 `503 AGENT_UNAVAILABLE`/`INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`；排空释放租约并在途请求受宽限；旧持有者续约失败关闭隧道。
 - NF-07：各档位超限返回 429 + `Retry-After`；豁免路径不计数；不同副本独立计数（证明本地作用域）；限流器错误 fail-open 但认证/授权照常拒绝。
 - NF-08：篡改行/删除行/断链/锚点 MAC 错误/锚点缺口均检出；合法 `prune` 不计篡改；未配置密钥 `enabled=false` 与 403；轮换后旧 `key_id` 锚点可验、未知 `key_id` 失败。
 - NF-10：并发认领无双领；租约过期回收；旧 `lease_id` 更新被拒；取消与关停回队语义；启动恢复 SQLite 遗留 `running`；退避抖动边界。
@@ -190,9 +190,9 @@
 - 与 #29 矩阵一致：SQLite 仅单进程 `ROLE=all`、共享存储默认路径 fail-closed、限流按副本本地、审计防篡改边界、Agent 代理纵深防御等均按矩阵第 5.3 节落实，并把“限流按副本本地（候选）”转为已决策。
 - 未决项（由下游定稿，本文给出约束）：
   - schema 执行级初始化、Store 双方言驱动、SQLite 临时文件库与结构指纹（#40）；v1.0.0 前迁移框架与升级测试（#160–#162）。
-  - 错误外壳、错误码全集与范围参数（#33）；配置项命名汇总与 `.env.example`（#36/#38）。（认证、授权与安全基线由 #32 形成草案（待评审）：见[安全基线](./security-baseline.md)与 ADR 0016–0018。）
-  - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝（#37/#41）；审计校验范围参数与实现（#33/#66）。
-  - 内部转发路由清单、令牌头名与流式代理细节（#33/#35/#78）；Agent 隧道承载协议细节（#35）。
+  - 错误外壳、错误码全集与分页/并发/幂等约定已由 #33 文档化为草案（待评审）：见 [API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，实现由 #39/#43/#62 承接；配置项命名汇总与 `.env.example`（#36/#38）。（认证、授权与安全基线由 #32 形成草案（待评审）：见[安全基线](./security-baseline.md)与 ADR 0016–0018。）
+  - 审计签名密钥配置、密钥环/轮换接口与 CryptoSuite 接缝（#37/#41）；审计校验范围参数与实现（#66 在 #33 契约内定稿）。
+  - 内部转发令牌头名已由 #33 定为 `X-Containix-Internal-Token`；内部转发路由清单与流式代理细节（#35/#78）；Agent 隧道承载协议细节（#35）。
   - SSE 片段流格式、`reset` 的前端呈现与测试夹具（#34/#45/#47/#151）。
 - 风险：
   - 多副本限流非全局精确，存在副本数倍额度与时间窗偏差。

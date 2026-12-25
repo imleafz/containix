@@ -11,13 +11,13 @@ Agent 只出站并维持到控制面的长隧道；多副本下隧道只存在�
 ## 决策
 
 - 归属租约落在 `agent_ownership` 表（列名由 #31 定稿），以节点为键记录 `owner_id`、租约标识/围栏、获取/续约/到期时间；同一节点同一时刻至多一个有效持有者。默认 TTL 30s、续约 10s。
-- 隧道只在持有租约的 `api`/`all` 副本建立与保持并持续续约；新建连接遇到未过期租约不得抢占，返回稳定冲突响应（409 或 503 + `Retry-After`，具体由 #33 定稿），Agent 退避重试；持有者过渡到 `draining`/`left` 或租约过期后方可接管。
+- 隧道只在持有租约的 `api`/`all` 副本建立与保持并持续续约；新建连接遇到未过期租约不得抢占，返回稳定冲突响应（`409 AGENT_OWNERSHIP_CONFLICT` 或 `503 AGENT_UNAVAILABLE` + `Retry-After` + `503 INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`，[ADR 0019](./0019-api-contract-and-route-conventions.md) 定稿），Agent 退避重试；持有者过渡到 `draining`/`left` 或租约过期后方可接管。
 - 续约失败、围栏不匹配或失去数据库连接时立即自围栏：停止新转发、取消在途代理操作、关闭隧道；不得继续以旧租约提供服务。
 - 副本登记 `replicas` 记录实例 ID、角色、`internal_url`、心跳状态；每 5s 心跳，15s 视为失联；路由只选择存活且 `active` 的持有者。
 - 内部转发：入口副本完成认证、授权与用户审计；隧道在另一存活副本时，按登记表 `internal_url` 调用 `/internal/*` 转发，透传请求 ID 与必要分析上下文；转发跳只信任内部令牌并执行传输，不重复用户授权或写重复用户审计。
-- 内部令牌：`/internal/*` 校验 `CONTAINIX_INTERNAL_TOKEN`（常量时间比较、不记日志）；未启用内部转发时 `/internal/*` 返回 404；HA/内部转发启用而令牌缺失或不足 32 字节时启动 fail-closed；非法/缺失令牌返回 401/403。
-- 归属变更重试：旧持有者在执行副作用前返回 409 归属冲突；入口副本从数据库刷新归属后至多重试一次，且仅限请求体尚未发送/未产生副作用或明确连接前失败；流式传输已开始或结果不确定时不得重试，返回稳定 502/503 由客户端决定。
-- 无存活归属、Agent 离线或转发不可达：fail-closed 返回 503；禁止绕过租约直连 Agent 或回退旧归属。
+- 内部令牌：`/internal/*` 校验 `CONTAINIX_INTERNAL_TOKEN`（常量时间比较、不记日志），请求头固定为 `X-Containix-Internal-Token`（[ADR 0019](./0019-api-contract-and-route-conventions.md) 与 API 契约规格）；未启用内部转发时 `/internal/*` 返回 404；HA/内部转发启用而令牌缺失或不足 32 字节时启动 fail-closed；非法/缺失令牌返回 `401 UNAUTHENTICATED`。
+- 归属变更重试：旧持有者在执行副作用前返回 `409 AGENT_OWNERSHIP_CONFLICT` 归属冲突；入口副本从数据库刷新归属后至多重试一次，且仅限请求体尚未发送/未产生副作用或明确连接前失败；流式传输已开始或结果不确定时不得重试，返回稳定 503 `INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`（或 `AGENT_UNAVAILABLE`）由客户端决定。
+- 无存活归属、Agent 离线或转发不可达：fail-closed 返回 `503 AGENT_UNAVAILABLE` 或 `503 INTERNAL_FORWARD_UNAVAILABLE` + `Retry-After`；禁止绕过租约直连 Agent 或回退旧归属。
 - 排空（SIGINT/SIGTERM）：1s 内标记 `draining`，停止新用户连接/新内部转发，释放 leader 租约，停止认领新任务；关闭 SSE/WS/日志等长连接；停止新隧道操作、关闭本副本 Agent 隧道并在关闭后释放归属租约；等待非隧道在途请求与 worker 任务至 `CONTAINIX_SHUTDOWN_TIMEOUT`（默认 30s），到期强制取消退出；数据库不可用时本地关闭并依赖 TTL 过期。
 - 异常退出没有优雅标记，依赖心跳（15s）、leader 租约（30s）、Agent 归属租约（30s）与任务租约（60s）过期恢复。
 

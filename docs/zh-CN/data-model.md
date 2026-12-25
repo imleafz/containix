@@ -11,7 +11,7 @@
 - **事实源**：数据库与共享 `STORAGE_DIR` 是唯一权威状态；进程内缓存只可有界、非权威优化（ADR 0006）。文件内容不落数据库；共享存储只保存相对对象键（`users.avatar_key`、`system_settings` JSON 中的品牌/登录路径、`audit_exports.artifact_key` 等），管理员配置的节点本地路径（如 `environment_file_roots.root_path`）不在此列。
 - **下游承接**：
   - #38 配置与组合根：SQLite 本地数据目录/锁文件、WAL/PRAGMA、HA fail-closed；不新增表。
-  - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型；映射本文字段约定。
+  - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型与字段错误；映射本文字段约定，API 响应外壳/错误码/分页/并发/幂等约定见 [API 契约规格](./specs/api-contract.md) 与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）。
   - #40 Store 双方言与单初始 schema 初始化：pgx 与纯 Go SQLite 驱动、DDL 执行、SQLite 临时文件库（禁用 `:memory:`）、结构指纹、初始化 `schema_meta`。**显式阻塞项**：必须使用 SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN`）实际执行两份 DDL/初始化并覆盖第 6 节显式测试项，未完成不得视为 #40 完成；承接本文第 7 节中标注的执行级校验。
   - #41 CryptoSuite：`*_encrypted` 列的信封加解密、密钥轮换；不改变表形状。
   - #44 outbox、事件总线与 worker：`event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期。
@@ -23,7 +23,7 @@
 | 主键与时间 | 业务主键统一 `TEXT` 存储 UUIDv7；时间统一 UTC 毫秒整数。SQLite 使用 `INTEGER`（64 位亲和），PostgreSQL 使用 `BIGINT`；两者归入同一整数类型族。时间列必须以 `_at` 结尾，便于形状校验检查宽整数。 |
 | 单行表 | `schema_meta.id`、`system_settings.id`、`event_outbox_state.id` 固定 `id = 1` 并带 `CHECK (id = 1)`；写入用条件更新或 `INSERT ... ON CONFLICT` 语义由 #40/#44 实现。 |
 | 布尔与枚举 | 布尔统一 `INTEGER` 0/1 并带 `CHECK (col IN (0, 1))`；枚举用 `TEXT` + `CHECK (col IN (...))`，不使用数据库原生 enum，保证双方言等价。 |
-| JSON 文本 | 负载、配置、过滤条件、结果与清单统一存 `TEXT`（合法 UTF-8 JSON，应用层校验与版本化），不使用 SQLite JSON1 或 PostgreSQL JSONB 专有行为；写入前必须脱敏，禁止密钥、口令、令牌明文。 |
+| JSON 文本 | 负载、配置、过滤条件、结果与清单统一存 `TEXT`（合法 UTF-8 JSON，应用层校验与版本化），不使用 SQLite JSON1 或 PostgreSQL JSONB 专有行为；写入前必须脱敏，禁止密钥、口令、令牌明文。`tasks.payload` 顶层保留 `_containix_*` 前缀键供平台元数据（当前为 `_containix_idempotency`：幂等键哈希与 JCS 请求指纹，见[API 契约规格](./specs/api-contract.md)第 5.2 节）；任务处理器必须忽略保留键，不新增列。 |
 | 加密信封 | 所有需落库的凭据/秘密列名为 `*_encrypted`，内容为 #41 定义的信封 JSON（`alg`、`key_id`、`nonce`、`ciphertext` 等）；明文仅允许在创建、轮换等有权限的管理操作响应中返回，读取/列表接口不得返回。签名/HMAC 密钥材料永不落业务表；`audit_anchors.key_id` 只存标识。涉及列：`user_totp.secret_encrypted`、`environments.kubeconfig_encrypted`、`environment_enrollment.secret_encrypted`、`identity_providers.secret_encrypted`、`audit_forwarders.secret_encrypted`、`notification_channels.secret_encrypted`、`helm_repos.secret_encrypted`、`oidc_auth_states.code_verifier_encrypted`、`stacks.git_auth`（兼容只读列，仅存密文信封）。 |
 | 哈希与令牌 | 会话、API Key、节点凭据、SCIM token、一次性挑战/兑换码只保存不可逆哈希（`token_hash`/`code_hash`/`state_hash` 等）与展示用前缀（`token_prefix` 等）；高熵令牌统一为 32 字节随机 base64url 明文 + SHA-256 小写十六进制哈希，展示前缀为前 12 字符，明文格式/前缀表见[安全基线](./specs/security-baseline.md)与 ADR 0016（由 #32 形成草案（待评审））。口令使用 Argon2id PHC 字符串（参数锁定见安全基线）。审计行哈希为 SHA-256，锚点为 HMAC-SHA256（ADR 0013）。 |
 | 唯一与归一化 | 邮箱、标签等归一化由 service 层负责；用户邮箱写入前归一化为小写，`users.email` 唯一约束并由数据库层 `CHECK (email = lower(email))` 拒绝非小写值（双方言形状一致），确保大小写不敏感唯一。需要“仅非空值唯一”的字段使用部分唯一索引（SQLite 与 PostgreSQL 均支持）：`tasks(idempotency_key)`、`identity_provider_bindings(provider_id, external_id)`、角色模板键。 |

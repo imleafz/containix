@@ -20,5 +20,6 @@
 - [0016 认证、会话与 API Key](./0016-authentication-sessions-and-api-keys.md)（草案，待评审）
 - [0017 授权判定链、访问面与拒绝语义](./0017-authorization-access-surface-and-denial.md)（草案，待评审）
 - [0018 传输、内容与安全响应头基线](./0018-transport-content-and-security-headers.md)（草案，待评审）
+- [0019 API 契约、错误模型与路由约定](./0019-api-contract-and-route-conventions.md)（草案，待评审）
 
 新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。状态使用“草案（待评审）”或“已采纳（待负责人确认）”；未评审通过的记录不得标注为已采纳。

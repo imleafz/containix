@@ -24,4 +24,6 @@ Containix 通过单一控制面统一管理 Docker Standalone、Docker Swarm 与
 
 认证、会话与 API Key、授权判定链与权限目录、密码/TOTP/SSO 边界、break-glass、SSRF/上传/路径安全、CSP/安全头/缓存/CORS 与脱敏见[安全基线](./specs/security-baseline.md)（草案，待评审）与 [ADR 0016–0018](./adr/README.md)；限流档位与该基线一致。
 
+API 版本化、响应外壳、错误模型与错误码、分页/过滤/字段选择、幂等/并发/批量、htmx 4 片段响应约定、OpenAPI 3.2.1 生成与校验门禁、路由注册表元数据与页面/API 共用 service 边界见[API 契约、错误模型与路由约定](./specs/api-contract.md)（草案，待评审）与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)。
+
 v1.0.0 之前不承诺数据库迁移；发布文档会明确说明。

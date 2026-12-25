@@ -15,7 +15,9 @@
 
 请求 ID/恢复/安全响应头 → 路由匹配与元数据 → 模块门控（关闭或设置不可读时认证前 404，防枚举）→ 阶段一预认证限流（IP 兜底 + 公开认证端点有界账号标识预提取）→ 认证（混合凭据 401）→ CSRF/Origin（Cookie 与公开表单非安全方法）→ 阶段二主体限流（认证后、授权前）→ 授权 → handler/service → 审计 → 响应。授权每请求按数据库事实求值，token 与 API Key 不携带授权信息，不跨请求缓存授权结果。
 
-页面与 API 调用同一 service 层；HTML/片段/API/机器路由必须在路由表中声明认证、权限、CSRF、模块门控与审计元数据；`/access-surface` 与菜单/路由守卫/后端拒绝同源。安全基线（Cookie 会话、API Key、权限目录与访问面、SSRF/上传/路径、CSP/安全头/CORS/脱敏）见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)。
+页面与 API 调用同一 service 层；HTML/片段/API/机器路由必须在路由表中声明认证、权限、CSRF、模块门控、审计、限流、并发与幂等元数据；`/access-surface` 与菜单/路由守卫/后端拒绝同源。安全基线（Cookie 会话、API Key、权限目录与访问面、SSRF/上传/路径、CSP/安全头/CORS/脱敏）见[安全基线](./specs/security-baseline.md)与 [ADR 0016–0018](./adr/README.md)。
+
+JSON API 的版本化、响应外壳、错误码、分页/过滤、幂等/并发/批量、OpenAPI 3.2.1 生成与校验门禁、路由元数据与 htmx 4 响应约定见[API 契约、错误模型与路由约定](./specs/api-contract.md)与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）；契约以 Go 源码/路由描述符为事实源生成 `docs/openapi/openapi-v1.json` 并在 CI 比对实现与契约。
 
 ## 状态与 HA
 

@@ -4,7 +4,7 @@
 
 > 状态：**草案，待评审**（issue #32）。本文是 #32 的规范常量与规则表，不表示任何能力已实现或已评审通过。相关决策与理由见 [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md)、[ADR 0017](../adr/0017-authorization-access-surface-and-denial.md)、[ADR 0018](../adr/0018-transport-content-and-security-headers.md)。
 >
-> 关系：产品范围见[产品规格](../spec.md)，功能面与路由见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)，数据不变量见[数据模型](../data-model.md)，架构概览见[系统架构](../architecture.md)。实现由 #49/#50/#51/#52/#53/#54/#57/#58/#60/#69/#42/#43/#121/#122/#124 等承接；错误外壳与线级错误码全集由 #33 定稿，本文给出状态码与拒绝语义，具体错误码名称仅在已由矩阵/ADR 固定处引用，其余以 #33 为准。
+> 关系：产品范围见[产品规格](../spec.md)，功能面与路由见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)，数据不变量见[数据模型](../data-model.md)，架构概览见[系统架构](../architecture.md)。实现由 #49/#50/#51/#52/#53/#54/#57/#58/#60/#69/#42/#43/#121/#122/#124 等承接；错误外壳、线级错误码全集、分页/并发/幂等与 htmx 响应约定由 #33 定稿（[API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，草案，待评审），本文给出状态码与拒绝语义并与该契约保持一致。
 
 ## 1. 令牌、哈希与凭据格式
 
@@ -61,7 +61,7 @@
 ### 2.3 CSRF 与 Origin 校验
 
 - 所有非安全方法（`POST`/`PUT`/`PATCH`/`DELETE`）在 Cookie 认证或公开表单（登录、注册、TOTP 校验、登出等）必须校验 CSRF token 与来源；`GET`/`HEAD`/`OPTIONS` 不得改变服务端状态。**登出例外**：`POST /api/v1/auth/logout` 与 `POST /api/v1/auth/logout-all` 在无有效会话时视为无状态幂等操作，返回 `204`、可清除残留 Cookie、不要求 CSRF；有有效会话时必须校验 CSRF/Origin，失败返回 `403` 且不吊销会话（见 2.4/5.6）。
-- CSRF token 校验：读取表单 `_csrf` 或请求头 `X-CSRF-Token`（htmx 通过 `htmx:configRequest` 注入，具体前端接入由 #34/#45 实现），必须与 `__Host-containix_csrf` Cookie 值及服务端期望值一致（常量时间比较）。已认证会话的期望值由当前会话明文令牌推导（`HMAC-SHA256(session_token, "containix-csrf-v1")`，服务端从 HttpOnly 会话 Cookie 计算）；预认证阶段使用随机 double-submit token。校验失败返回 `403`（HTML/JSON 映射与错误码由 #33 定稿），不执行业务逻辑。
+- CSRF token 校验：读取表单 `_csrf` 或请求头 `X-CSRF-Token`（htmx 通过 `htmx:configRequest` 注入，具体前端接入由 #34/#45 实现），必须与 `__Host-containix_csrf` Cookie 值及服务端期望值一致（常量时间比较）。已认证会话的期望值由当前会话明文令牌推导（`HMAC-SHA256(session_token, "containix-csrf-v1")`，服务端从 HttpOnly 会话 Cookie 计算）；预认证阶段使用随机 double-submit token。校验失败返回 `403 CSRF_FAILED`（HTML/JSON 映射见 [API 契约规格](./api-contract.md)第 3/6 节），不执行业务逻辑。
 - Origin/Referer 校验：期望源由可信配置的外部公开源（scheme + host + port）确定；若未配置，则仅在请求来自可信代理或直连 `Host` 时推导（`X-Forwarded-Proto`/`X-Forwarded-Host` 仅来自可信代理时接受）。`Origin` 存在时必须与期望源严格相等（拒绝 `null`、前后缀匹配）；`Origin` 缺失时校验 `Referer` 的源；两者均缺失时仅当 CSRF token 校验成功才接受。
 - 以 Go 1.25+ 标准库 `net/http.CrossOriginProtection`（Go 1.27.5 已验证 API）作为 Fetch Metadata（`Sec-Fetch-Site`）与 Origin 的附加层，设置 `DenyHandler` 返回统一 403；不得添加 `AddInsecureBypassPattern`，`AddTrustedOrigin` 仅可加入配置的外部公开源。跨站请求即使携带 Cookie 也会被拒绝。
 - **混合凭据拒绝**：同一请求同时携带会话 Cookie 与 `Authorization: Bearer`（或其他凭据载体）时一律拒绝为 `401`（不设优先级），CSRF/Origin 只在 Cookie 为生效认证方式时需要；不得出现“按 Authorization 通过认证却按 Cookie 推导 CSRF”或反之的混用。路由元数据声明允许的凭据种类，实际生效认证方式唯一确定。
@@ -92,7 +92,7 @@
 - 参数固定：HMAC-SHA1、6 位数字、周期 30 秒、`T0=0`（RFC 6238 默认）；secret 为 20 字节随机值，base32 无填充展示，配置 URI 为 `otpauth://totp/Containix:<email>?secret=...&issuer=Containix&algorithm=SHA1&digits=6&period=30`；secret 以 #41 信封存于 `user_totp.secret_encrypted`，仅 setup 响应返回一次。
 - 验证窗口：接受当前步与前/后各 1 步（`t-1, t, t+1`，±30 秒），最多 3 个候选；验证必须常量时间比较并拒绝重放：将接受的步边界（`step*30000` 的 UTC 毫秒）写入 `user_totp.last_used_at`，使用条件更新 `WHERE user_id=? AND (last_used_at IS NULL OR last_used_at < ?)`，影响 0 行即视为重放失败。多副本下由数据库条件更新保证一次性。
 - **`security.otp_enabled` 强制语义**：默认 `false`（未开启时 TOTP 功能关闭）。为 `false` 时：`POST /api/v1/totp/setup`、`verify`、`enable`、`disable` 均返回 `403 FEATURE_DISABLED`；登录不要求也不接受 TOTP 预认证（已存在的 `user_totp.enabled=1` 行保留但暂停强制）；管理员解绑 `DELETE /api/v1/users/{id}/totp` 仍可按 `user:update` 清理并审计。为 `true` 时：已启用 TOTP 的用户登录必须完成 `verify-mfa`，`setup`/`verify`/`enable`/`disable` 可用。设置变更按 `settings:update` 写强制审计。
-- 启用流程：已认证用户 `POST /api/v1/totp/setup`（需 CSRF，返回 secret/URI/二维码一次）→ `POST /api/v1/totp/verify` 或 `POST /api/v1/totp/enable` 提交有效验证码 → 置 `enabled=1`、`confirmed_at`，递增会话代际并轮换当前会话。**已启用 TOTP（`enabled=1`）时重复 `POST /api/v1/totp/setup` 必须拒绝（`409`，建议错误码 `TOTP_ALREADY_ENABLED`，最终由 #33 定稿）**；未启用但存在待确认 secret 时允许重新 setup 覆盖 `secret_encrypted` 并清空 `confirmed_at`。禁用 `POST /api/v1/totp/disable` 需当前口令+有效 TOTP；管理员解绑 `DELETE /api/v1/users/{id}/totp` 需 `user:update` 并写审计。
+- 启用流程：已认证用户 `POST /api/v1/totp/setup`（需 CSRF，返回 secret/URI/二维码一次）→ `POST /api/v1/totp/verify` 或 `POST /api/v1/totp/enable` 提交有效验证码 → 置 `enabled=1`、`confirmed_at`，递增会话代际并轮换当前会话。**已启用 TOTP（`enabled=1`）时重复 `POST /api/v1/totp/setup` 必须拒绝（`409 TOTP_ALREADY_ENABLED`，已由 [API 契约规格](./api-contract.md)定稿）**；未启用但存在待确认 secret 时允许重新 setup 覆盖 `secret_encrypted` 并清空 `confirmed_at`。禁用 `POST /api/v1/totp/disable` 需当前口令+有效 TOTP；管理员解绑 `DELETE /api/v1/users/{id}/totp` 需 `user:update` 并写审计。
 - 管理员解绑/启用/禁用均按第 2.2 节递增代际、吊销会话并写审计事件（`auth.totp.enabled`、`auth.totp.disabled`、`auth.totp.admin_reset` 等名称由 #66 枚举定稿）。
 - 恢复码与丢失 TOTP 的恢复：v0.1.0 的 schema 无恢复码表，**不实现一次性恢复码**；恢复路径**仅为**平台管理员解绑 TOTP（`user:update`，强制审计）或部署运维直接操作数据库/急救命令的流程（需在运维手册说明）。**不得把管理员重置密码或任何密码重置流程当作丢失 TOTP 的恢复手段**（重置密码不会清除 TOTP 要求，且 v0.1.0 无公开自助密码重置）。不新增表/列；如未来要支持恢复码须按 ADR 0002 同步 schema 与文档。
 
@@ -107,7 +107,7 @@
 - **API Key 审计事件清单**（与矩阵 AUD-01/#66 对齐，不再有“逐请求认证成功审计”的歧义）：
   1. **密钥生命周期**（用户会话操作）：创建/吊销/团队删除批量吊销写审计；`actor_type=user`、`actor_id=操作用户 ID`、`resource_type=api_key`、`resource_id=api_keys.id`（批量吊销按密钥逐条或 #66 约定的批次+明细），详情含 scope、team_id、token_prefix、revoked_reason，不含明文/hash。
   2. **失败的 API Key 认证**：**仅当请求携带格式合法的 Bearer 凭据（`cnx_` + 43 字符 base64url）并到达凭证校验步骤时**，每次失败（未知、过期、已吊销、owner 停用/删除、团队密钥 owner 移出团队、混合凭据冲突）写一条 `auth.api_key.failed` 审计；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=''`、`resource_id=''`（空字符串，无目标资源；禁止写 NULL 以符合 `audit_logs.resource_type/resource_id NOT NULL DEFAULT ''`）；详情仅含原因分类与 `token_prefix`，绝不含完整 token/hash。**缺失 Authorization 头、scheme 或令牌格式非法（非 `cnx_` + 43 字符 base64url）不写逐次审计**，仅记结构化日志/指标（默认不采样；#66 若增加采样需回写本表）；受认证/API 预认证限流上限约束；模块 404、预认证限流 429、请求体校验/解析失败（尚未进入凭证校验）不写此审计；对格式合法凭据的相同失败不额外去重/采样（#66 若增加上限/去重不得丢失失败类别与计数，且须回写本表）。
-  3. **成功的 API Key 认证**：普通只读/成功请求**不**逐条写“认证成功”审计；仅当路由元数据声明 `audit=success`（变更类操作）或显式 `audit=auth` 时写审计；成功请求写 `actor_type=api_key`、`actor_id=api_keys.id`、`resource_type`/`resource_id` 为目标资源；认证事件自身无目标资源时写 `resource_type=''`、`resource_id=''`（空字符串，禁止 NULL），详情可含 scope/team_id/owner_user_id，不含明文/hash。
+  3. **成功的 API Key 认证**：普通只读/成功请求**不**逐条写“认证成功”审计；仅当路由元数据的 `audit` token 数组包含 `success`（变更类操作）或包含 `auth` 时写审计；成功请求写 `actor_type=api_key`、`actor_id=api_keys.id`、`resource_type`/`resource_id` 为目标资源；认证事件自身无目标资源时写 `resource_type=''`、`resource_id=''`（空字符串，禁止 NULL），详情可含 scope/team_id/owner_user_id，不含明文/hash。
   4. **拒绝与强制审计**：对象/权限拒绝按路由 `audit` 元数据写 `outcome=denied`（`actor_type=api_key`、`actor_id=api_keys.id`；失败对象不可解析时 `actor_id` 仍为已认证密钥 ID，`resource_type=''`、`resource_id=''` 空字符串而非 NULL）；无独立“每次成功认证都审计”的事件。
 - 限流：按 ADR 0012 与第 9 节两阶段执行；API 默认档/工具档按已认证主体（会话或 API Key ID）计数，预认证 IP 兜底未认证按 IP；超限 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`。限流拒绝不写审计日志。
 
@@ -204,14 +204,14 @@
 
 ### 5.6 访问面元数据与拒绝语义
 
-- 每条路由（页面、htmx 片段、JSON API、SSE、WS、机器端点、内部端点、探针）必须在路由注册表声明：`id`、`method`、`path`、`surface`（`page`/`fragment`/`api`/`sse`/`ws`/`machine`/`internal`/`probe`）、`auth`（`public`/`session`/`api_key`/`session_or_api_key`/`machine_token`/`internal_token`/`none`）、`module`（可选 `modules.*` 键）、`permission`（目录表达式或空=仅需认证）、`scope`（`platform`/`team`/`environment`/`object`/`self`/`none`）、`csrf`（`required`/`none`）、`elevation`（可选 `required`）、`audit`（`none`/`success`/`denial`/`auth` 等 #66 枚举）、`rate_limit`（档位键或 `exempt`）。未声明元数据的路由不得注册（测试强制）。
-- `GET /api/v1/access-surface` 从同一路由注册表、模块门控与当前 `AuthzContext` 生成：返回当前作用域（平台/团队/环境）的 `allowed` 与有效权限列表及可访问页面/菜单项；不返回其他租户信息、不返回未消费条目；Web 侧边栏/按钮显隐、路由守卫与后端 403/404 使用同一 service/元数据。无前端消费方的访问面条目不得登记；机器/内部路由不出现在 UI 访问面。**当前作用域确定方式**：API 调用者通过互斥查询参数 `team_id=<id>` 或 `env_id=<id>` 显式选择团队/环境作用域；未带参数时返回平台作用域（调用者无平台角色且未提供选择器时返回 400/422 校验错误，不猜测默认租户）。服务端必须基于 `AuthzContext` 校验调用者对所选团队/环境的访问权（不可访问 403），严禁仅凭参数扩展权限；Web 服务端渲染直接传入当前路由/会话的活动上下文（如 `user_preferences.active_environment_id` 与 `envId`/`teamId` 路径参数调用同一 service）。
+- 每条路由（页面、htmx 片段、JSON API、SSE、WS、机器端点、内部端点、探针）必须在路由注册表声明完整 `RouteMeta`（字段、取值与组合约束以 [API 契约规格](./api-contract.md)第 8 节与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md) 为准）：`id`、`operation_id`（API/SSE/WS/机器必填）、`method`、`path`、`surface`（`page`/`fragment`/`api`/`sse`/`ws`/`machine`/`internal`/`probe`）、`auth`（`public`/`session`/`api_key`/`session_or_api_key`/`machine_token`/`internal_token`/`none`）、`module`（空或 `modules.*` 键）、`permission`（目录表达式或空=仅需认证）、`scope`（`platform`/`team`/`environment`/`object`/`self`/`none`）、`csrf`（`required`/`none`）、`elevation`（`required`/`none`）、`audit`（`["none"]` 或 `success`/`denial`/`auth` 的非空 token 数组）、`rate_limit`（`api_default`/`auth`/`tool`/`exempt`）、`concurrency`（`none`/`etag_optional`/`etag_required`/`version_required`）、`idempotency`（`none`/`idempotency_key`）。未声明元数据/零值/非法/重复的路由不得注册（注册时 fail-closed，测试强制）。
+- `GET /api/v1/access-surface` 从同一路由注册表、模块门控与当前 `AuthzContext` 生成：返回当前作用域（平台/团队/环境）的 `allowed` 与有效权限列表及可访问页面/菜单项；不返回其他租户信息、不返回未消费条目；Web 侧边栏/按钮显隐、路由守卫与后端 403/404 使用同一 service/元数据。无前端消费方的访问面条目不得登记；机器/内部路由不出现在 UI 访问面。**当前作用域确定方式**：API 调用者通过互斥查询参数 `team_id=<id>` 或 `env_id=<id>` 显式选择团队/环境作用域；未带参数时返回平台作用域（调用者无平台角色且未提供选择器时返回 `422 VALIDATION_ERROR`，字段 `team_id`，`code=required`；同时提供两者返回 `422 VALIDATION_ERROR`，字段 `team_id`，`code=conflict`；不猜测默认租户）。服务端必须基于 `AuthzContext` 校验调用者对所选团队/环境的访问权（不可访问 403），严禁仅凭参数扩展权限；Web 服务端渲染直接传入当前路由/会话的活动上下文（如 `user_preferences.active_environment_id` 与 `envId`/`teamId` 路径参数调用同一 service）。
 - `return_to` 校验（见 2.3）用于登录重定向、OIDC/SAML 事务的 `oidc_auth_states.return_to` 与 `saml_auth_requests.return_to` 保存/消费，拒绝 `//host`、反斜杠、控制字符与绝对 URI。
-- 拒绝映射（与 #33 错误外壳对接）：
+- 拒绝映射（与 [API 契约规格](./api-contract.md)第 3.5 节错误外壳对接）：
 
 | 情形 | 状态 | 说明 |
 | --- | --- | --- |
-| 未认证 / 凭据缺失/无效/过期/吊销/owner 失效 | `401` | HTML 全页 GET 可 303 到 `/login`（`return_to` 仅允许站内相对路径，防开放重定向）；htmx 片段/API 返回 401（htmx 重定向头由 #34/#45 定稿）；API 带 `WWW-Authenticate: Bearer realm="containix"`；**登出/全部登出无有效会话例外返回 204**（见下行） |
+| 未认证 / 凭据缺失/无效/过期/吊销/owner 失效 | `401` | HTML 全页 GET 可 303 到 `/login`（`return_to` 仅允许站内相对路径，防开放重定向）；htmx 片段返回 401 片段 + `HX-Redirect: /login?return_to=...`；API 返回 `UNAUTHENTICATED` 外壳，其中仅 Bearer API/机器端点带 `WWW-Authenticate: Bearer realm="containix"`，SSE（仅同源 Cookie 会话）与 Cookie 页面/片段不带（[API 契约规格](./api-contract.md)第 6.4 节）；**登出/全部登出无有效会话例外返回 204**（见下行） |
 | 登出/全部登出且无有效会话 | `204` | 无状态幂等，可清除残留 Cookie，不要求 CSRF；有有效会话时仍要求 CSRF/Origin，失败 `403` 且不吊销会话 |
 | 模块关闭或设置不可读 | `404` | 认证前返回，与未注册路由相同响应体 |
 | 已认证但权限/通道/平台专属/环境范围不足 | `403` | 范围层拒绝；团队密钥访问平台资源 `403` |

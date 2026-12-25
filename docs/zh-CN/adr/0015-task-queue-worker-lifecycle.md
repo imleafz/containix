@@ -11,7 +11,7 @@
 ## 决策
 
 - 任务持久化在数据库任务表（列名由 #31 定稿）；状态 `queued → running → succeeded | failed | canceled`，未认领的 `queued` 可直接转为 `canceled`，终态不可逆；可重试失败回到 `queued` 并累计尝试次数。默认最多 3 次尝试（含首次），退避基数 2s、指数 ×2、封顶 5m、±20% 抖动；永久错误直接 `failed`。
-- 入队与触发领域状态变更同事务提交，失败整体回滚（fail-closed）；支持可选唯一幂等键，重复入队返回已有任务快照（语义 #33 定稿）；不使用本地内存队列。
+- 入队与触发领域状态变更同事务提交，失败整体回滚（fail-closed）；支持可选唯一幂等键（任务型异步端点通过 `Idempotency-Key` 请求头使用，语义见 [ADR 0019](./0019-api-contract-and-route-conventions.md)/API 契约规格：同键同指纹返回 `202` + 已有任务快照 + `Idempotent-Replayed: true`，异指纹 `409 IDEMPOTENCY_KEY_REUSED`，键按主体+端点命名空间化写入 `tasks.idempotency_key`）；不使用本地内存队列。
 - PostgreSQL 认领：短事务内 `SELECT ... FROM tasks WHERE state='queued' AND available_at <= now ORDER BY ... LIMIT 1 FOR UPDATE SKIP LOCKED`，写入 `lease_owner`、`lease_id`（围栏）、`lease_expires_at=now+60s` 并 `attempts=attempts+1`；运行期间每 20s 心跳续约；所有进度/结果/状态更新带 `(id, lease_owner, lease_id)` 条件，旧持有者影响 0 行即失败并停止。worker 到达本地租约期限未续约必须自取消上下文。
 - SQLite 单进程认领：`BEGIN IMMEDIATE` + 进程内互斥，无 `SKIP LOCKED`；启动时回收本数据目录上一实例遗留的 `running` 行（尝试次数已计，未达上限回队，否则 `failed`，如 `worker_crash`）；单进程锁保证无并发所有者。
 - 回收：leader 每 10s（及启动时）以条件更新回收租约过期的 `running` 任务；未达最大尝试次数回队，否则 `failed`（如 `lease_expired`）。
