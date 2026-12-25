@@ -2,7 +2,7 @@
 
 [English](../en/deployment.md)
 
-> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38 已落地配置加载、`.env.example`、角色组合根与 fail-closed；#40 已落地 `internal/store` 双方言驱动、SQLite WAL/PRAGMA/单连接/锁交接、PostgreSQL 连接池/超时、单初始 schema 初始化与结构指纹（不接线应用根或 `/ready`）；当前仅提供最小角色启动骨架，`DATA_DIR` 本地/共享路径判定与 `/ready` 写探测由 #122 落地，完整安全头/指标采集/脱敏中间件由 #42 落地；#42/#103/#117/#122/#153/#154/#155/#156/#157 落地前，其余运行时/镜像基线尚未实现。
+> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38 已落地配置加载、`.env.example`、角色组合根与 fail-closed；#40 已落地 `internal/store` 双方言驱动、SQLite WAL/PRAGMA/单连接/锁交接、PostgreSQL 连接池/超时、单初始 schema 初始化与结构指纹（默认尚未接线业务应用根）；#42 已落地请求 ID、脱敏 JSON 访问日志与采样、标准库 Prometheus 指标与 `/metrics` 保护、安全头/CSP/HSTS/CORS、恢复、可信代理/IP 解析、请求体上限、`/health`、pprof 保护与 `/ready` 真实数据库/`STORAGE_DIR` 写探测（组合根可注入 Store；未注入保持 503 不假就绪）；`DATA_DIR` 本地/共享路径判定由 #122 继续，其余 #103/#117/#122/#153/#154/#155/#156/#157 落地前，运行时/镜像基线尚未全部实现。
 
 ## 交付物
 

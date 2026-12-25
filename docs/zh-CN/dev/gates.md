@@ -28,7 +28,7 @@
 
 ## 运维基线门禁（#36 草案，待评审）
 
-[部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md) 与 [ADR 0023/0024](../adr/README.md) 的可执行基线与端点声明位于 `internal/opsbaseline`，测试随 `mise run test`/`mise run verify` 运行（默认地址/端口、探针/指标/pprof 保护与 pprof 默认关闭、配置变量 `CONTAINIX_` 前缀与唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定与默认超时）。该包不实现配置加载、HTTP 中间件、指标采集、CLI 调用或镜像构建；#38 配置/启动矩阵、#42 可观测性/中间件、#122 存储探测、#103/#104 扫描适配、#117/#118 Helm 后端、#153 镜像、#154 部署资产、#156 发布/SBOM/签名、#157 许可/脱敏与 #155 运维文档必须在各自 issue 将规格 §6–§9 转化为单元/规格/集成/镜像检查并接入 `mise run verify` 与 CI。CLI 适配器测试使用假二进制，不要求本机安装 Helm/Trivy；#38 已落地 `internal/config` 与 `internal/app` 的配置/角色启动矩阵测试，但在上述其余 issue 完成前，不视为完整运维/镜像验收已实现。
+[部署、可观测性与外挂工具基线](../specs/deployment-observability-baseline.md) 与 [ADR 0023/0024](../adr/README.md) 的可执行基线与端点声明位于 `internal/opsbaseline`，测试随 `mise run test`/`mise run verify` 运行（默认地址/端口、探针/指标/pprof 保护与 pprof 默认关闭、配置变量 `CONTAINIX_` 前缀与唯一性、Helm `4.3.3`/Trivy `0.77.0` 锁定与默认超时）。该包不实现配置加载、HTTP 中间件、指标采集、CLI 调用或镜像构建；#38 配置/启动矩阵、#42 可观测性/中间件、#122 存储探测、#103/#104 扫描适配、#117/#118 Helm 后端、#153 镜像、#154 部署资产、#156 发布/SBOM/签名、#157 许可/脱敏与 #155 运维文档必须在各自 issue 将规格 §6–§9 转化为单元/规格/集成/镜像检查并接入 `mise run verify` 与 CI。CLI 适配器测试使用假二进制，不要求本机安装 Helm/Trivy；#38 已落地 `internal/config` 与 `internal/app` 的配置/角色启动矩阵测试；#42 已落地 `internal/metrics`、`internal/httpx` 与 `internal/server`/`internal/app` 的可观测性/中间件测试（请求 ID、脱敏日志与采样、指标暴露与低基数、`/metrics` 保护、CSP/安全头/HSTS/CORS、可信代理、请求体 413、`/ready` 真实 SQLite 临时库 + 存储写探测/5s 缓存/排空立即 503、pprof 保护），均随 `mise run test`/`mise run verify` 运行；在其余 issue 完成前，不视为完整运维/镜像验收已实现。
 
 ## Crypto 与 no-SM 门禁（#37 草案，待评审）
 

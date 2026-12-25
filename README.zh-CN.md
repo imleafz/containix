@@ -16,7 +16,7 @@ mise run dev
 
 常用任务：`mise run verify`、`mise run test-e2e`、`mise run image-build`。任务定义以 [mise.toml](./mise.toml) 为准。
 
-服务端配置统一使用 `CONTAINIX_*` 环境变量；默认值、秘密 `_FILE` 变体与角色/HA fail-closed 规则见 [.env.example](./.env.example)。本地默认以 `CONTAINIX_ROLE=all` + SQLite 运行；在真实 Store/存储探测接入前（#42/#122）`/ready` 固定返回 503。
+服务端配置统一使用 `CONTAINIX_*` 环境变量；默认值、秘密 `_FILE` 变体与角色/HA fail-closed 规则见 [.env.example](./.env.example)。本地默认以 `CONTAINIX_ROLE=all` + SQLite 运行；未注入 Store 时 `/ready` 明确返回 503，注入后执行真实数据库与 `STORAGE_DIR` 写探测（#42；共享存储路径判定由 #122 继续）。
 
 ## 项目文档
 

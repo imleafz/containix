@@ -203,6 +203,18 @@ func TestObservabilityDefaults(t *testing.T) {
 	if DefaultShutdownTimeout != 30*time.Second {
 		t.Errorf("default shutdown timeout = %v, want 30s", DefaultShutdownTimeout)
 	}
+	if DefaultReadyProbeTimeout != 2*time.Second || DefaultReadyCacheTTL != 5*time.Second {
+		t.Errorf("ready probe defaults drifted: timeout=%v cache=%v", DefaultReadyProbeTimeout, DefaultReadyCacheTTL)
+	}
+	if DefaultMaxBodyBytes != 1<<20 {
+		t.Errorf("default max body bytes = %d, want 1 MiB", DefaultMaxBodyBytes)
+	}
+	if DefaultReadHeaderTimeout != 5*time.Second || DefaultReadTimeout != 60*time.Second ||
+		DefaultIdleTimeout != 120*time.Second || DefaultMaxHeaderBytes != 64<<10 ||
+		DefaultAccessLogSlowThreshold != 2*time.Second {
+		t.Errorf("HTTP server defaults drifted: header=%v read=%v idle=%v maxHeaders=%d slow=%v",
+			DefaultReadHeaderTimeout, DefaultReadTimeout, DefaultIdleTimeout, DefaultMaxHeaderBytes, DefaultAccessLogSlowThreshold)
+	}
 }
 
 func TestConfigEnvNames(t *testing.T) {

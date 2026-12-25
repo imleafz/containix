@@ -24,12 +24,12 @@ type App struct {
 // New 构造组合根；不产生任何 IO 副作用或监听。
 // 标准 provider 与只读密钥环在此按配置构造：密钥环缺失时允许无密钥单进程启动
 // （加密等写操作 fail-closed 返回 ErrKeyringMissing）；密钥环非法/不受支持时失败。
-func New(cfg config.Config, log *slog.Logger) (*App, error) {
+func New(cfg config.Config, log *slog.Logger, opts ...server.Option) (*App, error) {
 	cryptoSuite, err := crypto.NewDefaultSuite(cfg.KeyringFile)
 	if err != nil {
 		return nil, err
 	}
-	srv, err := server.New(cfg, log)
+	srv, err := server.New(cfg, log, opts...)
 	if err != nil {
 		return nil, err
 	}
