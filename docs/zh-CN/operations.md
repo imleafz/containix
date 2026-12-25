@@ -2,7 +2,7 @@
 
 [English](../en/operations.md)
 
-> 状态：**基线草案（待评审）**。完整端点语义、配置表、备份步骤、RPO/RTO 与下游验收见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)。#38 已落地按角色启动、配置 fail-closed 与最小探针/保护骨架；#40 已落地 `internal/store` 双方言 Store、SQLite WAL/PRAGMA/锁与 schema 初始化/指纹（尚未默认接线业务应用根）；#41 已落地 CryptoSuite 标准 provider、v1 信封、密钥环加载/校验/状态迁移、双读单写 CAS 重加密引擎与 `internal/store` 双方言适配，并在启动构造标准套件（无密钥单进程仍可启动，写操作 fail-closed）；#42 已落地请求 ID、脱敏 JSON 访问日志与采样、标准库 Prometheus 指标与 `/metrics` 保护、安全头/CSP/HSTS/CORS、恢复、可信代理/IP 解析、请求体上限、`/health`、pprof 保护与 `/ready` 真实探测（组合根可注入 `store.DB`：检查数据库连通性并执行 `STORAGE_DIR` 写探测，2s 超时/5s 缓存/排空立即 503；未注入 Store 时保持 503 不假就绪）；#122 继续共享存储路径判定；其余运行时/镜像实现（#103/#117/#122/#153/#154/#156/#155）落地前，下列能力仅部分存在或尚未实现。
+> 状态：**基线草案（待评审）**。完整端点语义、配置表、备份步骤、RPO/RTO 与下游验收见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)。#38 已落地按角色启动、配置 fail-closed 与最小探针/保护骨架；#40 已落地 `internal/store` 双方言 Store、SQLite WAL/PRAGMA/锁与 schema 初始化/指纹；#41 已落地 CryptoSuite 标准 provider、v1 信封、密钥环加载/校验/状态迁移、双读单写 CAS 重加密引擎与 `internal/store` 双方言适配，并在启动构造标准套件（无密钥单进程仍可启动，写操作 fail-closed）；#42 已落地请求 ID、脱敏 JSON 访问日志与采样、标准库 Prometheus 指标与 `/metrics` 保护、安全头/CSP/HSTS/CORS、恢复、可信代理/IP 解析、请求体上限、`/health`、pprof 保护与 `/ready` 真实探测（组合根可注入 `store.DB`：检查数据库连通性并执行 `STORAGE_DIR` 写探测，2s 超时/5s 缓存/排空立即 503；未注入 Store 时保持 503 不假就绪）；#44 已落地事务 outbox/事件总线、选主/副本心跳与任务 worker 底座并接入 `RunFromEnv`/`NewWithStore` 组合根（见 [ADR 0027](./adr/0027-outbox-events-and-worker-runtime.md)）；#122 继续共享存储路径判定；其余运行时/镜像实现（#103/#117/#122/#153/#154/#156/#155）落地前，下列能力仅部分存在或尚未实现。
 
 ## 健康与可观测性
 
@@ -36,6 +36,14 @@
 - 异常退出后依赖心跳与租约 TTL 自动接管：leader 约 30s、Agent 归属约 30s、任务约 60s；SSE 客户端按游标重连续传，收到 `reset` 时刷新快照。
 - Agent 隧道断开/重连、节点凭据轮换/吊销与内部转发错误语义见 [Agent 与隧道协议 v1](./specs/agent-tunnel-protocol-v1.md)（草案，待评审）；排空通过 `drain` 控制消息通知 Agent 并以 `1001` 关闭，释放租约后 Agent 以抖动退避重连健康副本。
 - 需要后台任务与单例维护时至少运行一个 `worker` 或 `all` 副本；仅 `api` 部署不执行任务/维护。
+
+## 后台运行时（outbox、leader 与 worker，#44）
+
+- 组合根：`RunFromEnv` 在监听前打开并初始化 Store（SQLite 使用配置锁交接，PostgreSQL 连接失败/指纹不一致 fail-closed）；`NewWithStore`/`RunFromEnv` 按 `ROLE` 装配运行时，`api` 仅运行 outbox 监听/分发与 PG 副本登记（不认领任务、不参选 leader），`worker`/`all` 运行任务与单例维护。
+- 事件 outbox：领域事务通过 `Outbox.Begin`/`AppendTx` 与 outbox 行同事务写入，提交成功后尽力 `pg_notify('containix_events','<seq>')`（PG）或进程内广播（SQLite）；PG 每副本专用 LISTEN 连接按 1s..30s 退避重连并保留 2s 轮询兜底，通知丢失只影响延迟。`CONTAINIX_EVENT_RETENTION`（默认 24h，1h..7d）控制保留；leader 每分钟（首次上任立即）清理过期事件并单调推进 `event_outbox_state.pruned_through_seq` 连续前缀水位；过期游标由 SSE 层触发 `reset`（#82）。PG 上含 outbox 写入的事务通过事务级 advisory lock 串行化提交，应保持短事务、不得在持有该锁时执行长耗时外部调用。
+- 选主与副本：PG 使用 `leader_leases`（默认租约 `maintenance`、TTL 30s、续约 10s、非持有者 1s 重试），仅 `worker`/`all` 且 `replicas` 心跳存活（5s 心跳、15s 失联、`state=active`）的副本参选；无 leader 时清理/回收/封锚等单例维护暂停并应告警（`containix_leader_lease_held`/`containix_leader_lease_term` 指标与 `leader.*` 日志），失锁/资格失效/停机立即取消维护 ctx 并尽力释放租约。PG 上所有角色登记 `replicas`（`role`/`internal_url`/`draining`/`left`），leader 每 10s 回收失联副本为 `left`。SQLite 单进程为本地单实例 leader（不写 `leader_leases`/`replicas`），角色拆分/HA 配置启动 fail-closed。
+- 任务与 worker：`tasks` 默认最多 3 次尝试（含首次），可重试失败按 2s 起指数 ×2 封顶 5m 再施加 ±20% 抖动回队（观测到的最大约 6m；可调参数在评审时确认）；永久错误直接 `failed`，运行中取消写 `cancel_requested` 并在心跳/检查点收敛为 `canceled`。worker 默认并发 4、认领轮询 500ms、租约 60s/心跳 20s；leader 每 10s 及上任时回收过期 `running`，SQLite worker 启动回收上一实例遗留 `running`（`worker_crash`）；终态任务默认保留 7 天（leader 每小时清理）。SIGINT/SIGTERM 立即停止认领并在 `CONTAINIX_SHUTDOWN_TIMEOUT` 内等待在途任务，到期取消并在未达尝试上限时回队（`worker_shutdown`），否则 `failed`。
+- 排障提示：`containix_tasks{state}` 仅反映本副本读取的 `queued`/`running` 数量；任务 `last_error` 与事件/任务负载写入前均脱敏且截断，不记录明文秘密；`worker.task_panic` 含脱敏堆栈。SSE 端点与事件授权过滤（#82）、审计/限流及具体业务任务处理器仍由下游 issue 实现。
 
 ## 外挂工具与离线运行
 

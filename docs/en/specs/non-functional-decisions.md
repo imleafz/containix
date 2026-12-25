@@ -2,7 +2,7 @@
 
 [简体中文](../../zh-CN/specs/non-functional-decisions.md)
 
-> Status: **draft, pending review** (issue #30). This document records executable decisions in the target mode; it does not mean any capability has been implemented or reviewed.
+> Status: **draft, pending review** (issue #30). This document records executable decisions in the target mode; it does not mean any capability has been implemented or reviewed. Implementation progress: #44 landed the NF-02/NF-04/NF-10 foundation and the NF-03 runtime SQLite fail-closed implementation (`internal/events`/`internal/ha`/`internal/worker`, see [ADR 0027](../adr/0027-outbox-events-and-worker-runtime.md)); remaining capabilities and downstream domains land in their own issues.
 >
 > Relationship: product scope is in the [product specification](../spec.md); capability surfaces and compatibility dispositions are in the [Feature–Page–API Alignment Matrix](./feature-page-api-matrix.md); the architecture overview is in [Architecture](../architecture.md); data invariants are in [Data Model](../data-model.md); deployment and operations are in [Deployment](../deployment.md)/[Operations](../operations.md). Rationale and alternatives are recorded in [ADR 0006–0015](../adr/README.md); schema table/column/index shapes are finalized by #31 (see [Data Model](../data-model.md)), the error envelope/error-code set by #33 (see the [API Contract](./api-contract.md) and [ADR 0019](../adr/0019-api-contract-and-route-conventions.md), draft pending review), authentication and rate-limit bucket values drafted by #32 (pending review; see the [Security Baseline](./security-baseline.md) and [ADR 0016–0018](../adr/README.md)), and config aggregation by #36/#38.
 

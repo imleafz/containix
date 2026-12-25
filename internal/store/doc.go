@@ -2,9 +2,12 @@
 // 初始化与结构指纹校验。
 //
 // 边界与约定：
-//   - 仅提供通用数据库接口（DB/Tx/Rows/Result/Row）、错误归一化、连接生命周期、
-//     SQLite PRAGMA/连接池约束与序列化进程锁；不实现业务表 CRUD、outbox、worker、
-//     选主或 HTTP 接线（分别由 #44/#49+ 与 #42/#43 承接）。
+//   - 提供通用数据库接口（DB/Tx/Rows/Result/Row）、错误归一化、连接生命周期、
+//     SQLite PRAGMA/连接池约束与序列化进程锁，以及 #44 使用的数据库时间表达式
+//     （CurrentMillisExpr/CurrentMillis）与 PostgreSQL LISTEN/NOTIFY 专用连接原语
+//     （ListenPostgres/NotifyPostgres）；不实现业务表 CRUD、outbox、worker、选主或
+//     HTTP 接线（分别由 #44 的 internal/events、internal/ha、internal/worker 与
+//     #49+ 业务 service、#42/#43 承接）。
 //   - SQL 参数占位符统一写 '?'，PostgreSQL 实现自动重绑定为 $1..$n（跳过引号字符串/
 //     标识符、E'...' 转义字符串、行注释、嵌套块注释、美元引用字符串与 ?|/?& 操作符）。
 //     数据模型把 JSON 存为 TEXT，不支持 PostgreSQL JSONB 专有操作符；独立 JSONB '?'
