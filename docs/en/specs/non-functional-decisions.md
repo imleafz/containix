@@ -4,7 +4,7 @@
 
 > Status: **draft, pending review** (issue #30). This document records executable decisions in the target mode; it does not mean any capability has been implemented or reviewed.
 >
-> Relationship: product scope is in the [product specification](../spec.md); capability surfaces and compatibility dispositions are in the [Feature–Page–API Alignment Matrix](./feature-page-api-matrix.md); the architecture overview is in [Architecture](../architecture.md); data invariants are in [Data Model](../data-model.md); deployment and operations are in [Deployment](../deployment.md)/[Operations](../operations.md). Rationale and alternatives are recorded in [ADR 0006–0015](../adr/README.md); schema table/column names are finalized by #31, the error envelope/error-code set by #33, authentication and rate-limit bucket values by #32, and config aggregation by #36/#38.
+> Relationship: product scope is in the [product specification](../spec.md); capability surfaces and compatibility dispositions are in the [Feature–Page–API Alignment Matrix](./feature-page-api-matrix.md); the architecture overview is in [Architecture](../architecture.md); data invariants are in [Data Model](../data-model.md); deployment and operations are in [Deployment](../deployment.md)/[Operations](../operations.md). Rationale and alternatives are recorded in [ADR 0006–0015](../adr/README.md); schema table/column/index shapes are finalized by #31 (see [Data Model](../data-model.md)), the error envelope/error-code set by #33, authentication and rate-limit bucket values by #32, and config aggregation by #36/#38.
 
 ## 1. Decision Summary
 
@@ -65,7 +65,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 
 ### 3.2 NF-02 PostgreSQL Leader Election and Database Leases
 
-- Use a database lease table (`leader_leases`, columns finalized by #31) with a monotonic `term` fence; acquire/renew/release all use atomic conditional updates on `(name, holder_id, term)`.
+- Use a database lease table (`leader_leases`, columns defined in the [Data Model](../data-model.md)) with a monotonic `term` fence; acquire/renew/release all use atomic conditional updates on `(name, holder_id, term)`.
 - Default TTL 30s, renew 10s; only replicas with role `worker`/`all` and a live heartbeat (not expired, not `draining`/`left`) are candidates.
 - Leader responsibilities: singleton maintenance tasks (for example event/task retention cleanup, stale replica GC, periodic audit sealing, task lease recovery); singleton side effects must carry/verify `term` or be idempotent, and stop immediately on failed renewal.
 - Without a leader, maintenance pauses and records metrics/logs; pausing is preferred over duplicate execution. Leadership is never decided via file locks, in-process flags or external coordinators.
@@ -153,7 +153,7 @@ The configuration names and defaults below fix semantics in #30; #36/#38 aggrega
 
 ### 3.10 NF-10 Task Queue and Worker Lifecycle
 
-- Tasks persist in a database task table (names/columns finalized by #31); states `queued → running → succeeded | failed | canceled`, and an unclaimed `queued` task may transition directly to `canceled`; terminal states are irreversible; retryable failures return to `queued` and increment attempts; default max 3 attempts (including the first), backoff base 2s, exponential ×2, cap 5m, ±20% jitter; permanent errors go directly to `failed`.
+- Tasks persist in the database task table (`tasks`, columns defined in the [Data Model](../data-model.md)); states `queued → running → succeeded | failed | canceled`, and an unclaimed `queued` task may transition directly to `canceled`; terminal states are irreversible; retryable failures return to `queued` and increment attempts; default max 3 attempts (including the first), backoff base 2s, exponential ×2, cap 5m, ±20% jitter; permanent errors go directly to `failed`.
 - Enqueue: task creation commits in the same transaction as the domain state change that triggered it; failure rolls back the whole transaction (fail-closed); an optional unique idempotency key is supported, with duplicate enqueue returning the existing task snapshot (semantics finalized by #33); no local in-memory queue.
 - Claim and fencing: PostgreSQL claims ready tasks with `SELECT ... FOR UPDATE SKIP LOCKED` in a short transaction, writing owner, `lease_id` (fence), `lease_expires_at=now+60s` and incrementing `attempts=attempts+1`; heartbeat renews every 20s while running; all progress/result/state updates are conditional on `(id, lease_owner, lease_id)`, and an old holder affecting 0 rows fails and stops. A worker that reaches its local lease deadline without renewal must self-cancel its context.
 - SQLite single process: `BEGIN IMMEDIATE` + in-process mutex claiming, no `SKIP LOCKED`; on startup recover `running` rows left by the previous instance in this data directory (attempts already counted; requeue if below cap, otherwise `failed` with a code such as `worker_crash`); the single-process lock guarantees no concurrent owner.
@@ -186,12 +186,12 @@ Minimum acceptance assertions per NF:
 
 ## 5. Consistency and Open Items
 
-- Consistent with existing ADRs: ADR 0001 (Go 1.27/single module/stdlib preference) means no Redis/etcd/message broker; ADR 0002 keeps a single initial DDL (tables/columns finalized by #31; this document fixes behavioral invariants only); ADR 0003 fixes route/contract boundaries; ADR 0004 fixes server-side sessions and SSE/WS revalidation; ADR 0005 fixes dependency locking and CI gates.
+- Consistent with existing ADRs: ADR 0001 (Go 1.27/single module/stdlib preference) means no Redis/etcd/message broker; ADR 0002 keeps a single initial DDL (tables/columns finalized by #31 and defined in the [Data Model](../data-model.md); this document fixes behavioral invariants only); ADR 0003 fixes route/contract boundaries; ADR 0004 fixes server-side sessions and SSE/WS revalidation; ADR 0005 fixes dependency locking and CI gates.
 - Consistent with the #29 matrix: SQLite single-process `ROLE=all` only, shared-storage default-path fail-closed, per-replica local rate limiting, audit tamper-evidence boundaries, Agent proxy defense in depth and other items in matrix section 5.3 are implemented as specified, turning "per-replica local rate limiting (candidate)" into a decision.
 - Open items (finalized downstream; this document sets constraints):
-  - Final schema table/column/index shapes for `pruned_through_seq`, `agent_ownership`, `leader_leases`, `replicas`, task tables, audit chain/anchor tables (#31).
+  - Runtime schema initialization, dual-dialect Store drivers, SQLite temporary-file databases and structural fingerprinting (#40); migration framework and upgrade tests before v1.0.0 (#160–#162).
   - Exact rate-limit tier values, additional tiers and auth-specific policy (#32); error envelope, error-code set and range parameters (#33); config naming consolidation and `.env.example` (#36/#38).
-  - Audit signing-key configuration, keyring/rotation interface and CryptoSuite seam (#37/#41); audit chain/anchor tables and verify range parameters (#31/#33/#66).
+  - Audit signing-key configuration, keyring/rotation interface and CryptoSuite seam (#37/#41); audit verification range parameters and implementation (#33/#66).
   - Internal forwarding route list, token header name and streaming proxy details (#33/#35/#78); Agent tunnel transport protocol details (#35).
   - SSE fragment stream format, front-end presentation of `reset` and test fixtures (#34/#45/#47/#151).
 - Risks:

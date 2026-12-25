@@ -15,4 +15,6 @@ The repository starts at `v0.1.0`. One tag releases both server and agent binari
 
 ## Migration gate
 
-Before v1.0.0 or any version declared publicly supported, add versioned migrations, upgrade tests and upgrade notes. The release workflow must check this gate before publishing such a tag.
+Before v1.0.0 only the single initial schema exists (`schema/sqlite.sql` and `schema/pg.sql`, see [Data Model](../data-model.md)), with no migration chain; schema changes rebuild dev data (ADR 0002). The release workflow `.github/workflows/release.yml` requires a repository-root `deploy/MIGRATIONS_READY` marker for `v1.*` tags and blocks release if missing; `v0.x` tags skip this check.
+
+Before v1.0.0 or any version declared publicly supported, add versioned migrations, upgrade tests and upgrade notes (#160–#162), and update the release workflow and documentation accordingly; that marker must not exist until then.

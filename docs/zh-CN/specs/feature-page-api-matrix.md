@@ -8,7 +8,7 @@
 >
 > 来源快照：旧实现（Rust 版）私有仓库的审阅快照（具体仓库位置与提交标识仅保存在评审归档，按[发布脱敏口径](../dev/release.md)不写入公开文档），在本次工作树以浅克隆查阅：`.tmp/containix-rust-old/`（不入库，仅作审阅输入）。依据文件：`docs/SPEC.md`（声明版本 v0.10.0，更新 2026-11-23）、`docs/KNOWN_LIMITATIONS.md`（同版本/日期）、`docs/specs/01..28`、`contract/openapi-3.0.3.json`（366 path+method、244 条路径）、`crates/http/src/routes/access_surface.rs`、`crates/authz/src/catalog.rs`、`crates/http/src/settings.rs`。
 >
-> 关系：产品范围见[产品规格](../spec.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)与 [ADR](../adr/README.md)，测试分层见[测试](../dev/testing.md)，人工界面验收见[人工界面验收清单](../dev/manual-ui-checklist.md)。具体 OpenAPI 契约、错误外壳与路由元数据由 #33/#43 定稿；权限目录与认证细节由 #32 定稿；schema 由 #31 定稿；本文只固定功能面映射与处置，不替代这些文档。
+> 关系：产品范围见[产品规格](../spec.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)与 [ADR](../adr/README.md)，测试分层见[测试](../dev/testing.md)，人工界面验收见[人工界面验收清单](../dev/manual-ui-checklist.md)。具体 OpenAPI 契约、错误外壳与路由元数据由 #33/#43 定稿；权限目录与认证细节由 #32 定稿；schema 已由 #31 定稿（见[数据模型](../data-model.md)）；本文只固定功能面映射与处置，不替代这些文档。
 >
 > 约定：页面路由写完整规范路径，不带 locale 前缀；本地化前缀/切换方式由 Web 工程规范（#34/#45）决定。API 路径统一省略 `/api/v1` 前缀后**完整书写**，不省略资源段、环境前缀或对象段（例：`/environments/{envId}/files/content`，而非 `/files/content`）；SSE 事件流同样位于 `/api/v1/events/stream`（表中按本约定写作 `/events/stream`）。非 `/api/v1` 路由（`/health`、`/ready`、`/metrics`、`/internal/...`）写完整根路径。权限表达式沿用旧实现 `resource:action` 命名，最终目录与动作集以 #32/#57 为准。
 
@@ -39,7 +39,7 @@
 | AUTH-06 | 权限目录、角色模板、访问面 | 无独立页面；`/admin/teams/{id}` 角色选择、全部页面的侧边栏/菜单按访问面显隐 | `GET /roles`；`GET /access-surface` | `role:list`；`/access-surface` 需已认证，返回当前作用域可访问页面与有效权限；6 个内置模板与 `*` 唯一属于 `platform_admin`；防提权校验 | `U` `C` `E2E` `UI` | 目标（M2）；动作集/模板细节由 #32/#57 定稿 |
 | AUTH-07 | 环境授权边、标签批量授权、限时例外 | `/environments/{envId}/access` | `GET /environments/{envId}/grants`、`POST /environments/{envId}/grants`、`POST /environments/{envId}/grants/batch`、`DELETE /environments/{envId}/grants/{grantId}`、`GET /environments/{envId}/exceptions`、`POST /environments/{envId}/exceptions`、`DELETE /environments/{envId}/exceptions/{id}` | 读走环境可见性；写 `environment:manage`；例外必须有到期时间与理由；团队通道按团队分别求值、不得并集；范围层 403 / 对象层 404 | `U` `DB` `IT` `UI` | 目标（M2） |
 | AUTH-08 | 对象归属、认领、共享引用与对账 | 无独立页；`/environments/{envId}/containers` 等 Docker/Stack 资源详情抽屉的对象访问卡片 | `POST /docker/{envId}/objects/{kind}/{objectId}/claim`、`GET /docker/{envId}/objects/{kind}/{objectId}/shares`、`POST /docker/{envId}/objects/{kind}/{objectId}/shares`、`DELETE /docker/{envId}/objects/{kind}/{objectId}/shares/{shareId}`；worker 对账任务 | `environment:claim`（平台专属）；共享按资源：`container:share`、`image:share`、`volume:share`、`network:share`、`config:share`、`secret:share`（具体目录支持集与 config/secret 平台确认流以 #32/#57 定稿）；共享仅授予引用权；服务端剥离 `containix.*` 与 `com.docker.compose.*` 标签；归属行是唯一事实源 | `U` `DB` `IT` `E2E` `UI` | 目标（M2/M4）；对账三类漂移，撤回不强制拆除既有引用 |
-| AUTH-09 | API Key：个人密钥与团队密钥 | `/profile` 安全页签；`/admin/teams/{id}` 团队密钥区（按 `membership:manage` 显隐） | `GET /apikeys`、`POST /apikeys`、`DELETE /apikeys/{id}`；密钥管理只允许用户会话 | 个人密钥继承持有人团队；团队密钥仅团队通道、权限不得超过签发人且不得含平台级动作；停用/移出团队即时失效；只存前缀与哈希，明文仅创建时返回一次 | `U` `DB` `IT` `E2E` `UI` | 保留（API/API Key 核心保留项，M2） |
+| AUTH-09 | API Key：个人密钥与团队密钥 | `/profile` 安全页签；`/admin/teams/{id}` 团队密钥区（按 `membership:manage` 显隐） | `GET /apikeys`、`POST /apikeys`、`DELETE /apikeys/{id}`；密钥管理只允许用户会话 | 个人密钥继承持有人团队；团队密钥仅团队通道、权限不得超过签发人且不得含平台级动作；停用/移出团队即时失效；只存前缀与哈希，明文仅在创建等有权限管理操作响应中返回，读取/列表不返回 | `U` `DB` `IT` `E2E` `UI` | 保留（API/API Key 核心保留项，M2） |
 | AUTH-10 | 系统设置、公开设置与 `modules.*` 门控 | `/admin/settings`（通用/安全/Agent/模块/审计/品牌/登录） | `GET /settings`、`PATCH /settings`、`GET /settings/public`、`POST /settings/logo`、`DELETE /settings/logo`、`POST /settings/login-background`、`DELETE /settings/login-background` | 读 `settings:read`、写 `settings:update`；`/settings/public` 匿名白名单固定 6 字段：`system_name`、`logo_url`、`default_locale`、`registration_enabled`、`theme`、`login`（其中 `registration_enabled` 保留为顶层布尔；不泄露 `modules`/`security`/`agent`/`updated_by`/`logo_path`/`login.background_path`）；`modules.*` 是唯一运营门控，读设置失败 fail-closed | `U` `DB` `IT` `E2E` `UI` | 目标（M2/M6）；`modules.*` 保留，旧 `settings.notifications`/`settings.branding` 分类访问面不保留；`theme`/`login` 为旧实现已有字段，由 M6 承接实现 |
 | AUTH-11 | 限流与安全基线 | 无页面 | 全部 `/api/v1` 路由适用；Web 表单 CSRF/Origin；break-glass 请求头见兼容表 | 认证/凭据类端点独立限流档；超限 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`；探针、SSE/WS、日志流与内部转发不计入；计数范围按[非功能能力决策表](./non-functional-decisions.md)与 ADR 0012（按副本本地、认证/凭据独立档、探针/SSE/WS/日志流/内部转发豁免），档位数值由 #32 定稿 | `U` `IT` `C` | 目标（M1/M2）；按副本本地内存令牌桶（ADR 0012 已决策） |
 | AUTH-12 | 文件存储、品牌/头像读取与共享存储约束 | `/admin/settings`（品牌/登录区块）、`/profile`（头像）、`/login`（公开品牌） | `GET /files/branding/{name}`（公开）、`GET /files/avatars/{name}`（已认证）；`/ready` 写探测 | 写入复用 `settings:update` 或本人资料；多副本 `STORAGE_DIR` 必须指向所有副本可见的非默认共享卷；仅对**可检测**的错配（如配置了内部转发面仍使用默认 `<DATA_DIR>/storage`）启动 fail-closed，其余共享性依赖运维提供共享卷与 `/ready` 写探测 | `U` `IT` `UI` | 目标（M2/M6）；架构约束见第 5 节与 ADR 0014 |
@@ -141,7 +141,7 @@
 | 项目 | 处置 | 说明 |
 | --- | --- | --- |
 | 版本化 JSON API `/api/v1` | 保留 | ADR 0003 保留 Web 与 JSON API 双入口；Web 不调用只返回 JSON 的页面接口；两者共用 service、授权与审计。 |
-| 个人 API Key | 保留 | 由本人会话创建/查看/吊销；继承持有人当前团队关系；持有人停用或移出团队即时失效；只存前缀与哈希，明文只在创建响应展示一次。 |
+| 个人 API Key | 保留 | 由本人会话创建/查看/吊销；继承持有人当前团队关系；持有人停用或移出团队即时失效；只存前缀与哈希，明文仅在创建等有权限管理操作响应中返回，读取/列表不返回。 |
 | 团队 API Key | 保留 | 需 `membership:manage` 管理；权限为独立集合且不得超过签发人的团队权限、不得包含平台级动作；仅走团队通道；平台级资源一律 403。 |
 | API Key 管理仅限用户会话 | 保留 | API Key 本身不得签发或吊销 API Key（防提权）；密钥条目保留只读历史（过期/最后使用/吊销状态）。 |
 | API-only 机器端点 | 保留 | `/api/v1/agent/*`（入网/隧道/期望状态/升级回报/能力上报/兼容性）、`/api/v1/scim/v2/*`（独立 bearer token）、`/internal/*`（内部令牌，不在 `/api/v1` 下）均无页面入口，凭据彼此隔离。 |
@@ -156,8 +156,8 @@
 
 | 项 | 处置 | 行为约定 | 落点 |
 | --- | --- | --- | --- |
-| Stack Git 来源字段 `git_url` / `git_branch` / `git_auth` | 兼容保留（只读） | 创建/更新携带任一非空值在写库前 422 `GIT_SOURCE_DEFERRED`；无 Git 页签/表单；既有记录只读回显且部署/重部署同样 422；列是否保留由 schema #31 决定，API 行为固定 | DKR-07、#31、#99 |
-| 环境安全策略 `allow_devices` | 兼容保留（保留字段） | 继续出现在策略 JSON/DB，默认 `true`，响应与更新可接受，但 `devices` 直通已移出，不再产生实际放行效果；新 UI 不把它作为有效控制项 | ENV-03、第 5 节 |
+| Stack Git 来源字段 `git_url` / `git_branch` / `git_auth` | 兼容保留（只读） | 创建/更新携带任一非空值在写库前 422 `GIT_SOURCE_DEFERRED`；无 Git 页签/表单；既有记录只读回显且部署/重部署同样 422；#31 已定稿 `stacks` 保留三列（`git_auth` 仅存密文信封，不存明文），API 行为固定 | DKR-07、#31、#99 |
+| 环境安全策略 `allow_devices` | 兼容保留（保留字段） | 继续出现在策略 JSON/DB，默认 `true`，响应与更新可接受，但 `devices` 直通已移出，不再产生实际放行效果；新 UI 不把它作为有效控制项；#31 已定稿为 `environment_security_policies.allow_devices` 列 | ENV-03、第 5 节 |
 | 审计清理 `POST /api/v1/audit/cleanup {days}` | 兼容保留 | `days` 作为本次默认桶（1..3650，缺省 90），分级规则仍优先生效；空体/非法 JSON/未知字段/越界 422；后续以保留规则为主入口 | AUD-04 |
 | WebSocket 子协议 `containix.exec.binary.v1` | 兼容保留 | 客户端 offer 且服务端回显后使用二进制帧（1 字节流标识 + 原始字节）；不协商则保持文本帧 + resize 控制帧；不得强制新帧破坏旧客户端 | DKR-02、K8S-03 |
 | 隧道扩展 `x-containix-service: files` / `tcp` | 兼容保留 | 协议版本仍为 v1，不新增消息类型；Agent 未声明能力时服务端不拨号（节点文件跳过/Helm 写 503 `HELM_AGENT_MODE_UNSUPPORTED` + `agent_capability_missing`） | ENV-08、FILE-01、HELM-02、#35 |
@@ -228,7 +228,7 @@
 
 | 事项 | 承接 issue | 约定 / 待定 |
 | --- | --- | --- |
-| 单初始 schema 的表与列（含 `stacks.git_*` 是否落列、`allow_devices`、outbox/审计/配额/身份/扫描表） | #31 | 功能面矩阵已固定行为；列取舍与索引在 schema 定稿时回写本文兼容表 |
+| 单初始 schema 的表与列（含 `stacks.git_*` 是否落列、`allow_devices`、outbox/审计/配额/身份/扫描表） | #31（已定稿） | 功能面已固定行为；表列/索引形状见[数据模型](../data-model.md)与 `schema/*.sql`，兼容字段列取舍已回写第 4 节，形状断言见 `tools/schemacheck` |
 | 认证/会话/CSRF/API Key 载体、break-glass 头、限流档位、权限目录与角色表达式 | #32/#54/#57/#58 | 本文的权限名称为目标表达式；最终目录、动作集与头格式以 #32 为准 |
 | API 契约、错误外壳、错误码全集、分页/过滤、OpenAPI 3.2.1 校验与路由注册表 | #33/#43/#62 | `/api/v1` 保留；外壳与错误码是否逐字沿用旧实现由 #33 决定；每个 HTML/API 路由必须在路由表声明认证/权限/CSRF/审计元数据 |
 | Web 工程规范：页面路由/locale 前缀、htmx 4 片段、422 片段、静态资源、JS 岛、主题/白标注入 | #34/#45/#46 | 本文页面路径为规范路径；locale 前缀、片段 URL 与组件分层由 Web 规范统一 |
@@ -242,5 +242,5 @@
 ## 7. 本文验收与变更纪律
 
 - 本文为双语文档，`mise run docs-check` 校验镜像、语言切换链接、相对链接与索引；合并前 `mise run verify` 必须通过。
-- 评审通过前状态保持“草案，待评审”；评审时必须逐项确认第 3–5 节处置，尤其是 #33 对外壳/错误码、#31 对兼容字段、#35 对 K8s exec 帧的定稿。
+- 评审通过前状态保持“草案，待评审”；评审时必须逐项确认第 3–5 节处置，尤其是 #33 对外壳/错误码、#31 已落于[数据模型](../data-model.md)的兼容字段列、#35 对 K8s exec 帧的定稿。
 - 能力新增、移除或变更时，同步更新本矩阵、双语镜像、[规格索引](./README.md) 与对应 ADR/规格，不得只改代码。
