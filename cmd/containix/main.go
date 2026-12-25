@@ -1,22 +1,19 @@
 package main
 
 import (
-	"log/slog"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/imleafz/containix/internal/config"
-	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/app"
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	cfg, err := config.Load()
-	if err != nil {
-		log.Error("load config", "error", err)
-		os.Exit(1)
-	}
-	if err := server.Run(cfg, log); err != nil {
-		log.Error("server exited", "error", err)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := app.RunFromEnv(ctx); err != nil {
 		os.Exit(1)
 	}
 }

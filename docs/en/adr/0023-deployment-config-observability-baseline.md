@@ -28,7 +28,7 @@ Normative constants, configuration tables, log/metric fields, endpoint classes, 
 ## Consequences
 
 - #38 must implement the full config table, `_FILE` (four server secrets only), startup validation matrix, worker listener and `ROLE` behavior; #42 must implement request IDs, redacted slog, metrics endpoint/protection, probes, pprof protection, HSTS/security headers, and register fixed probe `RouteMeta` with #43 (`ops_token`, the single `/debug/pprof/` fixed-prefix RouteMeta with handler named-profile allowlist, plain-text 401); #43 implements `RouteMeta` validation and registry; #122 implements the write probe; #155 extends the operations guide. This ADR does not claim these are implemented.
-- The current `internal/config` only supports `CONTAINIX_ADDR`/`CONTAINIX_DATA_DIR`, and `server` `/health`/`/ready` always return 200; both must migrate to this baseline.
+- #38 migrated `internal/config` to the full config table with fail-closed validation and added the `internal/app` composition root, role-aware startup/shutdown and `.env.example`; `server` currently provides a minimal probe and token-protection skeleton (`/ready` stays 503, never falsely ready), while full logging/metrics/middleware/write probing remain for #42/#122 per this baseline.
 - Operations must configure `CONTAINIX_TRUSTED_PROXIES`, `CONTAINIX_PUBLIC_ORIGIN` and edge forwarding-header stripping correctly, otherwise Origin/CSRF/HSTS/rate limiting fail closed or become unreliable; deploying only `api` without `worker`/`all` executes no tasks/maintenance.
 - Executable baseline constants and endpoint tables live in `internal/opsbaseline` (pure Go tests run by `mise run verify`); no runtime implementation is included. Downstream acceptance mapping and open items are in spec §9/§10.
 
