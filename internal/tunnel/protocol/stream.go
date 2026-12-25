@@ -26,10 +26,13 @@ type StreamPreface struct {
 }
 
 // EncodeStreamPreface 编码流前导：magic(4)+version(1)+kind(1)+flags(2)+
-// meta_len(4 大端)+meta JSON。
+// meta_len(4 大端)+meta JSON。v1 仅允许 flags=0，编码端同样拒绝非零 flags。
 func EncodeStreamPreface(kind byte, flags uint16, meta []byte) ([]byte, error) {
 	if !ValidStreamKind(kind) {
 		return nil, fmt.Errorf("%w: kind=0x%02x", ErrInvalidStreamPreface, kind)
+	}
+	if flags != 0 {
+		return nil, fmt.Errorf("%w: flags=0x%04x", ErrInvalidStreamPreface, flags)
 	}
 	trimmed := bytes.TrimSpace(meta)
 	if len(trimmed) == 0 {
@@ -133,11 +136,12 @@ func ReadTCPHandshake(r io.Reader) (status byte, meta json.RawMessage, err error
 }
 
 // EncodeInternalFrame 编码内部转发 WebSocket 二进制帧：[type(1)][payload]。
-// DATA 帧负载上限 64 KiB；FIN/RESET 帧必须为空负载。
+// DATA 帧负载必须为 1..MaxInternalDataBytes（65548 字节，覆盖最大流前导）；
+// FIN/RESET 帧必须为空负载。
 func EncodeInternalFrame(kind byte, data []byte) ([]byte, error) {
 	switch kind {
 	case InternalFrameData:
-		if len(data) > MaxInternalDataBytes {
+		if len(data) == 0 || len(data) > MaxInternalDataBytes {
 			return nil, fmt.Errorf("%w: data=%d", ErrInvalidInternalFrame, len(data))
 		}
 	case InternalFrameFIN, InternalFrameReset:
@@ -154,6 +158,7 @@ func EncodeInternalFrame(kind byte, data []byte) ([]byte, error) {
 }
 
 // DecodeInternalFrame 解析内部转发 WebSocket 二进制帧。
+// DATA 帧负载必须为 1..MaxInternalDataBytes；FIN/RESET 帧必须为空负载。
 func DecodeInternalFrame(frame []byte) (kind byte, data []byte, err error) {
 	if len(frame) < 1 {
 		return 0, nil, fmt.Errorf("%w: 空帧", ErrInvalidInternalFrame)
@@ -162,7 +167,7 @@ func DecodeInternalFrame(frame []byte) (kind byte, data []byte, err error) {
 	data = frame[1:]
 	switch kind {
 	case InternalFrameData:
-		if len(data) > MaxInternalDataBytes {
+		if len(data) == 0 || len(data) > MaxInternalDataBytes {
 			return 0, nil, fmt.Errorf("%w: data=%d", ErrInvalidInternalFrame, len(data))
 		}
 	case InternalFrameFIN, InternalFrameReset:

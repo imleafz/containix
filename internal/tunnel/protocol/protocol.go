@@ -6,7 +6,11 @@
 // 本包只依赖标准库，可在 CGO_ENABLED=0 下运行。
 package protocol
 
-import "time"
+import (
+	"encoding/base64"
+	"strings"
+	"time"
+)
 
 const (
 	// ProtocolVersion 是隧道协议 v1 的版本号，对应控制面 version 字段与
@@ -20,6 +24,29 @@ const (
 	// InternalSubprotocol 是多副本内部转发 WebSocket 的子协议名。
 	InternalSubprotocol = "containix.internal.v1"
 )
+
+// 节点凭据格式常量（安全基线第 1 节）：cnxn_ + 32 字节 base64url（无填充）。
+const (
+	// NodeCredentialPrefix 是节点凭据明文前缀。
+	NodeCredentialPrefix = "cnxn_"
+	// NodeCredentialPayloadBytes 是节点凭据随机载荷字节数。
+	NodeCredentialPayloadBytes = 32
+	// NodeCredentialBase64Chars 是 32 字节无填充 base64url 的字符数。
+	NodeCredentialBase64Chars = 43
+	// NodeCredentialLength 是节点凭据明文字符总数：5 + 43 = 48。
+	NodeCredentialLength = len(NodeCredentialPrefix) + NodeCredentialBase64Chars
+)
+
+// ValidNodeCredentialFormat 校验节点凭据明文格式：前缀 cnxn_、总长 48 字符、
+// 43 字符无填充 base64url 且解码后恰为 32 字节。仅校验格式，不校验存在性或吊销状态。
+func ValidNodeCredentialFormat(token string) bool {
+	if len(token) != NodeCredentialLength || !strings.HasPrefix(token, NodeCredentialPrefix) {
+		return false
+	}
+	payload := token[len(NodeCredentialPrefix):]
+	decoded, err := base64.RawURLEncoding.DecodeString(payload)
+	return err == nil && len(decoded) == NodeCredentialPayloadBytes
+}
 
 // 控制面长度前缀分帧常量。
 const (
@@ -43,11 +70,11 @@ const (
 	MessageError           = "error"
 )
 
-// 能力名常量（v1 已知集合；未知能力名必须忽略而非拒绝）。
+// 能力名常量（v1 已知集合，字典序；未知能力名必须忽略而非拒绝）。
 const (
 	CapabilityDocker     = "docker"
-	CapabilityKubernetes = "kubernetes"
 	CapabilityFiles      = "files"
+	CapabilityKubernetes = "kubernetes"
 	CapabilityTCP        = "tcp"
 )
 
@@ -59,14 +86,14 @@ func CapabilitiesV1() []string {
 // IsKnownCapability 判断能力名是否属于 v1 已知集合。
 func IsKnownCapability(name string) bool {
 	switch name {
-	case CapabilityDocker, CapabilityKubernetes, CapabilityFiles, CapabilityTCP:
+	case CapabilityDocker, CapabilityFiles, CapabilityKubernetes, CapabilityTCP:
 		return true
 	default:
 		return false
 	}
 }
 
-// 传输复用与 yamux 配置常量（与官方默认值的对照见规范第 4 节）。
+// 传输复用与 yamux 配置常量（与官方默认值的对照见规范 §3.2）。
 const (
 	// YamuxAcceptBacklog 与官方默认值一致，限制等待 Accept 的流数量。
 	YamuxAcceptBacklog = 256
@@ -84,8 +111,8 @@ const (
 	MaxStreamsPerTunnel = 64
 )
 
-// 协议固定时长常量；测试与实现必须使用同一组值。
-var (
+// 协议固定时长与开关常量；测试与实现必须使用同一组值。
+const (
 	YamuxEnableKeepAlive        = true
 	YamuxKeepAliveInterval      = 15 * time.Second
 	YamuxConnectionWriteTimeout = 10 * time.Second
@@ -100,9 +127,22 @@ var (
 	WebSocketPingInterval = 15 * time.Second
 	WebSocketPongTimeout  = 10 * time.Second
 
+	// RegisterSendTimeout 是 Agent 升级成功后发送 register 的期限（自升级起 5s）。
+	RegisterSendTimeout = 5 * time.Second
+	// RegisterTimeout 是服务端自升级起等待合法 register 的期限，
+	// 也是 Agent 自发送 register 起等待 registered 的期限（均为 10s）。
 	RegisterTimeout = 10 * time.Second
-	ReconnectBase   = 1 * time.Second
-	ReconnectCap    = 60 * time.Second
+
+	ReconnectBase = 1 * time.Second
+	ReconnectCap  = 60 * time.Second
+
+	// TCPRelaySetupTimeout 是 TCP 中继自收到完整流前导起的总设置预算：
+	// 包含目标解析、白名单校验、全部地址校验、TCP 连接与回送握手帧。
+	TCPRelaySetupTimeout = 5 * time.Second
+	// TCPRelayIdleTimeout 是 TCP 中继双向均无字节时的空闲关闭超时。
+	TCPRelayIdleTimeout = 10 * time.Minute
+	// TCPRelayWriteTimeout 是 TCP 中继单次写阻塞上限。
+	TCPRelayWriteTimeout = 30 * time.Second
 )
 
 // WebSocket 关闭码常量：1000-1015 为 RFC 6455 定义；4401/4403/4408/4409
@@ -200,12 +240,15 @@ const (
 )
 
 // 内部转发 WebSocket 二进制帧类型：[frame_type(1)][payload]。
+// DATA 负载上限覆盖“完整流前导（12 字节头 + 最大 64 KiB meta）”，
+// 因此首条 DATA 始终可以一次携带最大流前导（12 + 65536 = 65548 字节）。
 const (
 	InternalFrameData  byte = 0x00
 	InternalFrameFIN   byte = 0x01
 	InternalFrameReset byte = 0x02
 
-	MaxInternalDataBytes = 64 * 1024
+	MaxInternalDataBytes    = StreamPrefaceHeaderBytes + MaxStreamMetaBytes
+	MaxInternalMessageBytes = 1 + MaxInternalDataBytes
 )
 
 // 用户终端 WebSocket 帧协议常量。

@@ -150,19 +150,25 @@ func MarshalEnvelope(env Envelope) ([]byte, error) {
 	return raw, nil
 }
 
-// WriteControlFrame 写入 4 字节大端长度前缀 + JSON 信封。
+// WriteControlFrame 以单次 Write 写入完整帧（4 字节大端长度前缀 + JSON 信封），
+// 避免长度头与 JSON 分成两次写导致分帧交错；短写返回 io.ErrShortWrite。
+// 并发调用共享同一 Writer 时必须由调用方串行化（yamux Stream 的 Write 自身串行）。
 func WriteControlFrame(w io.Writer, env Envelope) error {
 	raw, err := MarshalEnvelope(env)
 	if err != nil {
 		return err
 	}
-	var hdr [ControlLengthPrefixBytes]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
-	if _, err := w.Write(hdr[:]); err != nil {
+	frame := make([]byte, ControlLengthPrefixBytes+len(raw))
+	binary.BigEndian.PutUint32(frame[:ControlLengthPrefixBytes], uint32(len(raw)))
+	copy(frame[ControlLengthPrefixBytes:], raw)
+	n, err := w.Write(frame)
+	if err != nil {
 		return err
 	}
-	_, err = w.Write(raw)
-	return err
+	if n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // ReadControlFrame 读取一帧控制面消息；拒绝 0 长度、超限与非法 JSON/字段。

@@ -10,7 +10,7 @@
 
 - 所有随机令牌使用 `crypto/rand` 生成 32 字节（256 位）随机值，以无填充 base64url（`base64.RawURLEncoding`，43 字符）编码。
 - 高熵令牌（会话、API Key、一次性挑战/兑换码、节点凭据、SCIM token）只保存 `SHA-256(UTF-8 完整明文字符串)` 的小写十六进制（64 字符），不保存明文；需要展示前缀的列保存明文前 12 个字符。查询按哈希唯一索引定位；需要比较哈希/令牌时使用常量时间比较。
-- 不得静默截断、规范化或大小写折叠令牌；格式非法直接按无效凭据处理。
+- 不得静默截断、规范化或大小写折叠令牌；格式非法直接按无效凭据处理。节点凭据明文固定为 **48 字符**：`cnxn_`（5 字符）+ 32 字节随机值的无填充 base64url（43 字符）；格式校验必须严格检查总长、前缀、无 `=` 填充、仅 URL 安全字母表且解码恰为 32 字节（实现参照 `internal/tunnel/protocol.ValidNodeCredentialFormat`），不合格不进入哈希比较/数据库查询，直接按无效凭据拒绝。
 - 口令不属于高熵令牌，必须使用 Argon2id（见第 3 节），禁止用 SHA-256 等快速哈希存储口令。
 
 | 凭据/用途 | 明文格式 | 存储 | 展示前缀 | 有效期/一次性 | 备注 |
@@ -19,7 +19,7 @@
 | 个人/团队 API Key | `cnx_` + 32 字节 base64url（47 字符） | `api_keys.token_hash` + `token_prefix` | 前 12 字符（`cnx_` + 8） | 默认 90 天；最长 365 天；可吊销 | `Authorization: Bearer <token>`，仅创建响应返回一次 |
 | 登录 MFA 预认证挑战 | `cnxc_` + 32 字节 base64url | `auth_challenges.token_hash`（`purpose=mfa_login`） | 不存 | 5 分钟；一次性；最多 5 次尝试 | 预认证 Cookie `__Host-containix_preauth` 或响应字段 `challenge_token` |
 | 密码重置挑战（保留未启用） | `cnxc_` + 32 字节 base64url | `auth_challenges.token_hash`（`purpose=password_reset`） | 不存 | 未启用 | v0.1.0 不提供公开自助密码重置：service 不创建/不消费该 purpose，仅 schema CHECK 保留该取值；无公开端点/页面/投递通道 |
-| 节点凭据 | `cnxn_` + 32 字节 base64url | `node_credentials.token_hash` + `token_prefix` | 前 12 字符 | 轮换 `version` 递增；可过期/吊销 | 绑定 `(node_id, env_id)` |
+| 节点凭据 | `cnxn_` + 32 字节 base64url（48 字符） | `node_credentials.token_hash` + `token_prefix` | 前 12 字符 | 轮换 `version` 递增；可过期/吊销 | 绑定 `(node_id, env_id)`；总长 48 = 5 + 43，严格格式校验拒绝 47/49 字符、错误前缀、填充、`+`/`/` |
 | 环境入网/join 凭据 | `cnxe_` + 32 字节 base64url | `environment_enrollment.secret_encrypted`（#41 信封） | 不存 | 轮换 `secret_version` 递增；旧凭据即时失效 | 明文仅在创建/轮换等有权限管理响应返回 |
 | SCIM Bearer token | `cnxt_` + 32 字节 base64url | `scim_tokens.token_hash` + `token_prefix` | 前 12 字符 | 轮换/撤销即时失效 | 独立于 API Key，绑定 provider |
 | SSO 一次性兑换码 | `cnxo_` + 32 字节 base64url | `sso_exchange_codes.code_hash` | 不存 | 60 秒；一次性 | 回调只返回兑换码，不直接建立会话 |
@@ -67,7 +67,7 @@
 - **混合凭据拒绝**：同一请求同时携带会话 Cookie 与 `Authorization: Bearer`（或其他凭据载体）时一律拒绝为 `401`（不设优先级），CSRF/Origin 只在 Cookie 为生效认证方式时需要；不得出现“按 Authorization 通过认证却按 Cookie 推导 CSRF”或反之的混用。路由元数据声明允许的凭据种类，实际生效认证方式唯一确定。
 - Bearer API Key 请求不使用 Cookie、不做 CSRF token 校验，但必须通过 `Authorization` 头携带；若路由元数据允许 Cookie 会话访问 JSON API 的非安全方法，同样执行本节 CSRF/Origin 校验。`/api/v1/auth/*` 中的公开非安全方法（登录、注册、MFA 校验、登出）同样受 CSRF/Origin 与认证档限流保护。
 - `return_to`（登录跳转、OIDC/SAML 事务保存的 `return_to`）统一校验：URL 解码一次后必须是单前导 `/` 的同源相对路径，拒绝 `//host`、`/\`、反斜杠、任意 scheme/绝对 URI、`\x00`–`\x1f` 控制字符与 `\r\n`；校验失败丢弃并回退 `/`。同一校验函数同时用于 `oidc_auth_states.return_to` 与 `saml_auth_requests.return_to` 的写入与消费。
-- WebSocket 握手必须校验同源 `Origin`（缺失或非期望源拒绝）并使用 Cookie 会话；不接受 URL 查询参数或子协议传递 API Key。用户终端 WS 帧协议、关闭序列与统一关闭码以 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节为准（`containix.exec.binary.v1` 可选协商、旧文本兼容）。SSE 仅同源 Cookie 会话；不发送任何 CORS 允许头。
+- **用户/浏览器 WebSocket**（如 exec 终端）握手必须校验同源 `Origin`（缺失或非期望源拒绝）并使用 Cookie 会话；不接受 URL 查询参数或子协议传递 API Key。用户终端 WS 帧协议、关闭序列与统一关闭码以 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节为准（`containix.exec.binary.v1` 可选协商、旧文本兼容）。**机器端点例外**：`GET /api/v1/agent/tunnel`（Agent 隧道 WebSocket）使用 `Authorization: Bearer cnxn_...` 节点凭据认证，**不要求 `Origin`**，若出现 `Origin` 也不参与认证（不得据此绕过凭据校验）；同时携带 Cookie 与 `Authorization` 按混合凭据返回 `401 UNAUTHENTICATED`；子协议固定 `containix.tunnel.v1`，不接受 URL 查询参数或 Cookie 作为凭据。SSE 仅同源 Cookie 会话；不发送任何 CORS 允许头。
 - 反向代理必须传递准确客户端 IP 与转发协议头；应用只信任显式配置的可信代理 CIDR，默认仅信任直连 `RemoteAddr`（变量名由 #36/#38 汇总，语义见 ADR 0018）。
 
 ### 2.4 登录、MFA 与登出流程
@@ -291,7 +291,7 @@
 - 默认且 v0.1.0 唯一策略：同源访问；不输出任何 `Access-Control-Allow-Origin`/`Access-Control-Allow-Credentials`/`Access-Control-Allow-Headers`；跨源浏览器请求不被允许（API 面向服务端自动化使用 Bearer，不需要 CORS；Web 不调用只返回 JSON 的页面接口）。
 - 禁止 `*` 与凭据组合、禁止反射 `Origin`、禁止 `null`、禁止作为访问控制（CORS 不是授权边界；每个请求仍独立认证/授权）。
 - 若未来经 ADR 引入跨源浏览器客户端：仅 HTTPS 精确源 allowlist、`Vary: Origin`、不使用通配符/前缀匹配、预检不作为授权、令牌不放在可被跨源读取的位置。
-- SSE/WS 同源校验：不发送 CORS 允许头；WebSocket 握手 `Origin` 必须严格匹配期望源（缺失也拒绝）；SSE 若存在 `Origin` 必须匹配，且依赖 SameSite Cookie 与无 CORS 阻止跨源读取。
+- SSE/用户 WebSocket 同源校验：不发送 CORS 允许头；用户/浏览器 WebSocket 握手 `Origin` 必须严格匹配期望源（缺失也拒绝）；SSE 若存在 `Origin` 必须匹配，且依赖 SameSite Cookie 与无 CORS 阻止跨源读取。Agent 隧道机器 WebSocket（`/api/v1/agent/tunnel`）例外见 2.3：Bearer 节点凭据认证、不要求 `Origin`、`Origin` 不参与认证，Cookie 与 Bearer 混用仍 401。
 
 ### 8.3 敏感响应与日志/审计脱敏
 

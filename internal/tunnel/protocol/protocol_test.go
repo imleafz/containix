@@ -2,12 +2,17 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 func TestProtocolConstants(t *testing.T) {
@@ -37,6 +42,137 @@ func TestProtocolConstants(t *testing.T) {
 	}
 	if YamuxStreamCloseTimeout != 0 {
 		t.Fatalf("YamuxStreamCloseTimeout=%v", YamuxStreamCloseTimeout)
+	}
+	if MaxInternalDataBytes != 65548 {
+		t.Fatalf("MaxInternalDataBytes=%d, want 65548", MaxInternalDataBytes)
+	}
+	if MaxInternalDataBytes != StreamPrefaceHeaderBytes+MaxStreamMetaBytes {
+		t.Fatalf("MaxInternalDataBytes=%d 未覆盖最大流前导", MaxInternalDataBytes)
+	}
+	if MaxInternalMessageBytes != 65549 {
+		t.Fatalf("MaxInternalMessageBytes=%d, want 65549", MaxInternalMessageBytes)
+	}
+	if MaxInternalMessageBytes != MaxInternalDataBytes+1 {
+		t.Fatalf("MaxInternalMessageBytes=%d 与 DATA 上限不一致", MaxInternalMessageBytes)
+	}
+	if NodeCredentialPrefix != "cnxn_" || NodeCredentialLength != 48 || NodeCredentialBase64Chars != 43 || NodeCredentialPayloadBytes != 32 {
+		t.Fatalf("节点凭据常量不符: prefix=%q len=%d chars=%d payload=%d", NodeCredentialPrefix, NodeCredentialLength, NodeCredentialBase64Chars, NodeCredentialPayloadBytes)
+	}
+	if ControlLengthPrefixBytes != 4 || MaxControlMessageBytes != 64*1024 {
+		t.Fatalf("控制面常量不符: header=%d max=%d", ControlLengthPrefixBytes, MaxControlMessageBytes)
+	}
+	if YamuxHeaderBytes != 12 || YamuxInitialStreamWindow != 256*1024 || StreamPrefaceHeaderBytes != 12 || MaxStreamMetaBytes != 64*1024 {
+		t.Fatalf("流常量不符: yamuxHeader=%d initialWindow=%d prefaceHeader=%d maxMeta=%d", YamuxHeaderBytes, YamuxInitialStreamWindow, StreamPrefaceHeaderBytes, MaxStreamMetaBytes)
+	}
+	if FileFrameHeaderBytes != 5 || MaxFileMetaBytes != 64*1024 || MaxFileDataBytes != 256*1024 || MaxFileFramePayload != 256*1024 {
+		t.Fatalf("文件帧常量不符: header=%d meta=%d data=%d maxPayload=%d", FileFrameHeaderBytes, MaxFileMetaBytes, MaxFileDataBytes, MaxFileFramePayload)
+	}
+	if MaxExecMessageBytes != 64*1024 || MaxExecControlBytes != 4*1024 || ExecDataPayloadMax != 64*1024-1 || ExecStreamStdin != 0 || ExecStreamStdout != 1 || ExecStreamStderr != 2 {
+		t.Fatalf("终端帧常量不符: msg=%d ctrl=%d payloadMax=%d", MaxExecMessageBytes, MaxExecControlBytes, ExecDataPayloadMax)
+	}
+}
+
+func TestExportedTimeoutConstants(t *testing.T) {
+	cases := []struct {
+		name string
+		got  time.Duration
+		want time.Duration
+	}{
+		{"YamuxKeepAliveInterval", YamuxKeepAliveInterval, 15 * time.Second},
+		{"YamuxConnectionWriteTimeout", YamuxConnectionWriteTimeout, 10 * time.Second},
+		{"YamuxStreamOpenTimeout", YamuxStreamOpenTimeout, 15 * time.Second},
+		{"YamuxStreamCloseTimeout", YamuxStreamCloseTimeout, 0},
+		{"HeartbeatInterval", HeartbeatInterval, 5 * time.Second},
+		{"HeartbeatTimeout", HeartbeatTimeout, 15 * time.Second},
+		{"OwnershipLeaseTTL", OwnershipLeaseTTL, 30 * time.Second},
+		{"OwnershipRenewPeriod", OwnershipRenewPeriod, 10 * time.Second},
+		{"WebSocketPingInterval", WebSocketPingInterval, 15 * time.Second},
+		{"WebSocketPongTimeout", WebSocketPongTimeout, 10 * time.Second},
+		{"RegisterSendTimeout", RegisterSendTimeout, 5 * time.Second},
+		{"RegisterTimeout", RegisterTimeout, 10 * time.Second},
+		{"ReconnectBase", ReconnectBase, time.Second},
+		{"ReconnectCap", ReconnectCap, 60 * time.Second},
+		{"TCPRelaySetupTimeout", TCPRelaySetupTimeout, 5 * time.Second},
+		{"TCPRelayIdleTimeout", TCPRelayIdleTimeout, 10 * time.Minute},
+		{"TCPRelayWriteTimeout", TCPRelayWriteTimeout, 30 * time.Second},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Fatalf("%s=%v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+	if !YamuxEnableKeepAlive {
+		t.Fatal("YamuxEnableKeepAlive 必须为 true")
+	}
+}
+
+func TestCompatibleVersions(t *testing.T) {
+	cases := []struct {
+		server string
+		agent  string
+		want   bool
+	}{
+		// 1.x 对称 N-1 窗口：|agent.minor - server.minor| <= 1。
+		{"1.5.0", "1.4.0", true},
+		{"1.4.0", "1.5.0", true},
+		{"1.5.0", "1.5.0", true},
+		{"1.5.9", "1.5.0", true},
+		{"1.5.0", "1.3.9", false},
+		{"1.3.9", "1.5.0", false},
+		{"1.5.0", "2.5.0", false},
+		{"1.5.0", "0.5.0", false},
+		{"1.5.0-alpha.1", "1.4.2+build.7", true},
+		// 0.x 无跨 minor 兼容承诺：要求 major.minor 相同。
+		{"0.1.0", "0.1.9", true},
+		{"0.1.9", "0.1.0-dev", true},
+		{"0.1.0", "0.2.0", false},
+		{"0.1.0", "0.0.9", false},
+		{"0.0.1", "0.0.1", true},
+		// 不可解析/空值 fail-closed。
+		{"", "0.1.0", false},
+		{"0.1.0", "", false},
+		{"1.4", "1.4.0", false},
+		{"1.4.0", "v1.4.0", false},
+		{"1.4.0.1", "1.4.0", false},
+		{"01.4.0", "1.4.0", false},
+		{"1.4.0-", "1.4.0", false},
+	}
+	for _, tc := range cases {
+		if got := CompatibleVersions(tc.server, tc.agent); got != tc.want {
+			t.Fatalf("CompatibleVersions(%q, %q)=%v, want %v", tc.server, tc.agent, got, tc.want)
+		}
+	}
+}
+
+func TestNodeCredentialFormat(t *testing.T) {
+	payload := make([]byte, NodeCredentialPayloadBytes)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	valid := NodeCredentialPrefix + base64.RawURLEncoding.EncodeToString(payload)
+	if len(valid) != 48 {
+		t.Fatalf("凭据示例长度=%d, want 48", len(valid))
+	}
+	if len(valid) != NodeCredentialLength {
+		t.Fatalf("NodeCredentialLength=%d, want %d", NodeCredentialLength, len(valid))
+	}
+	if !ValidNodeCredentialFormat(valid) {
+		t.Fatal("合法 48 字符节点凭据应通过格式校验")
+	}
+	invalid := []string{
+		"",
+		"cnxn_" + strings.Repeat("A", 42),       // 47 字符
+		"cnxn_" + strings.Repeat("A", 44),       // 49 字符
+		"cnxm_" + strings.Repeat("A", 43),       // 前缀错误
+		"cnxn_" + strings.Repeat("A", 42) + "=", // 填充
+		"cnxn_" + strings.Repeat("A", 42) + "+", // 非 URL 字符
+		"cnxn_" + strings.Repeat("A", 42) + "_a",
+		"cnx_" + strings.Repeat("A", 44),
+	}
+	for _, tok := range invalid {
+		if ValidNodeCredentialFormat(tok) {
+			t.Fatalf("非法凭据应拒绝: len=%d %q", len(tok), tok)
+		}
 	}
 }
 
@@ -196,6 +332,116 @@ func TestControlFrameErrors(t *testing.T) {
 	}
 }
 
+type countingWriter struct {
+	bytes.Buffer
+	writes int
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.Buffer.Write(p)
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) - 1, nil
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *lockedBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *lockedBuffer) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.buf.Bytes()...)
+}
+
+func TestControlFrameSingleWrite(t *testing.T) {
+	env, err := NewEnvelope(MessageHeartbeat, HeartbeatPayload{Seq: 7, SentAt: "2026-12-25T09:00:00.000Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cw countingWriter
+	if err := WriteControlFrame(&cw, env); err != nil {
+		t.Fatal(err)
+	}
+	if cw.writes != 1 {
+		t.Fatalf("WriteControlFrame 应单次 Write 写出完整帧, writes=%d", cw.writes)
+	}
+	if got, err := ReadControlFrame(bytes.NewReader(cw.Bytes())); err != nil || got.Type != MessageHeartbeat {
+		t.Fatalf("单次写帧应可读: got=%+v err=%v", got, err)
+	}
+	if err := WriteControlFrame(shortWriter{}, env); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("短写应返回 io.ErrShortWrite: %v", err)
+	}
+}
+
+func TestControlFrameConcurrentAndSplitRead(t *testing.T) {
+	var w lockedBuffer
+	const goroutines, perGoroutine = 16, 8
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines*perGoroutine)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < perGoroutine; i++ {
+				seq := uint64(g*perGoroutine + i + 1)
+				env, err := NewEnvelope(MessageHeartbeat, HeartbeatPayload{Seq: seq, SentAt: "2026-12-25T09:00:00.000Z"})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := WriteControlFrame(&w, env); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	// 单次 Write 保证每帧字节连续；用逐字节 Reader 验证分帧读取不依赖单次 Read。
+	raw := w.Bytes()
+	seen := make(map[uint64]bool, goroutines*perGoroutine)
+	r := iotest.OneByteReader(bytes.NewReader(raw))
+	for {
+		env, err := ReadControlFrame(r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("分帧读取失败: %v", err)
+		}
+		var hb HeartbeatPayload
+		if err := DecodePayload(env, &hb); err != nil {
+			t.Fatalf("解析并发帧 payload: %v", err)
+		}
+		if seen[hb.Seq] {
+			t.Fatalf("重复 seq=%d", hb.Seq)
+		}
+		seen[hb.Seq] = true
+	}
+	if len(seen) != goroutines*perGoroutine {
+		t.Fatalf("帧数=%d, want %d", len(seen), goroutines*perGoroutine)
+	}
+}
+
 func TestStreamPrefaceGolden(t *testing.T) {
 	meta := []byte(`{"request_id":"req-1","op":"read"}`)
 	encoded, err := EncodeStreamPreface(StreamKindFiles, 0, meta)
@@ -266,10 +512,62 @@ func TestStreamPrefaceErrors(t *testing.T) {
 	if _, err := EncodeStreamPreface(0xff, 0, []byte(`{}`)); !errors.Is(err, ErrInvalidStreamPreface) {
 		t.Fatalf("未知 kind: %v", err)
 	}
+	if _, err := EncodeStreamPreface(StreamKindDocker, 1, []byte(`{}`)); !errors.Is(err, ErrInvalidStreamPreface) {
+		t.Fatalf("编码端应拒绝非零 flags: %v", err)
+	}
 	bigMeta := append([]byte(`{"a":"`), bytes.Repeat([]byte("a"), MaxStreamMetaBytes)...)
 	bigMeta = append(bigMeta, []byte(`"}`)...)
 	if _, err := EncodeStreamPreface(StreamKindDocker, 0, bigMeta); !errors.Is(err, ErrStreamMetaTooLarge) {
 		t.Fatalf("meta 超限: %v", err)
+	}
+}
+
+func TestStreamPrefaceMaxMetaBoundary(t *testing.T) {
+	// 构造恰好 65536 字节（MaxStreamMetaBytes）的 JSON 对象：{"pad":"aa...a"}。
+	const prefix, suffix = `{"pad":"`, `"}`
+	meta := make([]byte, 0, MaxStreamMetaBytes)
+	meta = append(meta, prefix...)
+	meta = append(meta, bytes.Repeat([]byte("a"), MaxStreamMetaBytes-len(prefix)-len(suffix))...)
+	meta = append(meta, suffix...)
+	if len(meta) != MaxStreamMetaBytes {
+		t.Fatalf("meta 长度=%d, want %d", len(meta), MaxStreamMetaBytes)
+	}
+	preface, err := EncodeStreamPreface(StreamKindDocker, 0, meta)
+	if err != nil {
+		t.Fatalf("最大 meta 应可编码: %v", err)
+	}
+	if len(preface) != 65548 {
+		t.Fatalf("最大流前导长度=%d, want 65548", len(preface))
+	}
+	if len(preface) != StreamPrefaceHeaderBytes+MaxStreamMetaBytes {
+		t.Fatalf("最大流前导长度=%d 与常量不一致", len(preface))
+	}
+	if len(preface) != MaxInternalDataBytes {
+		t.Fatalf("最大流前导长度=%d 与内部 DATA 上限不一致", len(preface))
+	}
+	got, err := ReadStreamPreface(bytes.NewReader(preface))
+	if err != nil || got.Kind != StreamKindDocker || len(got.Meta) != MaxStreamMetaBytes {
+		t.Fatalf("最大 meta 读取失败: kind=%d meta=%d err=%v", got.Kind, len(got.Meta), err)
+	}
+	// 首条内部 DATA 必须能一次携带完整最大流前导（65548 字节），WS 消息为 65549。
+	internal, err := EncodeInternalFrame(InternalFrameData, preface)
+	if err != nil {
+		t.Fatalf("最大流前导应装入单条内部 DATA: %v", err)
+	}
+	if len(internal) != MaxInternalMessageBytes {
+		t.Fatalf("内部消息长度=%d, want %d", len(internal), MaxInternalMessageBytes)
+	}
+	kind, data, err := DecodeInternalFrame(internal)
+	if err != nil || kind != InternalFrameData || !bytes.Equal(data, preface) {
+		t.Fatalf("内部 DATA 解码失败: kind=%d len=%d err=%v", kind, len(data), err)
+	}
+	// meta 超过 65536 必须拒绝。
+	tooBig := make([]byte, 0, MaxStreamMetaBytes+1)
+	tooBig = append(tooBig, prefix...)
+	tooBig = append(tooBig, bytes.Repeat([]byte("a"), MaxStreamMetaBytes+1-len(prefix)-len(suffix))...)
+	tooBig = append(tooBig, suffix...)
+	if _, err := EncodeStreamPreface(StreamKindDocker, 0, tooBig); !errors.Is(err, ErrStreamMetaTooLarge) {
+		t.Fatalf("meta 65537 应拒绝: %v", err)
 	}
 }
 
@@ -316,14 +614,32 @@ func TestInternalFrames(t *testing.T) {
 	if _, _, err := DecodeInternalFrame(nil); !errors.Is(err, ErrInvalidInternalFrame) {
 		t.Fatalf("空帧: %v", err)
 	}
+	if _, err := EncodeInternalFrame(InternalFrameData, nil); !errors.Is(err, ErrInvalidInternalFrame) {
+		t.Fatalf("空 DATA 编码应拒绝: %v", err)
+	}
+	if _, _, err := DecodeInternalFrame([]byte{InternalFrameData}); !errors.Is(err, ErrInvalidInternalFrame) {
+		t.Fatalf("空 DATA 解码应拒绝: %v", err)
+	}
 	if _, err := EncodeInternalFrame(InternalFrameFIN, []byte{1}); !errors.Is(err, ErrInvalidInternalFrame) {
 		t.Fatalf("FIN 负载: %v", err)
+	}
+	if _, _, err := DecodeInternalFrame([]byte{InternalFrameFIN, 1}); !errors.Is(err, ErrInvalidInternalFrame) {
+		t.Fatalf("FIN 负载解码应拒绝: %v", err)
 	}
 	if _, err := EncodeInternalFrame(InternalFrameReset, []byte{1}); !errors.Is(err, ErrInvalidInternalFrame) {
 		t.Fatalf("RESET 负载: %v", err)
 	}
+	if _, _, err := DecodeInternalFrame([]byte{InternalFrameReset, 1}); !errors.Is(err, ErrInvalidInternalFrame) {
+		t.Fatalf("RESET 负载解码应拒绝: %v", err)
+	}
+	if _, err := EncodeInternalFrame(InternalFrameData, make([]byte, MaxInternalDataBytes)); err != nil {
+		t.Fatalf("最大 DATA 负载应允许: %v", err)
+	}
 	if _, err := EncodeInternalFrame(InternalFrameData, make([]byte, MaxInternalDataBytes+1)); !errors.Is(err, ErrInvalidInternalFrame) {
-		t.Fatalf("超限: %v", err)
+		t.Fatalf("超限编码: %v", err)
+	}
+	if _, _, err := DecodeInternalFrame(append([]byte{InternalFrameData}, make([]byte, MaxInternalDataBytes+1)...)); !errors.Is(err, ErrInvalidInternalFrame) {
+		t.Fatalf("超限解码: %v", err)
 	}
 	if _, err := EncodeInternalFrame(0x09, nil); !errors.Is(err, ErrInvalidInternalFrame) {
 		t.Fatalf("未知类型: %v", err)
@@ -465,14 +781,31 @@ func TestExecControls(t *testing.T) {
 	for _, raw := range [][]byte{
 		[]byte(`{"type":"resize","cols":80,"rows":24,"extra":1}`),
 		[]byte(`{"type":"resize","cols":0,"rows":24}`),
+		[]byte(`{"type":"resize","cols":80,"rows":24}{"type":"resize","cols":80,"rows":24}`),
+		[]byte(`{"type":"resize","cols":80,"rows":24} []`),
 		[]byte(`{"type":"exit","code":256}`),
+		[]byte(`{"type":"exit","code":0}{"x":1}`),
 		[]byte(`{"type":"unknown"}`),
 		[]byte(`[]`),
 		[]byte(`{"type":"error","message":"missing code"}`),
+		[]byte(`{"type":"error","code":"X","message":"m"} trailing`),
 		{0xff, 0xfe},
 	} {
 		if _, err := DecodeExecControl(raw); err == nil {
 			t.Fatalf("应拒绝 %s", raw)
+		}
+	}
+	for _, v := range []any{
+		map[string]any{"type": "resize", "cols": 80, "rows": 24},
+		`{"type":"resize","cols":80,"rows":24}`,
+		struct {
+			Type string `json:"type"`
+		}{Type: "resize"},
+		&ResizeControl{Type: "resize", Cols: 80, Rows: 24},
+		nil,
+	} {
+		if _, err := EncodeExecControl(v); !errors.Is(err, ErrInvalidExecControl) {
+			t.Fatalf("应拒绝非受支持控制类型 %T: %v", v, err)
 		}
 	}
 	big := ErrorControl{Type: "error", Code: "X", Message: strings.Repeat("a", MaxExecControlBytes)}

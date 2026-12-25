@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"unicode/utf8"
 )
 
@@ -81,6 +82,8 @@ func DecodeExecBinaryFrame(frame []byte) (streamID byte, data []byte, err error)
 }
 
 // EncodeExecControl 编码终端控制 JSON 文本消息并校验 ≤4 KiB、UTF-8 与字段范围。
+// 仅接受 ResizeControl（resize）、ExitControl（exit）、ErrorControl（error）三种
+// 值类型；map、string、指针、未知类型一律拒绝，避免绕过严格字段校验。
 func EncodeExecControl(v any) ([]byte, error) {
 	switch c := v.(type) {
 	case ResizeControl:
@@ -95,6 +98,8 @@ func EncodeExecControl(v any) ([]byte, error) {
 		if c.Type != "error" || c.Code == "" {
 			return nil, fmt.Errorf("%w: 非法 error 控制消息", ErrInvalidExecControl)
 		}
+	default:
+		return nil, fmt.Errorf("%w: 不支持的控制消息类型 %T", ErrInvalidExecControl, v)
 	}
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -107,6 +112,19 @@ func EncodeExecControl(v any) ([]byte, error) {
 		return nil, fmt.Errorf("%w: 非 UTF-8", ErrInvalidExecControl)
 	}
 	return raw, nil
+}
+
+// decodeExecControlStrict 严格解码单个控制 JSON 对象：拒绝未知字段与尾部多余数据。
+func decodeExecControlStrict(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("存在多余数据")
+	}
+	return nil
 }
 
 // DecodeExecControl 解析终端控制 JSON 文本消息，拒绝超限、未知字段与非对象。
@@ -129,10 +147,8 @@ func DecodeExecControl(frame []byte) (typ string, err error) {
 	}
 	switch probe.Type {
 	case "resize":
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.DisallowUnknownFields()
 		var r ResizeControl
-		if err := dec.Decode(&r); err != nil {
+		if err := decodeExecControlStrict(trimmed, &r); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrInvalidExecControl, err)
 		}
 		if r.Cols < 1 || r.Cols > 65535 || r.Rows < 1 || r.Rows > 65535 {
@@ -140,10 +156,8 @@ func DecodeExecControl(frame []byte) (typ string, err error) {
 		}
 		return "resize", nil
 	case "exit":
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.DisallowUnknownFields()
 		var e ExitControl
-		if err := dec.Decode(&e); err != nil {
+		if err := decodeExecControlStrict(trimmed, &e); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrInvalidExecControl, err)
 		}
 		if e.Code < 0 || e.Code > 255 {
@@ -151,10 +165,8 @@ func DecodeExecControl(frame []byte) (typ string, err error) {
 		}
 		return "exit", nil
 	case "error":
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.DisallowUnknownFields()
 		var e ErrorControl
-		if err := dec.Decode(&e); err != nil {
+		if err := decodeExecControlStrict(trimmed, &e); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrInvalidExecControl, err)
 		}
 		if e.Code == "" {
