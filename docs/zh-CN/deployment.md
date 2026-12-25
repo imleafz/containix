@@ -2,7 +2,7 @@
 
 [English](../en/deployment.md)
 
-> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38/#42/#103/#117/#122/#153/#154/#155/#156/#157 落地前，这些基线尚未在运行时/镜像中实现。
+> 状态：**基线草案（待评审）**。完整配置变量表、默认值、启动 fail-closed 矩阵、日志/指标/探针、TLS/可信代理算法、外挂工具与备份恢复约定见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)；本文只列部署要点。#38 已落地配置加载、`.env.example`、角色组合根与 fail-closed；#42/#103/#117/#122/#153/#154/#155/#156/#157 落地前，其余运行时/镜像基线尚未实现。
 
 ## 交付物
 
@@ -28,7 +28,7 @@
 
 ## 配置、可观测性与外挂工具
 
-- 配置变量统一 `CONTAINIX_*`（Agent ENV-10 `AGENT_*` 由 ADR 0022 固定）；仅四个服务端秘密变量 `DATABASE_URL`/`INTERNAL_TOKEN`/`METRICS_TOKEN`/`PPROF_TOKEN` 支持派生 `_FILE` 只读注入（Agent token/enrollment 不派生 `_FILE`）；所有校验在监听前完成并 fail-closed，错误不输出秘密值。核心变量：`CONTAINIX_ROLE`、`CONTAINIX_DB_DRIVER`、`CONTAINIX_DATABASE_URL[_FILE]`、`CONTAINIX_DATA_DIR`、`CONTAINIX_STORAGE_DIR`、`CONTAINIX_HA_ENABLED`、`CONTAINIX_INTERNAL_URL`、`CONTAINIX_INTERNAL_TOKEN[_FILE]`、`CONTAINIX_PUBLIC_ORIGIN`、`CONTAINIX_TRUSTED_PROXIES`、`CONTAINIX_TLS_*`、`CONTAINIX_LOG_LEVEL`、`CONTAINIX_LOG_REQUEST_SAMPLE_RATE`、`CONTAINIX_METRICS_ENABLED`、`CONTAINIX_METRICS_TOKEN[_FILE]`、`CONTAINIX_PPROF_ENABLED`、`CONTAINIX_PPROF_TOKEN[_FILE]`、`CONTAINIX_KEYRING_FILE`、`CONTAINIX_SCAN_BACKEND`、`CONTAINIX_TRIVY_*`、`CONTAINIX_HELM_*`；完整表与分级示例见基线规格 §3。
+- 配置变量统一 `CONTAINIX_*`（Agent ENV-10 `AGENT_*` 由 ADR 0022 固定）；仅四个服务端秘密变量 `DATABASE_URL`/`INTERNAL_TOKEN`/`METRICS_TOKEN`/`PPROF_TOKEN` 支持派生 `_FILE` 只读注入（Agent token/enrollment 不派生 `_FILE`）；所有校验在监听前完成并 fail-closed，错误不输出秘密值。核心变量：`CONTAINIX_ROLE`、`CONTAINIX_DB_DRIVER`、`CONTAINIX_DATABASE_URL[_FILE]`、`CONTAINIX_DATA_DIR`、`CONTAINIX_STORAGE_DIR`、`CONTAINIX_HA_ENABLED`、`CONTAINIX_INTERNAL_URL`、`CONTAINIX_INTERNAL_TOKEN[_FILE]`、`CONTAINIX_PUBLIC_ORIGIN`、`CONTAINIX_TRUSTED_PROXIES`、`CONTAINIX_TLS_*`、`CONTAINIX_LOG_LEVEL`、`CONTAINIX_LOG_REQUEST_SAMPLE_RATE`、`CONTAINIX_METRICS_ENABLED`、`CONTAINIX_METRICS_TOKEN[_FILE]`、`CONTAINIX_PPROF_ENABLED`、`CONTAINIX_PPROF_TOKEN[_FILE]`、`CONTAINIX_KEYRING_FILE`、`CONTAINIX_SCAN_BACKEND`、`CONTAINIX_TRIVY_*`、`CONTAINIX_HELM_*`；完整表与分级示例见基线规格 §3，变量模板与默认值见仓库根 [.env.example](../../.env.example)。
 - 探针：`/health` 匿名存活检查（不查依赖）；`/ready` 匿名检查真实数据库与 `STORAGE_DIR` 写探测（2s 超时/5s 缓存/排空立即 503，不泄露内部路径）；RouteMeta 固定为 `probe.health.get`/`probe.ready.get`（`surface=probe`、`auth=public`、`operation_id` 固定，不进入公开 OpenAPI）；`/metrics` 与 `/debug/pprof/*` 默认不匿名（`auth=ops_token`，指标需 ≥32 字节 `CONTAINIX_METRICS_TOKEN`，未配置返回 404；pprof 默认关闭，启用需 ≥32 字节 `CONTAINIX_PPROF_TOKEN`），认证失败为纯文本 401 + `WWW-Authenticate`（不套 JSON 外壳）；固定探针 RouteMeta（`probe.health.get`/`probe.ready.get`/`probe.metrics.get` 与 pprof 单一 `/debug/pprof/` 前缀 `probe.pprof.index.get`，命名 profile 白名单由 handler 校验）与 `/debug/pprof/` 唯一固定前缀模板例外见基线 §2.3.1 与 API 契约 §3.7/§8.1。结构化 JSON 日志与指标约定见基线 §4。
 - 外挂工具：服务端镜像锁定 Helm `4.3.3` 与 Trivy `0.77.0`；`kubectl` 不内置（K8s 由 Go 客户端/Agent `tcp` 中继直连，kubeconfig 仅内联 `*-data`）。模块关闭时路由认证前 404 且不探测/不调用工具；Trivy 离线模式（`CONTAINIX_TRIVY_OFFLINE=true`）不联网，DB 必须预置到每副本本地 `CONTAINIX_TRIVY_CACHE_DIR`（不得共享/放 `STORAGE_DIR`），缺失失败、过期标记 `db_stale`，失败绝不产出“0 漏洞”。详见基线 §6。
 

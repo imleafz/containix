@@ -1,84 +1,262 @@
-// 包 server 组装 HTTP 路由并负责优雅停机。
+// 包 server 组装按角色划分的 HTTP 监听与最小运维端点。
+//
+// 本包只负责组合根阶段的启动骨架与最小探针/保护端点；完整的请求 ID 中间件、
+// 脱敏日志、指标采集、/ready 真实依赖探测与安全头由 #42/#43/#122 实现。
 package server
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
-	"os/signal"
-	"syscall"
+	"net/http/pprof"
+	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/imleafz/containix/internal/api"
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/ui"
 	"github.com/imleafz/containix/internal/version"
 )
 
-// New 构造包含健康检查、API、静态资源和首页的 HTTP 服务端。
-func New(cfg config.Config, log *slog.Logger) (*http.Server, error) {
-	staticFS, err := fs.Sub(ui.Static, "static")
+const securityRealm = `Bearer realm="containix"`
+
+// Server 是按角色绑定的单一 HTTP 监听器：api/all 绑定主监听，worker 仅绑定运维监听。
+type Server struct {
+	cfg   config.Config
+	log   *slog.Logger
+	http  *http.Server
+	errCh chan error
+
+	mu sync.Mutex
+	ln net.Listener
+}
+
+// New 构造按角色配置的 HTTP 服务端，不绑定端口。
+func New(cfg config.Config, log *slog.Logger) (*Server, error) {
+	handler, err := NewHandler(cfg, log)
 	if err != nil {
 		return nil, err
 	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready\n"))
-	})
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
-	api.Register(mux)
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := ui.Page("Containix", ui.Home()).Render(r.Context(), w); err != nil {
-			log.Error("render home page", "error", err)
-		}
-	})
-
-	return &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+	return &Server{
+		cfg: cfg,
+		log: log,
+		http: &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 5 * time.Second,
+		},
+		errCh: make(chan error, 1),
 	}, nil
 }
 
-// Run 启动服务端并等待 SIGINT/SIGTERM 信号。
-func Run(cfg config.Config, log *slog.Logger) error {
-	srv, err := New(cfg, log)
+// NewHandler 构造按角色配置的路由（供组合根与集成测试使用）。
+func NewHandler(cfg config.Config, log *slog.Logger) (http.Handler, error) {
+	if cfg.Role == "" {
+		return nil, errors.New("server: empty role")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+opsbaseline.PathHealth, func(w http.ResponseWriter, _ *http.Request) {
+		writePlain(w, http.StatusOK, "ok\n")
+	})
+	// store 尚未接入，明确返回未就绪（禁止假就绪）；真实数据库与存储写探测由 #42/#122 实现。
+	mux.HandleFunc("GET "+opsbaseline.PathReady, func(w http.ResponseWriter, _ *http.Request) {
+		writePlain(w, http.StatusServiceUnavailable, "not ready\n")
+	})
+	mux.HandleFunc("GET "+opsbaseline.PathMetrics, metricsHandler(cfg))
+	mux.HandleFunc("GET "+opsbaseline.PathPprofPrefix, pprofHandler(cfg))
+
+	if cfg.Role.ServesUsers() {
+		staticFS, err := fs.Sub(ui.Static, "static")
+		if err != nil {
+			return nil, err
+		}
+		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+		api.Register(mux)
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if err := ui.Page("Containix", ui.Home()).Render(r.Context(), w); err != nil {
+				log.Error("render home page", "error", err)
+			}
+		})
+	}
+	return requestIDMiddleware(mux), nil
+}
+
+// Start 绑定监听并开始服务；绑定失败时不会留下半启动状态。
+func (s *Server) Start() error {
+	tlsCfg, err := s.cfg.TLSConfig()
 	if err != nil {
 		return err
 	}
+	ln, err := net.Listen("tcp", s.cfg.ListenAddr())
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", s.cfg.ListenAddr(), err)
+	}
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
+	s.mu.Lock()
+	s.ln = ln
+	s.mu.Unlock()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	errCh := make(chan error, 1)
 	go func() {
-		log.Info("server listening", "addr", cfg.Addr, "version", version.Version)
-		errCh <- srv.ListenAndServe()
-	}()
-
-	select {
-	case err := <-errCh:
+		err := s.http.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+			err = nil
 		}
+		s.errCh <- err
+	}()
+	return nil
+}
+
+// Addr 返回实际绑定的监听地址（端口 0 时可用于测试）。
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+// Done 返回服务结束信号通道（nil 表示优雅停机完成，非 nil 表示异常）。
+func (s *Server) Done() <-chan error { return s.errCh }
+
+// Wait 等待服务异常退出或优雅停机完成。
+func (s *Server) Wait() error { return <-s.errCh }
+
+// Shutdown 停止受理新请求并在 ctx 上限内等待在途请求完成。
+// Serve 的结束信号写入带缓冲的 errCh，由 Wait 读取；此处不重复消费。
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.http.Shutdown(ctx)
+}
+
+// Run 启动服务并等待 ctx 取消后按 cfg.ShutdownTimeout 优雅停机。
+func (s *Server) Run(ctx context.Context) error {
+	if err := s.Start(); err != nil {
+		return err
+	}
+	select {
+	case err := <-s.errCh:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 		defer cancel()
-		log.Info("server shutting down")
-		return srv.Shutdown(shutdownCtx)
+		return s.Shutdown(shutdownCtx)
 	}
+}
+
+func writePlain(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+func requireOpsToken(w http.ResponseWriter, r *http.Request, token config.Secret) bool {
+	const prefix = "Bearer "
+	header := r.Header.Get("Authorization")
+	if !strings.HasPrefix(header, prefix) {
+		unauthorized(w)
+		return false
+	}
+	got := strings.TrimPrefix(header, prefix)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(token.Value())) != 1 {
+		unauthorized(w)
+		return false
+	}
+	return true
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", securityRealm)
+	writePlain(w, http.StatusUnauthorized, "unauthorized\n")
+}
+
+func metricsHandler(cfg config.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !cfg.MetricsEnabled || cfg.MetricsToken.Value() == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if !requireOpsToken(w, r, cfg.MetricsToken) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "# HELP containix_build_info Build information.\n"+
+			"# TYPE containix_build_info gauge\n"+
+			"containix_build_info{version=%q,role=%q,go_version=%q} 1\n",
+			escapeLabel(version.Version), escapeLabel(string(cfg.Role)), escapeLabel(runtimeVersion()))
+	}
+}
+
+func pprofHandler(cfg config.Config) http.HandlerFunc {
+	allowed := make(map[string]bool, len(opsbaseline.PprofNamedProfiles))
+	for _, name := range opsbaseline.PprofNamedProfiles {
+		allowed[name] = true
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !cfg.PprofEnabled {
+			http.NotFound(w, r)
+			return
+		}
+		if !requireOpsToken(w, r, cfg.PprofToken) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, opsbaseline.PathPprofPrefix)
+		w.Header().Set("Cache-Control", "no-store")
+		switch name {
+		case "":
+			pprof.Index(w, r)
+		case "cmdline":
+			pprof.Cmdline(w, r)
+		case "profile":
+			pprof.Profile(w, r)
+		case "symbol":
+			pprof.Symbol(w, r)
+		case "trace":
+			pprof.Trace(w, r)
+		default:
+			if !allowed[name] {
+				http.NotFound(w, r)
+				return
+			}
+			pprof.Handler(name).ServeHTTP(w, r)
+		}
+	}
+}
+
+func escapeLabel(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(s)
+}
+
+func runtimeVersion() string { return strings.TrimPrefix(runtime.Version(), "go") }
+
+// requestIDMiddleware 是 #42 完整中间件的组合根接缝：生成 UUIDv7、覆盖客户端头并注入上下文。
+func requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := NewRequestID()
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r.WithContext(withRequestID(r.Context(), id)))
+	})
 }

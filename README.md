@@ -16,6 +16,8 @@ mise run dev
 
 Other common tasks: `mise run verify`, `mise run test-e2e`, `mise run image-build`. Task definitions live in [mise.toml](./mise.toml).
 
+Server configuration uses `CONTAINIX_*` environment variables; see [.env.example](./.env.example) for defaults, secret `_FILE` variants and role/HA fail-closed rules. The default local run is `CONTAINIX_ROLE=all` with SQLite; `/ready` returns 503 until real store/storage probes are wired (#42/#122).
+
 ## Documentation
 
 - [English documentation index](./docs/en/README.md)

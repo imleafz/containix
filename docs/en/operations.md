@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/operations.md)
 
-> Status: **baseline draft (pending review)**. Full endpoint semantics, configuration tables, backup procedures, RPO/RTO and downstream acceptance are in the [Deployment, Observability and External Tooling Baseline](./specs/deployment-observability-baseline.md) and [ADR 0023/0024](./adr/README.md). Until runtime implementations (#38/#42/#103/#117/#122/#153/#156/#155) land, the capabilities below are partial or not yet implemented.
+> Status: **baseline draft (pending review)**. Full endpoint semantics, configuration tables, backup procedures, RPO/RTO and downstream acceptance are in the [Deployment, Observability and External Tooling Baseline](./specs/deployment-observability-baseline.md) and [ADR 0023/0024](./adr/README.md). #38 landed role-aware startup, config fail-closed and a minimal probe/protection skeleton (`/ready` stays 503 until a store is wired); until the remaining runtime implementations (#42/#103/#117/#122/#153/#156/#155) land, the capabilities below are partial or not yet implemented.
 
 ## Health and observability
 

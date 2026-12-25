@@ -28,7 +28,7 @@
 ## 后果
 
 - #38 必须实现完整配置表、`_FILE`（仅四个服务端秘密）、启动校验矩阵、worker 监听与 `ROLE` 行为；#42 必须实现请求 ID、脱敏 slog、指标端点/保护、探针、pprof 保护、HSTS/安全头，并按 #43 注册固定探针 `RouteMeta`（`ops_token`、单一 `/debug/pprof/` 固定前缀 RouteMeta 与 handler 命名 profile 白名单、纯文本 401）；#43 实现 `RouteMeta` 校验与注册表；#122 实现写探测；#155 扩展运维手册。本 ADR 不声称这些已实现。
-- 现有 `internal/config` 仅支持 `CONTAINIX_ADDR`/`CONTAINIX_DATA_DIR`，`server` 的 `/health`/`/ready` 固定 200，均需按本基线迁移。
+- #38 已将 `internal/config` 迁移至完整配置表与 fail-closed 校验，并新增 `internal/app` 组合根与按角色启动/停机、`.env.example`；`server` 当前提供最小探针与令牌保护骨架（`/ready` 固定 503，禁止假就绪），完整日志/指标/中间件/写探测仍由 #42/#122 按本基线实现。
 - 运维需正确配置 `CONTAINIX_TRUSTED_PROXIES`、`CONTAINIX_PUBLIC_ORIGIN` 与入口剥离转发头，否则 Origin/CSRF/HSTS/限流会 fail-closed 或不可靠；仅部署 `api` 而无 `worker`/`all` 不会执行任务/维护。
 - 可执行基线常量与端点表位于 `internal/opsbaseline`（纯 Go 测试，随 `mise run verify` 运行）；不包含运行时实现。下游验收映射与未决项见规范 §9/§10。
 
