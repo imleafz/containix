@@ -1595,6 +1595,183 @@ func TestImageDeleteTagIDForceAndPruneInUse(t *testing.T) {
 	readBody(t, kept)
 }
 
+func TestImageDeleteDigestReferencesAndPrune(t *testing.T) {
+	mixedID := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	digestOnlyID := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	usedDigestID := "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	danglingID := "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	const (
+		mixedDigest1 = "multi@sha256:aaaa"
+		mixedDigest2 = "multi@sha256:bbbb"
+		onlyDigest   = "only@sha256:cccc"
+		usedDigest   = "used@sha256:dddd"
+	)
+	s := New(
+		WithAutoEvents(false),
+		WithImages(
+			Image{ID: mixedID, RepoTags: []string{"multi:1"}, RepoDigests: []string{mixedDigest1, mixedDigest2}},
+			Image{ID: digestOnlyID, RepoDigests: []string{onlyDigest}},
+			Image{ID: usedDigestID, RepoDigests: []string{usedDigest}},
+			Image{ID: danglingID, Labels: map[string]string{"dangling": "yes"}},
+		),
+		WithContainers(Container{ID: strings.Repeat("4", 64), Name: "ud", Image: usedDigest, ImageID: usedDigestID}),
+	)
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+
+	type item struct {
+		Untagged string `json:"Untagged"`
+		Deleted  string `json:"Deleted"`
+	}
+	del := func(ref string, force bool) (int, []item, string) {
+		t.Helper()
+		path := "/images/" + url.PathEscape(ref)
+		if force {
+			path += "?force=1"
+		}
+		resp := doRequest(t, client, http.MethodDelete, srv.URL+path, nil)
+		body := readBody(t, resp)
+		status := resp.StatusCode
+		if status != 200 {
+			var doc map[string]string
+			_ = json.Unmarshal(body, &doc)
+			return status, nil, doc["message"]
+		}
+		var items []item
+		if err := json.Unmarshal(body, &items); err != nil {
+			t.Fatalf("decode delete %s response %q: %v", ref, body, err)
+		}
+		return status, items, ""
+	}
+	inspect := func(id string) map[string]any {
+		t.Helper()
+		resp := doRequest(t, client, http.MethodGet, srv.URL+"/images/"+id+"/json", nil)
+		body := readBody(t, resp)
+		if resp.StatusCode == 404 {
+			return nil
+		}
+		if resp.StatusCode != 200 {
+			t.Fatalf("inspect %s status = %d body=%s", id, resp.StatusCode, body)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(body, &doc); err != nil {
+			t.Fatalf("decode inspect %s: %v", id, err)
+		}
+		return doc
+	}
+	imageIDs := func(query string) map[string]bool {
+		t.Helper()
+		resp := doRequest(t, client, http.MethodGet, srv.URL+"/images/json"+query, nil)
+		body := readBody(t, resp)
+		if resp.StatusCode != 200 {
+			t.Fatalf("image list %s status = %d body=%s", query, resp.StatusCode, body)
+		}
+		var list []map[string]any
+		if err := json.Unmarshal(body, &list); err != nil {
+			t.Fatalf("decode image list: %v", err)
+		}
+		out := map[string]bool{}
+		for _, img := range list {
+			out[img["Id"].(string)] = true
+		}
+		return out
+	}
+
+	// dangling 过滤与 prune 一致：只要仍有 RepoDigests 引用就不算 dangling。
+	danglingFilter := url.QueryEscape(`{"dangling":["true"]}`)
+	if got := imageIDs("?filters=" + danglingFilter); len(got) != 1 || !got[danglingID] {
+		t.Fatalf("dangling=true list = %v, want only dangling image", got)
+	}
+	if got := imageIDs("?filters=" + url.QueryEscape(`{"dangling":["false"]}`)); len(got) != 3 || got[danglingID] {
+		t.Fatalf("dangling=false list = %v, want tagged/digest-referenced images", got)
+	}
+
+	// 按 ID/短 ID 删除混合 tag+digest 多引用镜像：未 force -> 409 referenced in multiple repositories。
+	status, _, msg := del(mixedID[len("sha256:"):][:12], false)
+	if status != 409 || !strings.Contains(msg, "referenced in multiple repositories") {
+		t.Fatalf("delete multi-ref (tag+digest) image by short ID without force = %d %q", status, msg)
+	}
+
+	// DELETE digest 引用：只移除对应 RepoDigests 条目并报该 Untagged，tag 与其它 digest 保留。
+	status, items, msg := del(mixedDigest1, false)
+	if status != 200 || len(items) != 1 || items[0].Untagged != mixedDigest1 || items[0].Deleted != "" {
+		t.Fatalf("delete digest reference = %d %+v %q", status, items, msg)
+	}
+	doc := inspect(mixedID)
+	if doc == nil {
+		t.Fatal("image removed while tags/other digests remain after digest delete")
+	}
+	if tags := doc["RepoTags"].([]any); len(tags) != 1 || tags[0] != "multi:1" {
+		t.Fatalf("RepoTags after digest delete = %v", doc["RepoTags"])
+	}
+	if digests := doc["RepoDigests"].([]any); len(digests) != 1 || digests[0] != mixedDigest2 {
+		t.Fatalf("RepoDigests after digest delete = %v", doc["RepoDigests"])
+	}
+
+	// 删除 tag 但仍有 RepoDigests 引用：仅移除 tag，镜像保留（不能因 RepoTags 为空删除整个镜像）。
+	status, items, msg = del("multi:1", false)
+	if status != 200 || len(items) != 1 || items[0].Untagged != "multi:1" || items[0].Deleted != "" {
+		t.Fatalf("delete tag with remaining digest ref = %d %+v %q", status, items, msg)
+	}
+	doc = inspect(mixedID)
+	if doc == nil {
+		t.Fatal("image removed while digest reference remains after tag delete")
+	}
+	if tags := doc["RepoTags"].([]any); len(tags) != 0 {
+		t.Fatalf("RepoTags after last tag delete = %v", doc["RepoTags"])
+	}
+	if digests := doc["RepoDigests"].([]any); len(digests) != 1 || digests[0] != mixedDigest2 {
+		t.Fatalf("RepoDigests after last tag delete = %v", doc["RepoDigests"])
+	}
+
+	// 删除最后一个 digest 引用：返回 Untagged digest + Deleted 并移除镜像。
+	status, items, msg = del(mixedDigest2, false)
+	if status != 200 || len(items) != 2 || items[0].Untagged != mixedDigest2 || items[1].Deleted != mixedID {
+		t.Fatalf("delete last digest reference = %d %+v %q", status, items, msg)
+	}
+	if doc := inspect(mixedID); doc != nil {
+		t.Fatalf("image still present after last digest reference deleted: %v", doc["Id"])
+	}
+
+	// prune：有 digest 引用（无 tag）的镜像不是 dangling，仅清理真正无引用的 dangling 镜像。
+	prune := doRequest(t, client, http.MethodPost, srv.URL+"/images/prune", nil)
+	var pruneDoc struct {
+		ImagesDeleted []map[string]string
+	}
+	if err := json.Unmarshal(readBody(t, prune), &pruneDoc); err != nil ||
+		len(pruneDoc.ImagesDeleted) != 1 || pruneDoc.ImagesDeleted[0]["Deleted"] != danglingID {
+		t.Fatalf("prune with digest-referenced images = %+v err=%v", pruneDoc, err)
+	}
+	if inspect(digestOnlyID) == nil || inspect(usedDigestID) == nil {
+		t.Fatal("prune removed image still referenced by RepoDigests")
+	}
+
+	// digest 最后一个引用且镜像被容器占用：未 force -> 409；force -> Untagged + Deleted。
+	status, _, msg = del(usedDigest, false)
+	if status != 409 || !strings.Contains(msg, "being used by container") {
+		t.Fatalf("delete last used digest without force = %d %q", status, msg)
+	}
+	status, items, msg = del(usedDigest, true)
+	if status != 200 || len(items) != 2 || items[0].Untagged != usedDigest || items[1].Deleted != usedDigestID {
+		t.Fatalf("delete last used digest with force = %d %+v %q", status, items, msg)
+	}
+
+	// digest-only 镜像的最后一个引用删除 -> Untagged + Deleted。
+	status, items, msg = del(onlyDigest, false)
+	if status != 200 || len(items) != 2 || items[0].Untagged != onlyDigest || items[1].Deleted != digestOnlyID {
+		t.Fatalf("delete only digest reference = %d %+v %q", status, items, msg)
+	}
+	if inspect(digestOnlyID) != nil {
+		t.Fatal("digest-only image still present after deleting its last digest")
+	}
+
+	// 不存在的 digest 引用 404。
+	status, _, msg = del("missing@sha256:deadbeef", false)
+	if status != 404 || !strings.Contains(msg, "No such image") {
+		t.Fatalf("delete missing digest = %d %q", status, msg)
+	}
+}
+
 func TestContainerCreateMountsPreventVolumeDelete(t *testing.T) {
 	s := New(
 		WithAutoEvents(false),

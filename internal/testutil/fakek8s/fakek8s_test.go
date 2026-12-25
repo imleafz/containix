@@ -1077,6 +1077,60 @@ func TestWatchSelectorReplaySynthesizesTransitions(t *testing.T) {
 	}
 	ws2.cancel()
 	_ = ws2.resp.Body.Close()
+	deadline = time.Now().Add(time.Second)
+	for s.WatcherCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// 场景 3：Seed 不产生历史事件。startRV 之后 Seed 的对象即使随后经 API 更新且仍匹配，
+	// 也不能被反推成 startRV 已匹配（否则回放错发 MODIFIED）；按对象 RV 过滤后应合成 ADDED。
+	baseRV3 := listRV()
+	if err := s.Seed(map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": "seeded-after", "labels": map[string]any{"app": "demo"}},
+	}); err != nil {
+		t.Fatalf("seed after startRV: %v", err)
+	}
+	seeded := get("seeded-after")
+	seeded["data"] = map[string]any{"v": "updated"}
+	put("seeded-after", seeded)
+	ws3 := openWatch(baseRV3)
+	if err := s.WaitWatchers(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	ev = next(ws3)
+	if ev.Type != "ADDED" || metaString(ev.Object, "name") != "seeded-after" {
+		t.Fatalf("post-startRV seed replay = %s %s, want ADDED seeded-after", ev.Type, metaString(ev.Object, "name"))
+	}
+	ws3.cancel()
+	_ = ws3.resp.Body.Close()
+	deadline = time.Now().Add(time.Second)
+	for s.WatcherCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// 场景 4：Seed 发生在 startRV 之前（对象 RV <= startRV），随后 API 更新仍匹配：
+	// 该对象在 startRV 已存在且匹配，回放应发 MODIFIED。
+	if err := s.Seed(map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": "seeded-before", "labels": map[string]any{"app": "demo"}},
+	}); err != nil {
+		t.Fatalf("seed before startRV: %v", err)
+	}
+	baseRV4 := listRV()
+	seeded = get("seeded-before")
+	seeded["data"] = map[string]any{"v": "updated"}
+	put("seeded-before", seeded)
+	ws4 := openWatch(baseRV4)
+	if err := s.WaitWatchers(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	ev = next(ws4)
+	if ev.Type != "MODIFIED" || metaString(ev.Object, "name") != "seeded-before" {
+		t.Fatalf("pre-startRV seed replay = %s %s, want MODIFIED seeded-before", ev.Type, metaString(ev.Object, "name"))
+	}
+	ws4.cancel()
+	_ = ws4.resp.Body.Close()
 }
 
 // TestJSONPatchArrayAndRFC6902Semantics 覆盖 RFC 6902 数组 add 插入/追加、越界、replace/remove
@@ -1829,6 +1883,17 @@ func TestPodExecWebSocketFragmentsControlAndLimits(t *testing.T) {
 		t.Fatalf("control frame >125 reply = op=%d payload=%v err=%v", op, payload, err)
 	}
 	_ = conn6.Close()
+
+	// 未知控制 opcode 0xB-0xF（RFC 6455 保留控制帧）-> 协议错误 close 1002。
+	for _, controlOp := range []byte{0xB, 0xC, 0xD, 0xE, 0xF} {
+		connX, brX, _ := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+		writeClientWSFrame(t, connX, true, controlOp, []byte("?"))
+		rop, rpayload, rerr := readServerWSFrame(t, brX)
+		if rerr != nil || rop != 0x8 || len(rpayload) < 2 || binary.BigEndian.Uint16(rpayload[:2]) != 1002 {
+			t.Fatalf("unknown control opcode 0x%X reply = op=0x%X payload=%v err=%v", controlOp, rop, rpayload, rerr)
+		}
+		_ = connX.Close()
+	}
 }
 
 func TestKubeconfigHelpersAndTLS(t *testing.T) {

@@ -111,7 +111,7 @@ func (s *Server) handleImageList(w http.ResponseWriter, r *http.Request) {
 			case "label":
 				return matchLabelFilter(img.Labels, value)
 			case "dangling":
-				return (value == "true") == (len(img.RepoTags) == 0)
+				return (value == "true") == (len(img.RepoTags) == 0 && len(img.RepoDigests) == 0)
 			default:
 				return false
 			}
@@ -335,21 +335,44 @@ func (s *Server) handleImageExport(w http.ResponseWriter, r *http.Request, ref s
 	_, _ = w.Write(tarBytes)
 }
 
-func (s *Server) findImageTagLocked(ref string) (*Image, string) {
+func removeImageRef(slice []string, target string) []string {
+	out := make([]string, 0, len(slice))
+	for _, item := range slice {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// findImageReferenceLocked 解析 delete-by-reference 的 tag 或 digest 引用：
+// 含 "@" 的引用只匹配 RepoDigests；无 "@" 的引用匹配 RepoTags（无 tag 时按 :latest
+// 归一化）。镜像 ID/短 ID 不在此处解析，由 resolveImageByIDLocked 处理。
+func (s *Server) findImageReferenceLocked(ref string) (img *Image, kind, value string) {
+	if strings.Contains(ref, "@") {
+		for _, candidate := range s.images {
+			for _, digest := range candidate.RepoDigests {
+				if digest == ref {
+					return candidate, "digest", digest
+				}
+			}
+		}
+		return nil, "", ""
+	}
 	candidates := []string{ref}
-	if !imageRefHasTag(ref) && !strings.Contains(ref, "@") {
+	if !imageRefHasTag(ref) {
 		candidates = append(candidates, ref+":latest")
 	}
-	for _, img := range s.images {
-		for _, tag := range img.RepoTags {
-			for _, candidate := range candidates {
-				if tag == candidate {
-					return img, tag
+	for _, candidate := range s.images {
+		for _, tag := range candidate.RepoTags {
+			for _, wanted := range candidates {
+				if tag == wanted {
+					return candidate, "tag", tag
 				}
 			}
 		}
 	}
-	return nil, ""
+	return nil, "", ""
 }
 
 func (s *Server) resolveImageByIDLocked(ref string) *Image {
@@ -388,8 +411,9 @@ func (s *Server) firstContainerUsingImageLocked(imageID string) *Container {
 }
 
 // handleImageDelete 删除镜像：
-//   - 按 tag 删除：仅移除该 tag 并只报该 Untagged；仍有其它 tag 时保留镜像；
-//     最后一个 tag 被移除时才删除镜像并追加 Deleted（被容器占用且未 force 时 409 且不改动）；
+//   - 按 tag 或 digest 引用删除：统一解析引用并仅移除对应 RepoTags/RepoDigests 条目，
+//     返回该条目的 Untagged；只要 RepoTags 与 RepoDigests 仍有任一引用就保留镜像；
+//     最后一个引用被移除时才删除镜像并追加 Deleted（被容器占用且未 force 时 409 且不改动）；
 //   - 按镜像 ID/短 ID 删除：未 force 时若引用数（RepoTags+RepoDigests）>1 返回 409
 //     "referenced in multiple repositories"，被容器占用返回 409 "being used by container"；
 //     仅单引用且未被容器使用时删除全部 tag/digest 与镜像；force 时忽略上述两项检查并清空全部引用后删除
@@ -403,30 +427,34 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request, ref s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if img, tag := s.findImageTagLocked(ref); img != nil {
-		remaining := make([]string, 0, len(img.RepoTags))
-		for _, existing := range img.RepoTags {
-			if existing != tag {
-				remaining = append(remaining, existing)
-			}
+	if img, kind, value := s.findImageReferenceLocked(ref); img != nil {
+		remainingTags := append([]string(nil), img.RepoTags...)
+		remainingDigests := append([]string(nil), img.RepoDigests...)
+		switch kind {
+		case "tag":
+			remainingTags = removeImageRef(remainingTags, value)
+		case "digest":
+			remainingDigests = removeImageRef(remainingDigests, value)
 		}
-		if len(remaining) == 0 {
+		if len(remainingTags)+len(remainingDigests) == 0 {
 			if c := s.firstContainerUsingImageLocked(img.ID); c != nil && !force {
 				writeError(w, http.StatusConflict, fmt.Sprintf("conflict: unable to delete %s (must be forced) - image is being used by container %s", compactID(img.ID), compactID(c.ID)))
 				return
 			}
 		}
-		items := []imageDeleteItem{{Untagged: tag}}
-		if len(remaining) > 0 {
-			img.RepoTags = remaining
-			s.emitLocked(Event{Type: "image", Action: "untag", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": tag}}})
+		items := []imageDeleteItem{{Untagged: value}}
+		if len(remainingTags)+len(remainingDigests) > 0 {
+			img.RepoTags = remainingTags
+			img.RepoDigests = remainingDigests
+			s.emitLocked(Event{Type: "image", Action: "untag", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": value}}})
 			writeJSON(w, http.StatusOK, items)
 			return
 		}
 		img.RepoTags = nil
+		img.RepoDigests = nil
 		delete(s.images, img.ID)
 		items = append(items, imageDeleteItem{Deleted: img.ID})
-		s.emitLocked(Event{Type: "image", Action: "delete", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": tag}}})
+		s.emitLocked(Event{Type: "image", Action: "delete", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": ref}}})
 		writeJSON(w, http.StatusOK, items)
 		return
 	}
@@ -480,7 +508,9 @@ func (s *Server) handleImagePrune(w http.ResponseWriter, r *http.Request) {
 	}
 	deleted := []deletedItem{}
 	for id, img := range s.images {
-		if len(img.RepoTags) != 0 || inUse[id] {
+		// 与删除/列表一致：只要仍存在 tag 或 digest 引用（或被容器引用）就不是 dangling，
+		// prune 不清理；仅 RepoTags 与 RepoDigests 均为空时才可 prune。
+		if len(img.RepoTags) != 0 || len(img.RepoDigests) != 0 || inUse[id] {
 			continue
 		}
 		if !matchFilters(filters, func(key, value string) bool {

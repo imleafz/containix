@@ -585,9 +585,10 @@ func (wr *wsReader) ReadMessage() (wsMessage, error) {
 			length = int64(binary.BigEndian.Uint64(ext[:]))
 		}
 		if opcode >= 0x8 {
-			// RFC 6455 控制帧：必须 FIN 且负载 ≤125 字节，不套用数据消息上限；
-			// 控制帧可穿插在分片之间并保留 fragOpcode/fragPayload 状态。
-			if !fin || length > 125 {
+			// RFC 6455 控制帧仅定义 0x8 close/0x9 ping/0xA pong；0xB-0xF 为保留控制
+			// opcode，按协议错误处理（由调用方发送 close 1002）。控制帧必须 FIN 且
+			// 负载 ≤125 字节，不套用数据消息上限，可穿插在分片之间并保留分片状态。
+			if opcode > 0xA || !fin || length > 125 {
 				return wsMessage{}, fmt.Errorf("%w: invalid control frame", errWSProtocol)
 			}
 		} else if length < 0 || length > int64(limit) {

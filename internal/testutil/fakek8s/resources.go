@@ -1558,6 +1558,14 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 					stateAtStart[rec.ref] = cloneMap(rec.object)
 				}
 			}
+			// Seed 不产生历史事件；以对象自身 resourceVersion 过滤 startRV 之后才出现的
+			// 状态，避免把运行期 Seed 的对象误认为在 startRV 已存在/已匹配（其回放不补发
+			// Seed 的 ADDED，随后 API 变更会按新匹配合成 ADDED 而非错误的 MODIFIED）。
+			for ref, obj := range stateAtStart {
+				if rv, err := strconv.ParseInt(objectResourceVersion(obj), 10, 64); err == nil && rv > startRV {
+					delete(stateAtStart, ref)
+				}
+			}
 			for ref, obj := range stateAtStart {
 				if ss.matches(obj) {
 					w0.matched[ref] = cloneMap(obj)
