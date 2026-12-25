@@ -4,6 +4,8 @@
 
 Containix 通过单一控制面统一管理 Docker Standalone、Docker Swarm 与 Kubernetes。节点可直接连接（socket/TCP），也可通过仅出站的 Agent 隧道接入。
 
+功能面基线（页面/路由、API 资源与权限、兼容与延期项处置）见[功能-页面-API 对齐矩阵](./specs/feature-page-api-matrix.md)（草案，待评审）。
+
 ## v0.1.0 范围
 
 以旧实现的完整能力面为目标，从零重建。主要领域：

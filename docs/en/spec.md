@@ -4,6 +4,8 @@
 
 Containix manages Docker Standalone, Docker Swarm and Kubernetes from one control plane. Nodes are either reached directly (socket/TCP) or through an outbound-only agent tunnel.
 
+The capability baseline (pages/routes, API resources and permissions, compatibility and deferred-item dispositions) is in the [Feature–Page–API Alignment Matrix](./specs/feature-page-api-matrix.md) (draft, pending review).
+
 ## v0.1.0 scope
 
 Feature parity with the previous implementation, rebuilt from scratch. Major areas:
