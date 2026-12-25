@@ -16,7 +16,7 @@ Keeping a React SPA: rejected because it duplicates state and API surfaces. Plai
 
 ## Consequences
 
-Developers must learn templ and htmx 4 conventions, including explicit attribute inheritance and fragment-based responses.
+Developers must learn templ and htmx 4 conventions, including explicit attribute inheritance and fragment-based responses (Web UI conventions: [Web UI Engineering Conventions](../specs/web-ui-conventions.md) and [ADR 0020](./0020-web-ui-engineering-conventions.md)).
 
 ## Sources
 

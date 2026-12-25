@@ -61,7 +61,7 @@
 ### 2.3 CSRF 与 Origin 校验
 
 - 所有非安全方法（`POST`/`PUT`/`PATCH`/`DELETE`）在 Cookie 认证或公开表单（登录、注册、TOTP 校验、登出等）必须校验 CSRF token 与来源；`GET`/`HEAD`/`OPTIONS` 不得改变服务端状态。**登出例外**：`POST /api/v1/auth/logout` 与 `POST /api/v1/auth/logout-all` 在无有效会话时视为无状态幂等操作，返回 `204`、可清除残留 Cookie、不要求 CSRF；有有效会话时必须校验 CSRF/Origin，失败返回 `403` 且不吊销会话（见 2.4/5.6）。
-- CSRF token 校验：读取表单 `_csrf` 或请求头 `X-CSRF-Token`（htmx 通过 `htmx:configRequest` 注入，具体前端接入由 #34/#45 实现），必须与 `__Host-containix_csrf` Cookie 值及服务端期望值一致（常量时间比较）。已认证会话的期望值由当前会话明文令牌推导（`HMAC-SHA256(session_token, "containix-csrf-v1")`，服务端从 HttpOnly 会话 Cookie 计算）；预认证阶段使用随机 double-submit token。校验失败返回 `403 CSRF_FAILED`（HTML/JSON 映射见 [API 契约规格](./api-contract.md)第 3/6 节），不执行业务逻辑。
+- CSRF token 校验：读取表单字段 `_csrf` 或请求头 `X-CSRF-Token`（由服务端渲染的 `hx-headers:inherited`/页面 meta 与表单隐藏字段提供，不依赖 JS 运行时补写；前端接入细则见 [Web UI 工程规范](./web-ui-conventions.md) §3.2/§5.3 与 #45），必须与 `__Host-containix_csrf` Cookie 值及服务端期望值一致（常量时间比较）。已认证会话的期望值由当前会话明文令牌推导（`HMAC-SHA256(session_token, "containix-csrf-v1")`，服务端从 HttpOnly 会话 Cookie 计算）；预认证阶段使用随机 double-submit token。校验失败返回 `403 CSRF_FAILED`（HTML/JSON 映射见 [API 契约规格](./api-contract.md)第 3/6 节），不执行业务逻辑。
 - Origin/Referer 校验：期望源由可信配置的外部公开源（scheme + host + port）确定；若未配置，则仅在请求来自可信代理或直连 `Host` 时推导（`X-Forwarded-Proto`/`X-Forwarded-Host` 仅来自可信代理时接受）。`Origin` 存在时必须与期望源严格相等（拒绝 `null`、前后缀匹配）；`Origin` 缺失时校验 `Referer` 的源；两者均缺失时仅当 CSRF token 校验成功才接受。
 - 以 Go 1.25+ 标准库 `net/http.CrossOriginProtection`（Go 1.27.5 已验证 API）作为 Fetch Metadata（`Sec-Fetch-Site`）与 Origin 的附加层，设置 `DenyHandler` 返回统一 403；不得添加 `AddInsecureBypassPattern`，`AddTrustedOrigin` 仅可加入配置的外部公开源。跨站请求即使携带 Cookie 也会被拒绝。
 - **混合凭据拒绝**：同一请求同时携带会话 Cookie 与 `Authorization: Bearer`（或其他凭据载体）时一律拒绝为 `401`（不设优先级），CSRF/Origin 只在 Cookie 为生效认证方式时需要；不得出现“按 Authorization 通过认证却按 Cookie 推导 CSRF”或反之的混用。路由元数据声明允许的凭据种类，实际生效认证方式唯一确定。
@@ -276,7 +276,7 @@
 | 响应类型 | 头与值 |
 | --- | --- |
 | 所有响应 | `X-Content-Type-Options: nosniff`；`X-Frame-Options: DENY`；`Referrer-Policy: strict-origin-when-cross-origin`；`Permissions-Policy: accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=(), xr-spatial-tracking=()`；`Cross-Origin-Opener-Policy: same-origin`；`Cross-Origin-Resource-Policy: same-origin`；`X-XSS-Protection: 0`；不输出 `Server`/`X-Powered-By`/框架版本 |
-| HTML 页面 | `Content-Security-Policy: default-src 'none'; script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; style-src 'self' 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'none'`（每响应随机 nonce；禁止 `unsafe-inline`/`unsafe-eval`、内联事件处理器与所有 `style="..."` 内联样式属性；主题/品牌 CSS 变量只能经 nonce 保护的 `<style>` 块或本地样式类注入；htmx 4/templ 与本地静态资源按 #34/#46 约束适配） |
+| HTML 页面 | `Content-Security-Policy: default-src 'none'; script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; style-src 'self' 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'none'`（每响应随机 nonce；禁止 `unsafe-inline`/`unsafe-eval`、内联事件处理器与所有 `style="..."` 内联样式属性；主题/品牌 CSS 变量只能经 nonce 保护的 `<style>` 块或本地样式类注入；htmx 4/templ 与本地静态资源适配见 [Web UI 工程规范](./web-ui-conventions.md) 与 [ADR 0020](../adr/0020-web-ui-engineering-conventions.md)，由 #46/#150 实现与验收） |
 | 非 HTML 响应（JSON/SSE/文件/错误） | `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`；`Content-Type` 显式且 HTML 带 `charset=utf-8` |
 | HTTPS 请求（可信代理判定为 https） | `Strict-Transport-Security: max-age=31536000; includeSubDomains`（默认不提交 preload；HTTP 明文不发送） |
 | 敏感响应（登录/登出/MFA/会话/设置/API/上传/导出/错误） | `Cache-Control: no-store`（`no-cache` 不等于不存储）；登出/会话吊销加 `Clear-Site-Data: "cache", "cookies", "storage"` |
@@ -336,7 +336,7 @@
 | 授权/访问面 | 平台/团队双通道黄金矩阵；`environment_tags` 仅批量选择器不参与运行时；范围级别与目录动作命名空间隔离（级别不授予动作、可授予 manage 级别）；平台内置角色全局范围/自定义平台角色需显式 user grant；环境设置/授权页读取要求 manage 级别；对象列表不额外隐藏且对象操作须动作+范围+对象规则；批量对象权限失败整批 404；403/404 防枚举；模块关闭认证前 404；访问面作用域参数与同源 | #43/#57/#58/#60 |
 | break-glass | 仅平台管理员会话可用；原因/秒数校验；缺失/非法/过期 403 `ELEVATION_REQUIRED`；不绕过环境策略/模块；每次审计 | #142/#60 |
 | SSRF/上传/路径 | 全球单播白名单 + 显式禁止表（含 `::/96`、`2002::/16`、`2001::/32`、`192.88.99.0/24`）；`allow_private_target=1` 仍拒元数据/链路本地/保留地址；DNS 重绑定固定 IP；重定向/代理禁用；图像类型/像素/动画/重编码；`openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS)`/逐级 `openat+O_NOFOLLOW` 消除 TOCTOU；64 MiB 限额 | #69/#121/#122/#124 |
-| 头/CSP/缓存/CORS/脱敏 | 安全头与 CSP nonce/禁止内联脚本与样式属性（`style-src-attr 'none'`）；`no-store`/ETag/immutable；无 CORS 头；日志/错误/审计脱敏字段表；日志注入换行处理；脱敏措辞按 #66 | #42/#43/#150 |
+| 头/CSP/缓存/CORS/脱敏 | 安全头与 CSP nonce/禁止内联脚本与样式属性（`style-src-attr 'none'`）；`no-store`/ETag/immutable；无 CORS 头；日志/错误/审计脱敏字段表；日志注入换行处理；脱敏措辞按 #66；Web 端零 CSP violation、CodeMirror `cspNonce` 与 xterm 严格 CSP 准入（或降级）按 [Web UI 工程规范](./web-ui-conventions.md) 5.4/9 验证 | #42/#43/#150 |
 | 限流 | 两阶段（预认证 IP 兜底+公开认证端点有界账号预提取→认证后主体档）；畸形/非 UTF-8/超长标识不建账号桶且仍耗 IP；各档位 429 + `Retry-After`、认证双维度、豁免路径、本地作用域与 fail-open | #54 |
 
 ## 12. 来源

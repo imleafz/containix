@@ -11,6 +11,10 @@ Before changing a dependency, framework API, configuration or action, consult th
 | htmx 4 | https://four.htmx.org/docs | 4.0.2 |
 | templ | https://templ.guide | 0.3.1118 |
 | Tailwind CSS | https://tailwindcss.com/docs | 4.3.5 |
+| esbuild | https://esbuild.github.io/api/ | 0.28.2 |
+| CodeMirror | https://codemirror.net/docs/ | 6.0.2 |
+| xterm.js | https://xtermjs.org/ | 6.0.0 |
+| WCAG | https://www.w3.org/TR/WCAG22/ | 2.2 (AA target) |
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | see pinned versions below |
@@ -34,5 +38,7 @@ Versions were checked on 2026-12-25 against each action repository's latest stab
 The official mise guidance for GitHub Actions (`jdx/mise-action` and a download cache keyed on `mise.lock`) is at https://mise.jdx.dev/continuous-integration.html. The govulncheck version is published at https://github.com/golang/vuln/releases/tag/v1.1.4.
 
 Locally, if a personal global mise config adds extra tools, set `MISE_IGNORED_CONFIG_PATHS="$HOME/.config/mise"` before `mise install --locked`; CI runners have no such config.
+
+Tailwind CSS 4's official browser compatibility baseline (Chrome 111, Safari 16.4, Firefox 128) is at https://tailwindcss.com/docs/compatibility; verified htmx/templ/Tailwind/esbuild behavior, CSP constraints and the browser matrix are in the [Web UI Engineering Conventions](../specs/web-ui-conventions.md) and [ADR 0020](../adr/0020-web-ui-engineering-conventions.md) (draft, pending review).
 
 Context7 was unavailable in this environment, so library API details must still be checked against the official sources above before coding.

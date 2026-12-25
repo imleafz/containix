@@ -16,7 +16,7 @@ Web-only: rejected because API keys would be meaningless. SPA calling JSON API: 
 
 ## Consequences
 
-Handlers stay thin; route metadata must declare permissions for both surfaces.
+Handlers stay thin; route metadata must declare permissions for both surfaces (templ layering and component contract: [Web UI Engineering Conventions](../specs/web-ui-conventions.md) and [ADR 0020](./0020-web-ui-engineering-conventions.md)).
 
 ## Sources
 

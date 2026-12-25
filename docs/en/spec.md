@@ -26,4 +26,6 @@ Authentication, sessions and API keys, the authorization chain and permission ca
 
 API versioning, response envelope, error model and codes, pagination/filtering/field selection, idempotency/concurrency/batch, htmx 4 fragment response conventions, OpenAPI 3.2.1 generation and validation gate, route registry metadata and shared page/API service boundaries are in the [API Contract, Error Model and Route Conventions](./specs/api-contract.md) (draft, pending review) and [ADR 0019](./adr/0019-api-contract-and-route-conventions.md).
 
+The Web UI engineering conventions (draft, pending review) fix page/fragment routing with no locale prefix, htmx 4 explicit inheritance/422/fragments/SSE fragment stream, templ layering and thin handlers, JS interaction islands and strict CSP, content-hashed static assets, theme/white-label injection boundaries, i18n copy and missing-key checks, accessibility and browser support matrix; see the [Web UI Engineering Conventions](./specs/web-ui-conventions.md) and [ADR 0020](./adr/0020-web-ui-engineering-conventions.md).
+
 Before v1.0.0 there is no database migration guarantee; the release docs state this explicitly.
