@@ -7,5 +7,15 @@
 - [0003 Web and API boundary](./0003-web-and-api.md)
 - [0004 Authentication and sessions](./0004-auth-and-session.md)
 - [0005 Dependency and CI policy](./0005-dependency-and-ci.md)
+- [0006 Multi-replica and high-availability topology](./0006-multi-replica-ha.md) (draft, pending review)
+- [0007 PostgreSQL leader election and database leases](./0007-postgres-leader-election.md) (draft, pending review)
+- [0008 SQLite single-process mode and fail-closed boundaries](./0008-sqlite-fail-closed.md) (draft, pending review)
+- [0009 Transactional outbox and LISTEN/NOTIFY](./0009-outbox-and-listen-notify.md) (draft, pending review)
+- [0010 SSE cursor and reconnect replay](./0010-sse-cursor-and-reconnect.md) (draft, pending review)
+- [0011 Agent ownership leases, internal forwarding and draining](./0011-agent-ownership-forwarding-drain.md) (draft, pending review)
+- [0012 Rate-limit scope and failure semantics](./0012-rate-limit-scope.md) (draft, pending review)
+- [0013 Audit hash chain and tamper-evidence anchors](./0013-audit-hash-chain.md) (draft, pending review)
+- [0014 Shared storage constraints and readiness write probe](./0014-shared-storage.md) (draft, pending review)
+- [0015 Task queue and worker lifecycle](./0015-task-queue-worker-lifecycle.md) (draft, pending review)
 
-Use [template.md](./template.md) for new records. An ADR is effective only after being listed here.
+Use [template.md](./template.md) for new records. An ADR is effective only after being listed here. Status uses "Draft (pending review)" or "Adopted (pending owner confirmation)"; records not yet reviewed must not be marked adopted.

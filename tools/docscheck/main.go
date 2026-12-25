@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-var linkPattern = regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
+var (
+	linkPattern    = regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
+	adrFilePattern = regexp.MustCompile(`^\d{4}-.*\.md$`)
+)
 
 func main() {
 	root, err := os.Getwd()
@@ -154,7 +157,7 @@ func checkADRIndex(index string, files []string, base string, problems *[]string
 	content := string(data)
 	for _, file := range files {
 		name := filepath.Base(file)
-		if !strings.HasPrefix(name, "000") || name == "README.md" || name == "template.md" {
+		if !adrFilePattern.MatchString(name) {
 			continue
 		}
 		if !strings.Contains(content, name) {

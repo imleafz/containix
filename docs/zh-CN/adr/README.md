@@ -7,5 +7,15 @@
 - [0003 Web 与 API 边界](./0003-web-and-api.md)
 - [0004 认证与会话](./0004-auth-and-session.md)
 - [0005 依赖与 CI 策略](./0005-dependency-and-ci.md)
+- [0006 多副本与高可用拓扑](./0006-multi-replica-ha.md)（草案，待评审）
+- [0007 PostgreSQL 选主与数据库租约](./0007-postgres-leader-election.md)（草案，待评审）
+- [0008 SQLite 单进程与 fail-closed 边界](./0008-sqlite-fail-closed.md)（草案，待评审）
+- [0009 事务 Outbox 与 LISTEN/NOTIFY](./0009-outbox-and-listen-notify.md)（草案，待评审）
+- [0010 SSE 游标与断线续传](./0010-sse-cursor-and-reconnect.md)（草案，待评审）
+- [0011 Agent 归属租约、内部转发与排空](./0011-agent-ownership-forwarding-drain.md)（草案，待评审）
+- [0012 限流范围与失败语义](./0012-rate-limit-scope.md)（草案，待评审）
+- [0013 审计哈希链与防篡改锚点](./0013-audit-hash-chain.md)（草案，待评审）
+- [0014 共享存储约束与就绪写探测](./0014-shared-storage.md)（草案，待评审）
+- [0015 任务队列与 worker 生命周期](./0015-task-queue-worker-lifecycle.md)（草案，待评审）
 
-新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。
+新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。状态使用“草案（待评审）”或“已采纳（待负责人确认）”；未评审通过的记录不得标注为已采纳。

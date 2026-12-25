@@ -19,4 +19,9 @@ Web pages and the API call the same service layer. HTML routes must declare auth
 
 ## State and HA
 
-Phase 1 ADRs decide multi-replica behavior. The intended defaults are: SQLite for single-process use, PostgreSQL for multi-replica, database-backed leader election, outbox events and ownership leases. SQLite modes that require cross-process primitives fail closed.
+Multi-replica behavior is decided in the [Non-Functional Capability Decision Table](./specs/non-functional-decisions.md) and ADR 0006–0015:
+
+- The default is single-process SQLite `ROLE=all`; SQLite fails closed at startup on any HA/multi-process signal (ADR 0006/0008). Multi-replica uses PostgreSQL, a shared `STORAGE_DIR` and an internal forwarding token; `api` replicas need no sticky sessions.
+- PostgreSQL leader election uses a database lease table with a monotonic fence (ADR 0007); Agent tunnels are pinned to their owner replica by node ownership leases, other replicas forward via `/internal/*`, and drain releases leases (ADR 0011); background tasks are distributed via a database task table and leases (ADR 0015).
+- Domain state and outbox rows commit in one transaction; PostgreSQL `LISTEN/NOTIFY` is only a wake-up hint with polling fallback, while SQLite uses in-process broadcast (ADR 0009). The SSE event stream resumes by monotonic cursor and sends `reset` first on truncation (ADR 0010).
+- Persistent files live in shared `STORAGE_DIR`; multi-replica requires an explicit non-default path and relies on the shared volume and `/ready` write probe (ADR 0014); rate limiting is a per-replica local token bucket (ADR 0012); audit uses per-replica hash chains + HMAC-SHA256 anchors (ADR 0013).
