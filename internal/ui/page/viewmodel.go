@@ -33,40 +33,43 @@ type SystemInput struct {
 
 // SystemViewModel 是系统页与片段共用的 ViewModel；整页与片段复用同一实例。
 type SystemViewModel struct {
-	Shell      layout.ShellProps
-	Version    string
-	Form       primitive.FormProps
-	NameField  primitive.InputProps
-	Errors     []core.FieldError
-	DemoResult string
-	Table      primitive.TableProps
-	Filter     primitive.FilterBarProps
-	Pagination primitive.PaginationProps
-	Modal      primitive.ConfirmDialogProps
-	ModalOpen  primitive.ButtonProps
-	Tabs       []primitive.TabItem
-	Accordion  []primitive.AccordionItem
+	Shell       layout.ShellProps
+	Version     string
+	Form        primitive.FormProps
+	NameField   primitive.InputProps
+	Errors      []core.FieldError
+	DemoResult  string
+	Table       primitive.TableProps
+	Filter      primitive.FilterBarProps
+	Pagination  primitive.PaginationProps
+	Modal       primitive.ConfirmDialogProps
+	ModalOpen   primitive.ButtonProps
+	Tabs        []primitive.TabItem
+	Accordion   []primitive.AccordionItem
+	ViewState   primitive.ViewState
+	SubmitLabel string
 }
 
 // BuildSystemViewModel 依据输入组装完整演示 ViewModel（纯函数、无 I/O、无授权判断）。
 func BuildSystemViewModel(in SystemInput) SystemViewModel {
 	locale := in.Shell.Locale
-	if locale == "" {
+	if norm, ok := i18n.NormalizeLocale(locale); ok {
+		locale = norm
+	} else {
 		locale = i18n.DefaultLocale
 	}
 	t := func(key string, vars ...i18n.Vars) string {
 		return i18n.TFor(locale, key, vars...)
 	}
-	fieldID := primitive.FieldID(DemoFormID, "display_name")
-	nameErr := ""
 	labels := map[string]string{"display_name": t("form.display_name")}
 	var errorViews []primitive.FieldErrorView
 	if len(in.FieldErrors) > 0 {
 		errorViews = primitive.TranslateFieldErrorsFor(locale, in.FieldErrors, labels, DemoFormID)
-		for _, f := range errorViews {
-			if f.Field == "display_name" {
-				nameErr = f.Message
-			}
+	}
+	nameErr := ""
+	for _, f := range errorViews {
+		if f.Field == "display_name" {
+			nameErr = f.Message
 		}
 	}
 	var errorsComp *primitive.FormErrorsProps
@@ -78,16 +81,19 @@ func BuildSystemViewModel(in SystemInput) SystemViewModel {
 			Fields:    errorViews,
 		}
 	}
+	formProps, nameField := demoFormParts(locale, in.Shell.CSRF, in.DisplayName, nameErr, errorsComp)
+
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 10
 	}
 	offset := max(in.Offset, 0)
+	// base 只取路径部分，避免 CurrentPath 自带查询串时 JoinQuery 拼出双 ?。
+	base := basePath(in.Shell.CurrentPath)
 	q := url.Values{}
 	q.Set("q", in.FilterQuery)
 	q.Set("limit", strconv.Itoa(limit))
 	q.Set("offset", strconv.Itoa(offset))
-	base := shellPath(in.Shell.CurrentPath)
 
 	columns := []primitive.Column{
 		{Key: "name", Label: t("table.column.name"), Sortable: true, SortHref: primitive.JoinQuery(base, withSort(q, "name"))},
@@ -131,15 +137,13 @@ func BuildSystemViewModel(in SystemInput) SystemViewModel {
 	}
 	modal := primitive.ConfirmDialogProps{
 		ID:          "demo-confirm",
-		Title:       t("dialog.confirm_title"),
-		Description: t("dialog.confirm_body"),
-		Action:      "/demo/form",
+		Title:       t("dialog.demo_title"),
+		Description: t("dialog.demo_body"),
 		CSRF:        in.Shell.CSRF,
-		SubmitLabel: t("dialog.delete"),
-		CancelLabel: t("common.cancel"),
+		CancelLabel: t("common.close"),
 	}
 	modalOpen := primitive.ButtonProps{
-		Label:      t("dialog.confirm_title"),
+		Label:      t("dialog.demo_title"),
 		Variant:    primitive.VariantSecondary,
 		DialogOpen: modal.ID,
 	}
@@ -152,24 +156,8 @@ func BuildSystemViewModel(in SystemInput) SystemViewModel {
 		Version:    in.Version,
 		Errors:     in.FieldErrors,
 		DemoResult: in.DemoResult,
-		Form: primitive.FormProps{
-			ID:     DemoFormID,
-			Action: "/demo/form",
-			CSRF:   in.Shell.CSRF,
-			Errors: errorsComp,
-		},
-		NameField: primitive.InputProps{
-			ID:           fieldID,
-			Name:         "display_name",
-			Label:        labels["display_name"],
-			Type:         "text",
-			Value:        in.DisplayName,
-			Help:         t("form.display_name_help"),
-			Error:        nameErr,
-			Required:     true,
-			Invalid:      nameErr != "",
-			Autocomplete: "nickname",
-		},
+		Form:       formProps,
+		NameField:  nameField,
 		Table: primitive.TableProps{
 			ID:            "demo-table",
 			Caption:       t("table.caption"),
@@ -194,6 +182,39 @@ func BuildSystemViewModel(in SystemInput) SystemViewModel {
 	}
 }
 
+// CleanDemoForm 返回校验成功后的干净表单状态（无错误、无 aria-invalid、无回显输入）。
+func CleanDemoForm(locale, csrf string) SystemViewModel {
+	if norm, ok := i18n.NormalizeLocale(locale); ok {
+		locale = norm
+	} else {
+		locale = i18n.DefaultLocale
+	}
+	t := func(key string) string { return i18n.TFor(locale, key) }
+	form, field := demoFormParts(locale, csrf, "", "", nil)
+	return SystemViewModel{Form: form, NameField: field, ViewState: primitive.StateReady, SubmitLabel: t("common.submit")}
+}
+
+func demoFormParts(locale, csrf, displayName, nameErr string, errorsComp *primitive.FormErrorsProps) (primitive.FormProps, primitive.InputProps) {
+	t := func(key string) string { return i18n.TFor(locale, key) }
+	return primitive.FormProps{
+		ID:     DemoFormID,
+		Action: "/demo/form",
+		CSRF:   csrf,
+		Errors: errorsComp,
+	}, primitive.InputProps{
+		ID:           primitive.FieldID(DemoFormID, "display_name"),
+		Name:         "display_name",
+		Label:        t("form.display_name"),
+		Type:         "text",
+		Value:        displayName,
+		Help:         t("form.display_name_help"),
+		Error:        nameErr,
+		Required:     true,
+		Invalid:      nameErr != "",
+		Autocomplete: "nickname",
+	}
+}
+
 func withSort(q url.Values, field string) url.Values {
 	out := make(url.Values, len(q)+1)
 	for k, vals := range q {
@@ -207,9 +228,17 @@ func withSort(q url.Values, field string) url.Values {
 	return out
 }
 
-func shellPath(raw string) string {
+// basePath 仅保留同源相对路径（去掉查询串与片段）。
+func basePath(raw string) string {
 	if raw == "" {
 		return "/"
 	}
-	return raw
+	u, err := url.Parse(raw)
+	if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" {
+		return "/"
+	}
+	if _, err := core.ValidateReturnTo(u.Path); err != nil {
+		return "/"
+	}
+	return u.Path
 }

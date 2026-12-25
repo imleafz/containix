@@ -29,6 +29,9 @@ func TestParseCatalogRejectsInvalidInput(t *testing.T) {
 		"numeric place": `{"a.b": "hello {1x}"}`,
 		"not object":    `["a"]`,
 		"trailing":      `{"a.b": "x"} {"c.d": "y"}`,
+		"unclosed":      `{"a.b": "hello {name"}`,
+		"bad braces":    `{"a.b": "hello {a-b}"}`,
+		"empty braces":  `{"a.b": "hello {}"}`,
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -41,8 +44,8 @@ func TestParseCatalogRejectsInvalidInput(t *testing.T) {
 
 func TestNormalizeAndAcceptLanguage(t *testing.T) {
 	for input, want := range map[string]string{
-		"zh-cn": "zh-CN", "ZH-HANS-CN": "zh-CN", "zh": "zh-CN",
-		"en-US": "en", "EN": "en",
+		"zh-cn": "zh-CN", "ZH-HANS-CN": "zh-CN", "zh": "zh-CN", "zh-HK": "zh-CN",
+		"en-US": "en", "EN": "en", "en-AU": "en",
 	} {
 		got, ok := NormalizeLocale(input)
 		if !ok || got != want {

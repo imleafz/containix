@@ -29,7 +29,7 @@ func TestAppShellNonceLocaleThemeAndCSRF(t *testing.T) {
 		CurrentPath: "/?q=1",
 		Brand: BrandProps{
 			SystemName: "My <Containix>", LogoURL: "/files/branding/logo.png",
-			Theme: BrandTheme{PrimaryLight: "#123456", PrimaryDark: "#abcdef", RadiusPX: 8},
+			Theme: BrandTheme{PrimaryLight: "#123456", PrimaryDark: "#abcdef", RadiusProvided: true, RadiusPX: 8},
 		},
 		NavSections: []NavSection{{ID: "s", Title: "系统", Items: []NavItem{{ID: "home", Label: "总览", Href: "/", Active: true}}}},
 		Breadcrumbs: []BreadcrumbItem{{Label: "首页", Href: "/"}, {Label: "系统"}},
@@ -73,9 +73,10 @@ func TestBrandValidationAndTokenEscaping(t *testing.T) {
 		LogoURL:       "https://evil.example/logo.png",
 		DefaultLocale: "ZH-cn",
 		Theme: BrandTheme{
-			PrimaryLight: "red; background:url(https://evil.example)",
-			PrimaryDark:  "#AABBCC",
-			RadiusPX:     999,
+			PrimaryLight:   "red; background:url(https://evil.example)",
+			PrimaryDark:    "#AABBCC",
+			RadiusProvided: true,
+			RadiusPX:       999,
 		},
 	})
 	if b.LogoURL != "" {
@@ -84,17 +85,40 @@ func TestBrandValidationAndTokenEscaping(t *testing.T) {
 	if b.DefaultLocale != "zh-CN" {
 		t.Fatalf("default locale = %q", b.DefaultLocale)
 	}
-	if b.Theme.PrimaryLight != "" || b.Theme.PrimaryDark != "#aabbcc" || b.Theme.RadiusPX != 0 {
-		t.Fatalf("brand theme not sanitized: %+v", b.Theme)
+	// 亮/暗主色必须成对：仅暗色有效时双双回退默认 token，不产生半套主题。
+	if b.Theme.PrimaryLight != "" || b.Theme.PrimaryDark != "" {
+		t.Fatalf("unpaired brand theme not rejected: %+v", b.Theme)
 	}
-	if tokens := BrandTokensCSS(b); tokens != ":root {--cx-brand-primary-dark: #aabbcc;}" {
+	if tokens := BrandTokensCSS(b); tokens != "" {
 		t.Fatalf("unexpected tokens: %q", tokens)
+	}
+	pair := BrandProps{Theme: BrandTheme{PrimaryLight: "#123456", PrimaryDark: "#ABCDEF", RadiusProvided: true, RadiusPX: 0}}
+	if tokens := BrandTokensCSS(pair); tokens != ":root {--cx-brand-primary-light: #123456; --cx-brand-primary-dark: #abcdef; --cx-radius-brand: 0px;}" {
+		t.Fatalf("explicit 0px radius / color pair tokens = %q", tokens)
 	}
 	if tokens := BrandTokensCSS(BrandProps{}); tokens != "" {
 		t.Fatalf("default brand should emit no inline style: %q", tokens)
 	}
-	if SafeBrandLogoURL("/files/branding/../secret.png") != "" || SafeBrandLogoURL("/static/app.js") != "" {
-		t.Fatal("unsafe branding logo URL accepted")
+	runeName := ValidateBrand(BrandProps{SystemName: strings.Repeat("中", 130)})
+	if len([]rune(runeName.SystemName)) != 120 {
+		t.Fatalf("rune truncation failed: %d", len([]rune(runeName.SystemName)))
+	}
+	for _, bad := range []string{
+		"/files/branding/../secret.png",
+		"/files/branding/%2e%2e/secret.png",
+		"/files/branding/%252e%252e/secret.png",
+		"/files/branding/a/b.png",
+		"/files/branding/a.b.png",
+		"/files/branding/logo.png?x=1",
+		"https://evil.example/logo.png",
+		"/static/app.js",
+	} {
+		if got := SafeBrandLogoURL(bad); got != "" {
+			t.Fatalf("unsafe branding logo URL accepted: %q -> %q", bad, got)
+		}
+	}
+	if got := SafeBrandLogoURL("/files/branding/brand-logo.png"); got != "/files/branding/brand-logo.png" {
+		t.Fatalf("valid branding logo rejected: %q", got)
 	}
 }
 

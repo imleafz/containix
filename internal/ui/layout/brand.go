@@ -36,10 +36,12 @@ func NormalizeTheme(s string) Theme {
 }
 
 // BrandTheme 是白标主题可覆盖字段（仅经服务端校验的 6 位十六进制色与 0..32 圆角）。
+// RadiusProvided 显式区分“未提供”与“显式 0px”，避免零值歧义。
 type BrandTheme struct {
-	PrimaryLight string
-	PrimaryDark  string
-	RadiusPX     int
+	PrimaryLight   string
+	PrimaryDark    string
+	RadiusProvided bool
+	RadiusPX       int
 }
 
 // LoginCopy 是白标登录文案（语言中立覆盖，空时回退文案目录）。
@@ -60,13 +62,13 @@ type BrandProps struct {
 }
 
 var (
-	hexColor = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
-	// CSP nonce 由 httpx 以 base64 标准编码生成（含 +/ 与末尾 =），
-	// 仅允许该字母表以避免拼接任意属性内容。
-	nonceAlphabet = regexp.MustCompile(`^[A-Za-z0-9+/_=-]{16,128}$`)
+	hexColor        = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	nonceAlphabet   = regexp.MustCompile(`^[A-Za-z0-9+/_=-]{16,128}$`)
+	brandLogoString = regexp.MustCompile(`^/files/branding/[A-Za-z0-9][A-Za-z0-9_-]*\.(?:png|jpg|jpeg|webp)$`)
 )
 
 // ValidateBrand 规范化白标字段，拒绝非法颜色/圆角/外链 Logo，返回安全值。
+// 主色亮暗要求成对有效：仅一侧有效时双双回退默认 token，不产生半套主题。
 func ValidateBrand(b BrandProps) BrandProps {
 	out := BrandProps{
 		SystemName:          strings.TrimSpace(b.SystemName),
@@ -76,19 +78,20 @@ func ValidateBrand(b BrandProps) BrandProps {
 	if out.SystemName == "" {
 		out.SystemName = i18n.TFor(i18n.DefaultLocale, "app.name")
 	}
-	if len(out.SystemName) > 120 {
-		out.SystemName = out.SystemName[:120]
+	if runes := []rune(out.SystemName); len(runes) > 120 {
+		out.SystemName = string(runes[:120])
 	}
 	if norm, ok := i18n.NormalizeLocale(b.DefaultLocale); ok {
 		out.DefaultLocale = norm
 	}
-	if hexColor.MatchString(b.Theme.PrimaryLight) {
+	lightOK := hexColor.MatchString(b.Theme.PrimaryLight)
+	darkOK := hexColor.MatchString(b.Theme.PrimaryDark)
+	if lightOK && darkOK {
 		out.Theme.PrimaryLight = strings.ToLower(b.Theme.PrimaryLight)
-	}
-	if hexColor.MatchString(b.Theme.PrimaryDark) {
 		out.Theme.PrimaryDark = strings.ToLower(b.Theme.PrimaryDark)
 	}
-	if b.Theme.RadiusPX >= 0 && b.Theme.RadiusPX <= 32 {
+	if b.Theme.RadiusProvided && b.Theme.RadiusPX >= 0 && b.Theme.RadiusPX <= 32 {
+		out.Theme.RadiusProvided = true
 		out.Theme.RadiusPX = b.Theme.RadiusPX
 	}
 	out.Login = LoginCopy{
@@ -101,19 +104,27 @@ func ValidateBrand(b BrandProps) BrandProps {
 
 func trimText(s string, max int) string {
 	s = strings.TrimSpace(s)
-	if len(s) > max {
-		return s[:max]
+	if runes := []rune(s); len(runes) > max {
+		return string(runes[:max])
 	}
 	return s
 }
 
-// SafeBrandLogoURL 仅允许同源 /files/branding/<name> 下的站内相对路径。
+// SafeBrandLogoURL 仅允许同源单层安全文件名 /files/branding/<name>.<ext>；
+// 拒绝百分号编码（%2e%2e / %252e / %2f 等）、点段、嵌套路径、外链与查询/片段。
 func SafeBrandLogoURL(raw string) string {
 	if raw == "" || !strings.HasPrefix(raw, ui.BrandingFilePrefix) {
 		return ""
 	}
+	if strings.ContainsAny(raw, "%?#\\") || strings.Contains(raw, "..") {
+		return ""
+	}
+	// 先按字符串白名单严格匹配，再归一化确认前缀未被绕过。
+	if !brandLogoString.MatchString(raw) {
+		return ""
+	}
 	clean, err := core.ValidateReturnTo(raw)
-	if err != nil || strings.Contains(clean, "..") || strings.Contains(clean, "?") || strings.Contains(clean, "#") {
+	if err != nil || !strings.HasPrefix(clean, ui.BrandingFilePrefix) {
 		return ""
 	}
 	return clean
@@ -123,13 +134,11 @@ func SafeBrandLogoURL(raw string) string {
 func BrandTokensCSS(b BrandProps) string {
 	b = ValidateBrand(b)
 	var lines []string
-	if b.Theme.PrimaryLight != "" {
+	if b.Theme.PrimaryLight != "" && b.Theme.PrimaryDark != "" {
 		lines = append(lines, "--cx-brand-primary-light: "+b.Theme.PrimaryLight+";")
-	}
-	if b.Theme.PrimaryDark != "" {
 		lines = append(lines, "--cx-brand-primary-dark: "+b.Theme.PrimaryDark+";")
 	}
-	if b.Theme.RadiusPX > 0 {
+	if b.Theme.RadiusProvided {
 		lines = append(lines, "--cx-radius-brand: "+strconv.Itoa(b.Theme.RadiusPX)+"px;")
 	}
 	if len(lines) == 0 {

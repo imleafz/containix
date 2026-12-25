@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,6 +22,27 @@ import (
 )
 
 // waitPredicate 轮询页面 JS 布尔条件，容忍表单提交导致的导航竞态。
+// ensureUIAssets 在直接执行 `CONTAINIX_E2E=1 go test ./e2e`（绕过 mise task）时，
+// 若未入库的过渡期静态资产缺失则本地构建一次，保证干净检出下 E2E 也可运行。
+func ensureUIAssets(t *testing.T) {
+	t.Helper()
+	missing := false
+	for _, name := range []string{"app.js", "app.css"} {
+		if _, err := os.Stat(filepath.Join("..", "internal", "ui", "static", name)); err != nil {
+			missing = true
+		}
+	}
+	if !missing {
+		return
+	}
+	cmd := exec.Command("pnpm", "-C", "web", "run", "assets")
+	cmd.Dir = ".."
+	cmd.Env = os.Environ()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build web assets (run `pnpm -C web install --frozen-lockfile` first): %v: %s", err, out)
+	}
+}
+
 func waitPredicate(ctx context.Context, expr string) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -40,6 +62,7 @@ func TestUIFlow(t *testing.T) {
 	if os.Getenv("CONTAINIX_E2E") != "1" {
 		t.Skip("set CONTAINIX_E2E=1 to run browser tests")
 	}
+	ensureUIAssets(t)
 	cfg := config.Config{Role: config.RoleAll}
 	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
@@ -202,6 +225,22 @@ func TestUIFlow(t *testing.T) {
 	}
 	if toastCount < 1 || !strings.Contains(toastText, "示例表单已保存") {
 		t.Fatalf("HX-Trigger/toast wrong: count=%d text=%q", toastCount, toastText)
+	}
+	// 成功后旧错误块与 ARIA 状态必须清除，焦点不留在旧错误汇总。
+	errorsText, err := chromedp.Run(actCtx, chromedp.TextContent(chromedp.CSS("#demo-form-errors")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stillInvalid, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`!!document.querySelector('#demo-form [aria-invalid="true"]')`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	focusedAfter, err := chromedp.Run(actCtx, chromedp.Evaluate[string](`document.activeElement?.id || ''`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(errorsText) != "" || stillInvalid || focusedAfter == "demo-form-errors" {
+		t.Fatalf("stale 422 state after success: errors=%q aria-invalid=%v focus=%q", errorsText, stillInvalid, focusedAfter)
 	}
 
 	// 原生 <dialog> 打开与 Esc 关闭。

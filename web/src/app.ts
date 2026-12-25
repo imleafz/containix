@@ -53,12 +53,23 @@ export function setupPrefForms(root: ParentNode): void {
   });
 }
 
-// htmx 4 交换 422 错误块后，将字段标为 aria-invalid 并关联 aria-describedby，聚焦错误汇总。
-export function applyValidationFocus(root: ParentNode): void {
+// htmx 4 交换 422 错误块后，将字段标为 aria-invalid 并关联 aria-describedby，聚焦错误汇总；
+// 成功替换干净表单（错误汇总为空）时清除旧 ARIA 状态并把焦点移至新结果标题。
+export function applyValidationFocus(root: ParentNode, afterSwap = false): void {
   root.querySelectorAll<HTMLElement>('[role="alert"][id$="-errors"]').forEach((summary) => {
-    if (!summary.textContent || !summary.textContent.trim()) return;
     const formId = summary.id.slice(0, -"-errors".length);
     const form = document.getElementById(formId);
+    const hasErrors = !!summary.textContent && !!summary.textContent.trim();
+    if (!hasErrors) {
+      form?.querySelectorAll<HTMLElement>('[aria-invalid="true"]').forEach((control) => {
+        control.removeAttribute("aria-invalid");
+        const described = (control.getAttribute("aria-describedby") || "")
+          .split(/\s+/).filter((id) => id && id !== summary.id);
+        if (described.length) control.setAttribute("aria-describedby", described.join(" "));
+        else control.removeAttribute("aria-describedby");
+      });
+      return;
+    }
     summary.querySelectorAll<HTMLElement>("[data-field]").forEach((item) => {
       const field = item.dataset.field;
       if (!field || !form) return;
@@ -76,6 +87,14 @@ export function applyValidationFocus(root: ParentNode): void {
     summary.focus({ preventScroll: true });
     summary.scrollIntoView({ block: "nearest" });
   });
+
+  if (afterSwap) {
+    const result = document.getElementById("demo-result");
+    const summary = document.getElementById("demo-form-errors");
+    if (result && (!summary || !summary.textContent?.trim()) && result.textContent?.trim()) {
+      result.focus({ preventScroll: true });
+    }
+  }
 }
 
 export function setupToastListener(): void {
@@ -92,14 +111,15 @@ export function setupToastListener(): void {
     region.append(node);
   });
 
-  // SSE reset/401 骨架：完整连接与脏表单提示由 #82/#151 实现。
-  document.addEventListener("containix-reset", () => window.location.reload());
+  // hx-sse 对 `event: reset` 派发名为 "reset" 的 DOM 事件（detail {data, id}）；
+  // 完整脏表单提示/401 跳转由 #82/#151 实现，骨架先整页重载以取得权威快照。
+  document.addEventListener("reset", () => window.location.reload());
 }
 
-function init(root: ParentNode): void {
+function init(root: ParentNode, afterSwap = false): void {
   setupDialogs(root);
   setupPrefForms(root);
-  applyValidationFocus(root);
+  applyValidationFocus(root, afterSwap);
 }
 
 if (document.readyState === "loading") {
@@ -109,4 +129,4 @@ if (document.readyState === "loading") {
 }
 setupToastListener();
 // htmx 4 的 htmx:after:swap 事件 detail 为 { ctx }；小助手幂等扫描整个文档。
-htmx.on("htmx:after:swap", () => init(document));
+htmx.on("htmx:after:swap", () => init(document, true));

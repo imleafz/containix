@@ -76,8 +76,8 @@ description = "Full tests with race detector (requires CGO toolchain)"
 run = "CGO_ENABLED=1 go test -race ./..."
 
 [tasks.test-e2e]
-description = "Critical browser workflows (requires Chrome)"
-run = "CONTAINIX_E2E=1 go test ./e2e -count=1"
+description = "Critical browser workflows (requires Chrome; installs web deps and builds assets first)"
+run = ["pnpm -C web install --frozen-lockfile", "mise run assets", "CONTAINIX_E2E=1 go test ./e2e -count=1"]
 
 [tasks.audit-deps]
 description = "Audit Go modules and web dependencies"

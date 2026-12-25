@@ -78,6 +78,8 @@ jobs:
           key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             go-${{ runner.os }}-
+      - name: 安装 Web 依赖并构建资源
+        run: pnpm -C web install --frozen-lockfile && mise run assets
       - name: 全量测试（race）
         run: mise run test-race
 
@@ -105,6 +107,8 @@ jobs:
           key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             go-${{ runner.os }}-
+      - name: 安装 Web 依赖并构建资源
+        run: pnpm -C web install --frozen-lockfile && mise run assets
       - name: 检查 Chrome
         shell: bash
         run: |

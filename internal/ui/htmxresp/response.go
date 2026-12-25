@@ -81,7 +81,7 @@ func Render(ctx context.Context, w http.ResponseWriter, status int, c templ.Comp
 	}
 	w.Header().Set("Content-Type", ContentTypeHTML)
 	w.Header().Set("Cache-Control", core.CacheControlNoStore)
-	w.Header().Del("HX-Trigger") // 非 2xx 绝不携带（由 SetTrigger 在成功后显式设置）
+	clearNon2xxHeaders(w, status) // 非 2xx 绝不携带 HX-Trigger/HX-Redirect/HX-Location
 	w.Header().Set("Vary", Vary(vary...))
 	w.WriteHeader(status)
 	_, err := w.Write(buf.Bytes())
@@ -113,10 +113,9 @@ func WriteValidation(ctx context.Context, w http.ResponseWriter, r *http.Request
 	if err := AssertFragmentSafe(buf.Bytes()); err != nil {
 		return err
 	}
+	clearNon2xxHeaders(w, http.StatusUnprocessableEntity)
 	w.Header().Set("Content-Type", ContentTypeHTML)
 	w.Header().Set("Cache-Control", core.CacheControlNoStore)
-	w.Header().Del("HX-Trigger")
-	w.Header().Del("HX-Redirect")
 	w.Header().Set("Vary", Vary())
 	w.WriteHeader(http.StatusUnprocessableEntity)
 	_, err := w.Write(buf.Bytes())
@@ -183,12 +182,24 @@ func WritePartials(ctx context.Context, w http.ResponseWriter, status int, main 
 	if err := AssertFragmentSafe(buf.Bytes()); err != nil {
 		return err
 	}
+	clearNon2xxHeaders(w, status)
 	w.Header().Set("Content-Type", ContentTypeHTML)
 	w.Header().Set("Cache-Control", core.CacheControlNoStore)
 	w.Header().Set("Vary", Vary())
 	w.WriteHeader(status)
 	_, err := w.Write(buf.Bytes())
 	return err
+}
+
+func clearNon2xxHeaders(w http.ResponseWriter, status int) {
+	if status < 200 || status >= 300 {
+		w.Header().Del("HX-Trigger")
+		// 401 登录跳转是唯一允许的非 2xx HX-Redirect 例外（API 契约 §6.4）。
+		if status != http.StatusUnauthorized {
+			w.Header().Del("HX-Redirect")
+		}
+		w.Header().Del("HX-Location")
+	}
 }
 
 // validTargetSelector 只接受稳定的 #id 选择器（htmx 4 partial hx-target）。

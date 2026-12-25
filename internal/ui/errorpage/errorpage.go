@@ -18,11 +18,12 @@ import (
 	"github.com/imleafz/containix/internal/ui/primitive"
 )
 
-// Options 由组合根注入 locale/主题/白标/资产与 CSRF 读取器（均不访问数据库）。
+// Options 由组合根注入 locale/主题/白标/资产、CSRF 读取器与导航构建器（均不访问数据库）。
 type Options struct {
 	LocaleResolver func(*http.Request) string
 	ThemeResolver  func(*http.Request) layout.Theme
 	CSRFResolver   func(http.ResponseWriter, *http.Request) string
+	NavBuilder     func(locale, currentPath string) []layout.NavSection
 	Brand          layout.BrandProps
 	Assets         ui.Assets
 }
@@ -68,10 +69,20 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 			Label: i18n.T(ctx, "common.retry"),
 			Href:  safeCurrentPath(r),
 		}
-		state := primitive.ErrorStateProps{
-			ID:          "error-fragment",
+		// 描述与标题相同则不重复渲染，避免 h1/p/h3 输出同一句文案。
+		description := ""
+		if message != title {
+			description = message
+		}
+		// 片段外层 error.templ 提供唯一 id="error-fragment"；内部 ErrorState 不重复同 id。
+		fragmentState := primitive.ErrorStateProps{
 			Title:       title,
-			Description: message,
+			Description: description,
+			Action:      &home,
+		}
+		// 完整页已有 <h1>{title}</h1>，ErrorState 不再重复标题。
+		pageState := primitive.ErrorStateProps{
+			Description: description,
 			Action:      &home,
 		}
 		var formErrors templ.Component
@@ -85,12 +96,18 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 		}
 
 		if htmxresp.IsPartial(r) {
-			// 422/其它 htmx 错误片段：带稳定根 id、Vary/no-store，不含 HX-Trigger/HX-Redirect。
-			comp := errorFragment(state, formErrors, retryAfter, retry)
+			// 422/其它 htmx 错误片段：带唯一稳定根 id="error-fragment"、Vary/no-store，
+			// 不含 HX-Trigger/HX-Redirect。
+			comp := errorFragment(fragmentState, formErrors, retryAfter, retry)
 			if err := htmxresp.Render(ctx, w, e.Status, comp); err != nil {
 				writeFallback(w, e.Status)
 			}
 			return
+		}
+		currentPath := safeCurrentPath(r)
+		var nav []layout.NavSection
+		if opts.NavBuilder != nil {
+			nav = opts.NavBuilder(locale, currentPath)
 		}
 		shell := layout.ShellProps{
 			Nonce:       httpx.CSPNonce(ctx),
@@ -100,13 +117,14 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 			Brand:       brand,
 			CSRF:        csrf,
 			Assets:      assets,
-			CurrentPath: safeCurrentPath(r),
+			CurrentPath: currentPath,
+			NavSections: nav,
 			Breadcrumbs: []layout.BreadcrumbItem{
 				{Label: i18n.T(ctx, "nav.home"), Href: "/"},
 				{Label: title},
 			},
 		}
-		comp := errorPage(shell, state, formErrors, retryAfter, e.RequestID, retry)
+		comp := errorPage(shell, title, pageState, formErrors, retryAfter, e.RequestID, retry)
 		if err := htmxresp.Render(ctx, w, e.Status, layout.AppShell(shell, comp)); err != nil {
 			writeFallback(w, e.Status)
 		}
@@ -142,6 +160,9 @@ func safeCurrentPath(r *http.Request) string {
 }
 
 func writeFallback(w http.ResponseWriter, status int) {
+	w.Header().Del("HX-Trigger")
+	w.Header().Del("HX-Redirect")
+	w.Header().Del("HX-Location")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, "%d\n", status)

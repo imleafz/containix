@@ -171,4 +171,23 @@ func TestSafePathRejectsUnsafeURLs(t *testing.T) {
 	if got := SafePath("/demo/form"); got != "/demo/form" {
 		t.Fatalf("SafePath valid = %q", got)
 	}
+	if got := JoinQuery("/?q=alpha", url.Values{"limit": {"10"}}); got != "/?limit=10&q=alpha" {
+		t.Fatalf("JoinQuery merged = %q", got)
+	}
+}
+
+func TestConfirmDialogDescriptionNotDuplicated(t *testing.T) {
+	out := render(t, ConfirmDialog(ConfirmDialogProps{
+		ID: "demo-confirm", Title: "Dialog", Description: "No destructive action",
+		CancelLabel: "Close",
+	}), "en")
+	if strings.Count(out, "No destructive action") != 1 {
+		t.Fatalf("dialog description duplicated: %s", out)
+	}
+	if strings.Contains(out, "<form") {
+		t.Fatal("action-less demo dialog must not render a destructive form")
+	}
+	if !strings.Contains(out, `data-dialog-close`) {
+		t.Fatal("action-less demo dialog missing close button")
+	}
 }

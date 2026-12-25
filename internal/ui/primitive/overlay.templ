@@ -45,11 +45,10 @@ type ConfirmDialogProps struct {
 }
 
 templ ConfirmDialog(p ConfirmDialogProps) {
-	@Modal(ModalProps{ID: p.ID, Title: p.Title, Description: p.Description, CloseLabel: p.CancelLabel}, confirmDescription(p.Description), confirmFooter(p))
+	@Modal(ModalProps{ID: p.ID, Title: p.Title, Description: p.Description, CloseLabel: p.CancelLabel}, emptyBody(), confirmFooter(p))
 }
 
-templ confirmDescription(text string) {
-	<p>{ text }</p>
+templ emptyBody() {
 }
 
 templ confirmFooter(p ConfirmDialogProps) {
@@ -60,6 +59,8 @@ templ confirmFooter(p ConfirmDialogProps) {
 			<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ p.CancelLabel }</button>
 			<button type="submit" class="cx-btn cx-btn-danger">{ p.SubmitLabel }</button>
 		</form>
+	} else {
+		<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ p.CancelLabel }</button>
 	}
 }
 

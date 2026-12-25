@@ -183,6 +183,29 @@ func TestWritePartialsPureAndSetTrigger2xxOnly(t *testing.T) {
 	if err := SetTrigger(rec, http.StatusOK, map[string]any{"containix-x": map[string]any{"target": "#x"}}); err == nil {
 		t.Fatal("target selector accepted")
 	}
+	// 非 2xx 的 WritePartials/Render 必须清理 HX-Trigger/HX-Redirect/HX-Location。
+	bad := httptest.NewRecorder()
+	bad.Header().Set("HX-Trigger", `{"containix-toast":{}}`)
+	bad.Header().Set("HX-Redirect", "/login")
+	bad.Header().Set("HX-Location", "/other")
+	if err := WritePartials(ctx, bad, http.StatusUnprocessableEntity, nil, []Partial{
+		{Target: "#demo-errors", Content: fixedComponent("error")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"HX-Trigger", "HX-Redirect", "HX-Location"} {
+		if bad.Header().Get(h) != "" {
+			t.Fatalf("non-2xx WritePartials kept %s", h)
+		}
+	}
+	bad2 := httptest.NewRecorder()
+	bad2.Header().Set("HX-Redirect", "/login")
+	if err := Render(ctx, bad2, http.StatusForbidden, fixedComponent("<p>denied</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if bad2.Header().Get("HX-Redirect") != "" {
+		t.Fatal("non-2xx Render kept HX-Redirect")
+	}
 	rec = httptest.NewRecorder()
 	if err := SetTrigger(rec, http.StatusOK, map[string]any{"containix-toast": map[string]any{"message": "示例表单已保存 🎉"}}); err != nil {
 		t.Fatal(err)

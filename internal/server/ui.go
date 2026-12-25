@@ -61,9 +61,25 @@ func (d uiDeps) errorRenderer() httpx.HTMLErrorRenderer {
 		LocaleResolver: d.locale,
 		ThemeResolver:  d.theme,
 		CSRFResolver:   d.csrf,
+		NavBuilder:     d.navSections,
 		Brand:          d.brand,
 		Assets:         d.assets,
 	})
+}
+
+// navSections 是首页与错误页共用的导航构建器（访问面落地后替换为其结果）。
+func (d uiDeps) navSections(locale, currentPath string) []layout.NavSection {
+	active := strings.HasPrefix(currentPath, "/") && !strings.Contains(currentPath, "?")
+	return []layout.NavSection{
+		{
+			ID:    "system",
+			Title: i18n.TFor(locale, "nav.system"),
+			Items: []layout.NavItem{
+				{ID: "page.home", Label: i18n.TFor(locale, "system.nav_overview"), Href: "/", Active: active},
+				{ID: "nav.components", Label: i18n.TFor(locale, "nav.components"), Href: "/#components"},
+			},
+		},
+	}
 }
 
 func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title string) layout.ShellProps {
@@ -76,16 +92,7 @@ func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title s
 		CSRF:        d.csrf(w, r),
 		Assets:      d.assets,
 		CurrentPath: currentRelativePath(r),
-		NavSections: []layout.NavSection{
-			{
-				ID:    "system",
-				Title: i18n.TFor(locale, "nav.system"),
-				Items: []layout.NavItem{
-					{ID: "page.home", Label: i18n.TFor(locale, "system.nav_overview"), Href: "/", Active: r.URL.Path == "/"},
-					{ID: "nav.components", Label: i18n.TFor(locale, "nav.components"), Href: "/#components"},
-				},
-			},
-		},
+		NavSections: d.navSections(locale, currentRelativePath(r)),
 		Breadcrumbs: []layout.BreadcrumbItem{
 			{Label: i18n.TFor(locale, "nav.home"), Href: "/"},
 			{Label: i18n.TFor(locale, "system.breadcrumb_current")},
@@ -275,6 +282,7 @@ func uiDemoFormHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 		err := htmxresp.WritePartials(ctx, w, http.StatusOK, nil, []htmxresp.Partial{
 			{Target: "#demo-result", Swap: "outerHTML", Content: page.DemoResultFragment(result)},
 			{Target: "#demo-last-submission", Swap: "outerHTML", Content: page.DemoLastSubmissionFragment(result)},
+			{Target: "#demo-form", Swap: "outerHTML", Content: page.DemoFormFragment(d.csrf(w, r), locale)},
 		})
 		if err != nil {
 			w.Header().Del("HX-Trigger")

@@ -19,9 +19,9 @@ templ errorFragment(state primitive.ErrorStateProps, formErrors templ.Component,
 	</div>
 }
 
-templ errorPage(shell layout.ShellProps, state primitive.ErrorStateProps, formErrors templ.Component, retryAfter, requestID string, retry primitive.ButtonProps) {
+templ errorPage(shell layout.ShellProps, pageTitle string, state primitive.ErrorStateProps, formErrors templ.Component, retryAfter, requestID string, retry primitive.ButtonProps) {
 	<section class="cx-error-page">
-		<h1>{ state.Title }</h1>
+		<h1>{ pageTitle }</h1>
 		@primitive.ErrorState(state)
 		if retryAfter != "" {
 			<p role="status">{ retryAfter }</p>

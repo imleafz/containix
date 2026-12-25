@@ -141,14 +141,26 @@ func SafePath(raw string) string {
 	return clean
 }
 
-// JoinQuery 在同源相对路径上附加已编码查询参数；非法基础路径返回空字符串。
+// JoinQuery 在同源相对路径上合并已编码查询参数（若 base 已带查询串则合并而非拼出双 ?）；
+// q 中的同名键覆盖 base 原有值；非法基础路径返回空字符串。
 func JoinQuery(base string, q url.Values) string {
 	path := SafePath(base)
 	if path == "" {
 		return ""
 	}
-	if len(q) == 0 {
-		return path
+	u, err := url.Parse(path)
+	if err != nil {
+		return ""
 	}
-	return path + "?" + q.Encode()
+	merged := make(url.Values, len(u.Query())+len(q))
+	for k, vals := range u.Query() {
+		merged[k] = append([]string(nil), vals...)
+	}
+	for k, vals := range q {
+		merged[k] = append([]string(nil), vals...)
+	}
+	if len(merged) == 0 {
+		return u.Path
+	}
+	return u.Path + "?" + merged.Encode()
 }

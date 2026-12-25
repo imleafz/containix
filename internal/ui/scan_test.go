@@ -41,6 +41,10 @@ func TestUITemplatesStaticSafety(t *testing.T) {
 		"innerHTML":               regexp.MustCompile(`\binnerHTML\b`),
 		"setAttribute(style)":     regexp.MustCompile(`setAttribute\(\s*["']style["']`),
 	}
+	// 禁止内联 <script>/<style>（外部脚本必须带 src 与 nonce；
+	// 品牌 nonce <style> 仅由 layout/brand.go 严格生成，不在 .templ 中）。
+	scriptTag := regexp.MustCompile(`(?i)<script\b[^>]*>`)
+	styleTag := regexp.MustCompile(`(?i)<\s*style\b`)
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -57,6 +61,25 @@ func TestUITemplatesStaticSafety(t *testing.T) {
 				t.Fatalf("%s: forbidden %q near %q", rel, name, excerpt(content, loc[0]))
 			}
 		}
+		// 模板不得含内联 <script>/<style>；外部脚本必须带 nonce。
+		if strings.HasSuffix(file, ".templ") {
+			if loc := styleTag.FindStringIndex(content); loc != nil {
+				t.Fatalf("%s: forbidden style tag near %q", rel, excerpt(content, loc[0]))
+			}
+			for _, tag := range scriptTag.FindAllString(content, -1) {
+				if !strings.Contains(strings.ToLower(tag), "src=") || !strings.Contains(strings.ToLower(tag), "nonce=") {
+					t.Fatalf("%s: script tag must be external with nonce: %q", rel, tag)
+				}
+			}
+		}
+	}
+	// hx-sse 的 `event: reset` 派发 DOM 事件 "reset"，小助手必须监听该名称。
+	appTS, err := os.ReadFile(filepath.Join(root, "web", "src", "app.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(appTS), `addEventListener("reset"`) {
+		t.Fatal("app.ts must listen for the hx-sse 'reset' DOM event")
 	}
 }
 

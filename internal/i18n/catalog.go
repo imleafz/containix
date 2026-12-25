@@ -58,11 +58,12 @@ func NormalizeLocale(input string) (string, bool) {
 		return "", false
 	}
 	lower := strings.ToLower(input)
-	switch lower {
-	case "en", "en-us", "en-gb":
-		return "en", true
-	case "zh-cn", "zh-hans-cn", "zh", "zh-hans":
+	// §8.1：zh* 匹配 zh-CN，en* 匹配 en。
+	switch {
+	case strings.HasPrefix(lower, "zh"):
 		return "zh-CN", true
+	case strings.HasPrefix(lower, "en"):
+		return "en", true
 	default:
 		return "", false
 	}
@@ -146,10 +147,18 @@ func ParseCatalog(data []byte) (Catalog, error) {
 		if strings.TrimSpace(value) == "" {
 			return nil, fmt.Errorf("%w: empty value for key %q", ErrCatalog, key)
 		}
+		if strings.Count(value, "{") != strings.Count(value, "}") {
+			return nil, fmt.Errorf("%w: unbalanced braces in %q", ErrCatalog, key)
+		}
 		for _, m := range placeholderPattern.FindAllStringSubmatch(value, -1) {
 			if !placeholderNamePat.MatchString(m[1]) {
 				return nil, fmt.Errorf("%w: invalid placeholder {%s} in %q", ErrCatalog, m[1], key)
 			}
+		}
+		// 拒绝非占位符形态的花括号（如 {a-b}、{}、{ x }）。
+		withoutPlaceholders := placeholderPattern.ReplaceAllString(value, "")
+		if strings.ContainsAny(withoutPlaceholders, "{}") {
+			return nil, fmt.Errorf("%w: malformed placeholder in %q", ErrCatalog, key)
 		}
 		out[key] = value
 	}
@@ -215,19 +224,20 @@ func lookup(cats map[string]Catalog, locale, defaultLocale, key string) (string,
 // TFor 按 locale → en → key 的顺序查找文案并替换占位符（纯函数，不读 context）。
 // 仍缺键时返回 key 本身（不 panic、不拼接用户数据）；上报由 T 完成。
 func TFor(locale, key string, vars ...Vars) string {
-	value, ok := lookupCatalog(locale, key)
+	return TForWithDefault(locale, "", key, vars...)
+}
+
+// TForWithDefault 按 locale → defaultLocale → en → key 回退（纯函数）。
+func TForWithDefault(locale, defaultLocale, key string, vars ...Vars) string {
+	cats, err := EmbeddedCatalogs()
+	if err != nil {
+		return key
+	}
+	value, ok := lookup(cats, locale, defaultLocale, key)
 	if !ok {
 		return key
 	}
 	return substitute(value, vars...)
-}
-
-func lookupCatalog(locale, key string) (string, bool) {
-	cats, err := EmbeddedCatalogs()
-	if err != nil {
-		return "", false
-	}
-	return lookup(cats, locale, "", key)
 }
 
 func substitute(value string, vars ...Vars) string {
@@ -262,15 +272,14 @@ func T(ctx context.Context, key string, vars ...Vars) string {
 	if err != nil {
 		return key
 	}
-	value, ok := lookup(cats, locale, defaultLocale, key)
-	if !ok {
+	if _, ok := lookup(cats, locale, defaultLocale, key); !ok {
 		reportMissing(ctx, locale, key)
 		return key
 	}
 	if !hasKey(cats, locale, key) {
 		reportMissing(ctx, locale, key)
 	}
-	return substitute(value, vars...)
+	return TForWithDefault(locale, defaultLocale, key, vars...)
 }
 
 func hasKey(cats map[string]Catalog, locale, key string) bool {

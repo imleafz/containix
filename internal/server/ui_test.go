@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -74,6 +76,10 @@ func TestUIRootPageDualRepresentationAndNonce(t *testing.T) {
 	nonce := cspNonce(rec)
 	if nonce == "" {
 		t.Fatalf("missing HTML nonce: %v", rec.Header())
+	}
+	if strings.Contains(body, `style="`) || strings.Contains(body, "hx-on") || strings.Contains(body, "<script>") ||
+		strings.Contains(body, "<style") {
+		t.Fatal("root page contains forbidden inline construct")
 	}
 	for _, want := range []string{
 		"<!doctype html>", `<html lang="en" data-theme="system">`,
@@ -208,14 +214,18 @@ func TestUIDemoForm422PartialAndPRG(t *testing.T) {
 	body = ok.Body.String()
 	if ok.Code != 200 || !strings.Contains(body, `<hx-partial hx-target="#demo-result" hx-swap="outerHTML">`) ||
 		!strings.Contains(body, `<hx-partial hx-target="#demo-last-submission" hx-swap="outerHTML">`) ||
-		!strings.Contains(body, "Hello, Alice &lt;script&gt;!") || strings.Contains(body, "<script>") {
+		!strings.Contains(body, `<hx-partial hx-target="#demo-form" hx-swap="outerHTML">`) ||
+		!strings.Contains(body, "Hello, Alice &lt;script&gt;!") ||
+		!strings.Contains(body, `id="demo-form-errors"`) ||
+		strings.Contains(body, `aria-invalid="true"`) ||
+		strings.Contains(body, "<script>") {
 		t.Fatalf("htmx partial success wrong: code=%d body=%s", ok.Code, body)
 	}
 	trigger := ok.Header().Get("HX-Trigger")
 	if !strings.Contains(trigger, `"containix-toast"`) || !strings.Contains(trigger, "Demo form saved.") {
 		t.Fatalf("HX-Trigger wrong: %q", trigger)
 	}
-	if strings.Contains(body, "<form") {
+	if !strings.HasPrefix(body, "<hx-partial ") || strings.Contains(body, "</hx-partial><form") {
 		t.Fatal("pure partial response should not include main form swap")
 	}
 
@@ -237,9 +247,21 @@ func TestUIErrorPagesAndExistingEndpoints(t *testing.T) {
 	if frag.Code != 404 || !strings.Contains(frag.Body.String(), `id="error-fragment"`) || strings.Contains(frag.Body.String(), "<!doctype") {
 		t.Fatalf("404 fragment wrong: code=%d body=%.200s", frag.Code, frag.Body.String())
 	}
-	for _, path := range []string{"/health", "/api/v1/version", "/static/app.css", "/static/app.js", "/static/placeholder.txt"} {
+	for _, path := range []string{"/health", "/api/v1/version", "/static/placeholder.txt"} {
 		if rec := do(h, http.MethodGet, path, nil); rec.Code != 200 {
 			t.Fatalf("regression on %s: %d", path, rec.Code)
+		}
+	}
+	// 过渡期 app.js/app.css 为未入库的构建产物：存在时才断言可服务，
+	// 保证干净检出下单元测试不依赖前端构建。
+	for _, name := range []string{"app.css", "app.js"} {
+		rec := do(h, http.MethodGet, "/static/"+name, nil)
+		_, statErr := os.Stat(filepath.Join("..", "ui", "static", name))
+		if statErr == nil && rec.Code != 200 {
+			t.Fatalf("built asset %s unavailable: %d", name, rec.Code)
+		}
+		if statErr != nil && rec.Code != 404 {
+			t.Fatalf("absent untracked asset %s should 404, got %d", name, rec.Code)
 		}
 	}
 	// 未注入 Store 时 /ready 按既有基线返回 503（README/#42）。

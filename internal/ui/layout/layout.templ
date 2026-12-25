@@ -20,12 +20,8 @@ templ appShellDocument(p ShellProps, children templ.Component) {
 			if style := BrandTokensStyle(p.Nonce, p.Brand); style != nil {
 				@style
 			}
-			if p.Assets.JS != "" {
-				if p.Nonce != "" {
-					<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
-				} else {
-					<script src={ p.Assets.JS } defer></script>
-				}
+			if p.Assets.JS != "" && p.Nonce != "" {
+				<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
 			}
 		</head>
 		<body
@@ -71,12 +67,8 @@ templ authShellDocument(p ShellProps, children templ.Component) {
 			if style := BrandTokensStyle(p.Nonce, p.Brand); style != nil {
 				@style
 			}
-			if p.Assets.JS != "" {
-				if p.Nonce != "" {
-					<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
-				} else {
-					<script src={ p.Assets.JS } defer></script>
-				}
+			if p.Assets.JS != "" && p.Nonce != "" {
+				<script src={ p.Assets.JS } defer nonce={ p.Nonce }></script>
 			}
 		</head>
 		<body
@@ -95,7 +87,13 @@ templ authShellDocument(p ShellProps, children templ.Component) {
 						<span class="cx-brand-name">{ p.Brand.SystemName }</span>
 					</div>
 					@children
-					<footer class="cx-auth-footer">{ p.Brand.Login.Footer }</footer>
+					<footer class="cx-auth-footer">
+						if p.Brand.Login.Footer != "" {
+							{ p.Brand.Login.Footer }
+						} else {
+							{ i18n.T(ctx, "login.footer") }
+						}
+					</footer>
 				</section>
 			</main>
 			@primitive.ToastRegion(primitive.ToastRegionProps{ID: "toast-region"})
@@ -125,7 +123,7 @@ templ topbar(p ShellProps) {
 							<li>
 								<form method="post" action={ action } class="cx-inline-form">
 									@primitive.HiddenCSRF(p.CSRF)
-									<button type="submit" class="cx-btn cx-btn-ghost">{ i18n.T(ctx, "common.back") }</button>
+									<button type="submit" class="cx-btn cx-btn-ghost">{ i18n.T(ctx, "nav.logout") }</button>
 								</form>
 							</li>
 						}

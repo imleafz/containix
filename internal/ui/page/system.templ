@@ -1,6 +1,8 @@
 package page
 
 import (
+	"context"
+
 	"github.com/imleafz/containix/internal/i18n"
 	"github.com/imleafz/containix/internal/ui/primitive"
 )
@@ -55,12 +57,12 @@ templ systemContent(vm SystemViewModel) {
 			<p class="cx-muted">{ i18n.T(ctx, "system.demo_intro") }</p>
 			@demoForm(vm)
 			if vm.DemoResult != "" {
-				<section id="demo-result" class="cx-panel" role="status" aria-live="polite">
+				<section id="demo-result" class="cx-panel" role="status" aria-live="polite" tabindex="-1">
 					<h3>{ i18n.T(ctx, "form.demo_result") }</h3>
 					<p>{ vm.DemoResult }</p>
 				</section>
 			} else {
-				<section id="demo-result" class="cx-panel" role="status" aria-live="polite"></section>
+				<section id="demo-result" class="cx-panel" role="status" aria-live="polite" tabindex="-1"></section>
 			}
 		</section>
 		@primitive.ConfirmDialog(vm.Modal)
@@ -74,8 +76,20 @@ templ demoForm(vm SystemViewModel) {
 templ demoFields(vm SystemViewModel) {
 	<div class="cx-form-grid">
 		@primitive.InputField(vm.NameField)
-		@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "common.submit"), Type: "submit", Variant: primitive.VariantPrimary})
+		@primitive.Button(primitive.ButtonProps{Label: submitLabel(ctx, vm.SubmitLabel), Type: "submit", Variant: primitive.VariantPrimary})
 	</div>
+}
+
+func submitLabel(ctx context.Context, label string) string {
+	if label != "" {
+		return label
+	}
+	return i18n.T(ctx, "common.submit")
+}
+
+// DemoFormFragment 在 422 成功提交后替换整个表单，清空错误块与 aria-invalid 状态。
+templ DemoFormFragment(csrf, locale string) {
+	@demoForm(CleanDemoForm(locale, csrf))
 }
 
 func localeKey(locale string) string {
@@ -91,7 +105,7 @@ templ accordionBody(text string) {
 
 // DemoResultFragment 是 POST /demo/form 成功时 <hx-partial> 的主结果片段。
 templ DemoResultFragment(text string) {
-	<section id="demo-result" class="cx-panel" role="status" aria-live="polite">
+	<section id="demo-result" class="cx-panel" role="status" aria-live="polite" tabindex="-1">
 		<h3>{ i18n.T(ctx, "form.demo_result") }</h3>
 		<p>{ text }</p>
 	</section>

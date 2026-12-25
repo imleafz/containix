@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -22,8 +23,11 @@ func newHandler() http.Handler {
 			LocaleResolver: func(r *http.Request) string { return "zh-CN" },
 			ThemeResolver:  func(*http.Request) layout.Theme { return layout.ThemeDark },
 			CSRFResolver:   func(http.ResponseWriter, *http.Request) string { return "csrf-x" },
-			Brand:          layout.BrandProps{SystemName: "Containix"},
-			Assets:         ui.DefaultAssets(),
+			NavBuilder: func(locale, currentPath string) []layout.NavSection {
+				return []layout.NavSection{{ID: "system", Title: "系统", Items: []layout.NavItem{{ID: "page.home", Label: "总览", Href: "/"}}}}
+			},
+			Brand:  layout.BrandProps{SystemName: "Containix"},
+			Assets: ui.DefaultAssets(),
 		}),
 	}
 	return httpx.New(opts).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,8 +72,12 @@ func TestErrorPageRendererContract(t *testing.T) {
 			}
 			if !strings.Contains(body, `<html lang="zh-CN" data-theme="dark">`) ||
 				!strings.Contains(body, "<script src=\"/static/app.js\" defer nonce=") ||
-				!strings.Contains(body, `hx-headers:inherited=`) {
-				t.Fatalf("layout/nonce missing: %.300s", body)
+				!strings.Contains(body, `hx-headers:inherited=`) ||
+				!strings.Contains(body, `class="cx-nav-link"`) {
+				t.Fatalf("layout/nonce/nav missing: %.300s", body)
+			}
+			if strings.Contains(body, "<h3>"+tc.want+"</h3>") {
+				t.Fatalf("duplicate title in error page h1/h3: %.300s", body)
 			}
 			if rec.Header().Get("HX-Trigger") != "" || rec.Header().Get("HX-Redirect") != "" {
 				t.Fatalf("non-2xx error carried HX-* headers: %v", rec.Header())
@@ -105,6 +113,20 @@ func TestErrorFragmentAnd401Redirect(t *testing.T) {
 	if rec.Code != 422 || !strings.Contains(rec.Body.String(), `id="error-errors"`) ||
 		!strings.Contains(rec.Body.String(), `<ul data-error-fields>`) || strings.Contains(rec.Body.String(), "<!doctype") {
 		t.Fatalf("422 fragment wrong: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 片段内不得有重复 id（历史缺陷：外层与 ErrorState 同用 error-fragment）。
+	var idRe = regexp.MustCompile(`\bid="([^"]+)"`)
+	seen := map[string]int{}
+	for _, m := range idRe.FindAllStringSubmatch(rec.Body.String(), -1) {
+		seen[m[1]]++
+	}
+	for id, n := range seen {
+		if n > 1 {
+			t.Fatalf("duplicate id %q (%d) in error fragment: %s", id, n, rec.Body.String())
+		}
+	}
+	if strings.Count(rec.Body.String(), `id="error-fragment"`) != 1 {
+		t.Fatalf("expected exactly one error-fragment root id: %s", rec.Body.String())
 	}
 	if rec.Header().Get("HX-Trigger") != "" || rec.Header().Get("HX-Redirect") != "" {
 		t.Fatalf("422 carried HX-* headers: %v", rec.Header())

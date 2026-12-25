@@ -19,7 +19,7 @@ func TestBuildSystemViewModelLocalizationAndStates(t *testing.T) {
 			Shell: layout.ShellProps{
 				Locale: locale, Theme: layout.ThemeLight,
 				Assets: ui.Assets{JS: "/static/app.js", CSS: "/static/app.css"},
-				CSRF:   "tok", CurrentPath: "/",
+				CSRF:   "tok", CurrentPath: "/?q=abc",
 			},
 			Version:     "0.1.0",
 			DisplayName: "a",
@@ -37,8 +37,20 @@ func TestBuildSystemViewModelLocalizationAndStates(t *testing.T) {
 		if len(vm.Table.Rows) < 2 || vm.Table.Rows[1].Cells[2].Known {
 			t.Fatal("unknown vs known 0 state mismatch")
 		}
-		var b strings.Builder
+		if vm.Filter.Action != "/" || vm.Table.Columns[0].SortHref != "/?limit=10&offset=0&q=&sort=-name" {
+			t.Fatalf("base path query leaked/doubled: filter=%q sort=%q", vm.Filter.Action, vm.Table.Columns[0].SortHref)
+		}
+		clean := CleanDemoForm(locale, "tok2")
 		ctx := i18n.WithLocale(context.Background(), locale)
+		var cleanOut strings.Builder
+		if err := DemoFormFragment("tok2", locale).Render(ctx, &cleanOut); err != nil {
+			t.Fatal(err)
+		}
+		if clean.NameField.Error != "" || clean.NameField.Invalid || clean.Form.Errors != nil ||
+			strings.Contains(cleanOut.String(), `aria-invalid="true"`) || strings.Contains(cleanOut.String(), "请修正以下错误") {
+			t.Fatal("clean demo form fragment retained error state")
+		}
+		var b strings.Builder
 		if err := SystemPage(vm).Render(ctx, &b); err != nil {
 			t.Fatal(err)
 		}
