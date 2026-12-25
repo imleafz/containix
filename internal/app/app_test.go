@@ -404,6 +404,24 @@ func TestStartWaitReleasesConfigLockWithoutFDLeak(t *testing.T) {
 		}
 		return count
 	}
+	// Linux 下按 socket inode 精确核对监听套接字已关闭，避免端口被其他进程复用时拨号断言误判。
+	openSocketInodes := func() map[string]bool {
+		out := make(map[string]bool)
+		if fdRoot != "/proc/self/fd" {
+			return out
+		}
+		entries, err := os.ReadDir(fdRoot)
+		if err != nil {
+			return out
+		}
+		for _, e := range entries {
+			target, err := os.Readlink(filepath.Join(fdRoot, e.Name()))
+			if err == nil && strings.HasPrefix(target, "socket:[") && strings.HasSuffix(target, "]") {
+				out[target] = true
+			}
+		}
+		return out
+	}
 	runCycle := func(t *testing.T, assertClosed bool) {
 		t.Helper()
 		cfg, err := config.LoadFromEnviron(vars)
@@ -423,6 +441,7 @@ func TestStartWaitReleasesConfigLockWithoutFDLeak(t *testing.T) {
 			t.Fatalf("start: %v", err)
 		}
 		addr := a.Addr()
+		socketsBefore := openSocketInodes()
 		cancel()
 		if err := a.Wait(ctx); err != nil {
 			t.Fatalf("wait: %v", err)
@@ -431,6 +450,19 @@ func TestStartWaitReleasesConfigLockWithoutFDLeak(t *testing.T) {
 			// 不手动调用 cfg.Close()：Start/Wait 路径自身必须释放 SQLite 锁与监听套接字。
 			if n := openLockFDs(); n > 0 {
 				t.Fatalf("lock fd not closed after Wait: %d", n)
+			}
+			if len(socketsBefore) > 0 {
+				socketsAfter := openSocketInodes()
+				closed := false
+				for inode := range socketsBefore {
+					if !socketsAfter[inode] {
+						closed = true
+						break
+					}
+				}
+				if !closed {
+					t.Fatalf("listener socket fd for %s still open after Wait", addr)
+				}
 			}
 			conn, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
 			if err == nil {

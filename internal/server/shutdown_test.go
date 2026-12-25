@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,6 +71,85 @@ func TestShutdownWaitsForInFlightRequest(t *testing.T) {
 	}
 	if _, err := net.DialTimeout("tcp", s.Addr(), 300*time.Millisecond); err == nil {
 		t.Fatal("listener still accepts connections after shutdown")
+	}
+}
+
+// TestImmediateShutdownClosesListener 覆盖 Start 后立即 Shutdown 的竞态：
+// http.Server.Serve 异步登记监听器，Shutdown 必须同步关闭底层 listener，
+// 不能依赖 Serve goroutine 的延迟清理。
+func TestImmediateShutdownClosesListener(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		cfg := config.Config{Role: config.RoleAll, Addr: "127.0.0.1:0", ShutdownTimeout: time.Second}
+		s, err := New(cfg, testLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		addr := s.Addr()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err = s.Shutdown(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d shutdown: %v", i, err)
+		}
+		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("iteration %d: listener %s still accepts connections immediately after Shutdown", i, addr)
+		}
+		if err := s.Wait(); err != nil {
+			t.Fatalf("iteration %d serve result: %v", i, err)
+		}
+	}
+}
+
+// TestConcurrentImmediateShutdownDifferentPorts 在并发多端口场景下验证 Start/Shutdown 无串扰或端口残留。
+func TestConcurrentImmediateShutdownDifferentPorts(t *testing.T) {
+	const workers, iterations = 8, 10
+	errCh := make(chan error, workers*iterations)
+	var wg sync.WaitGroup
+	for id := 0; id < workers; id++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				cfg := config.Config{Role: config.RoleAll, Addr: "127.0.0.1:0", ShutdownTimeout: time.Second}
+				s, err := New(cfg, testLogger())
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if err := s.Start(); err != nil {
+					errCh <- err
+					return
+				}
+				addr := s.Addr()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				err = s.Shutdown(ctx)
+				cancel()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+				if err == nil {
+					_ = conn.Close()
+					errCh <- fmt.Errorf("worker %d iter %d: listener %s still accepts connections", id, i, addr)
+					return
+				}
+				if err := s.Wait(); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(id)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }
 

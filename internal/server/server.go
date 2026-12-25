@@ -36,8 +36,11 @@ type Server struct {
 	http  *http.Server
 	errCh chan error
 
-	mu sync.Mutex
-	ln net.Listener
+	mu        sync.Mutex
+	ln        net.Listener
+	started   bool
+	lnOnce    sync.Once
+	serveDone chan struct{}
 }
 
 // New 构造按角色配置的 HTTP 服务端，不绑定端口。
@@ -53,7 +56,8 @@ func New(cfg config.Config, log *slog.Logger) (*Server, error) {
 			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
 		},
-		errCh: make(chan error, 1),
+		errCh:     make(chan error, 1),
+		serveDone: make(chan struct{}),
 	}, nil
 }
 
@@ -127,9 +131,11 @@ func (s *Server) Start() error {
 	}
 	s.mu.Lock()
 	s.ln = ln
+	s.started = true
 	s.mu.Unlock()
 
 	go func() {
+		defer close(s.serveDone)
 		err := s.http.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
@@ -156,9 +162,30 @@ func (s *Server) Done() <-chan error { return s.errCh }
 func (s *Server) Wait() error { return <-s.errCh }
 
 // Shutdown 停止受理新请求并在 ctx 上限内等待在途请求完成。
+// http.Server.Serve 异步登记监听器：若 Start 后立即 Shutdown，Serve 可能尚未
+// 调用 trackListener；因此这里在 http.Shutdown（置位 inShutdown）之后显式同步
+// 关闭底层 listener，确保 Shutdown 返回后不再接受新连接。
 // Serve 的结束信号写入带缓冲的 errCh，由 Wait 读取；此处不重复消费。
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.http.Shutdown(ctx)
+	s.mu.Lock()
+	ln, started := s.ln, s.started
+	s.mu.Unlock()
+
+	err := s.http.Shutdown(ctx)
+	if ln != nil {
+		s.lnOnce.Do(func() { _ = ln.Close() })
+	}
+	if started {
+		// 等待 Serve goroutine 退出以释放内部状态；超时场景受 ctx 约束，避免阻塞停机返回。
+		select {
+		case <-s.serveDone:
+		case <-ctx.Done():
+			if err == nil {
+				err = ctx.Err()
+			}
+		}
+	}
+	return err
 }
 
 // Run 启动服务并等待 ctx 取消后按 cfg.ShutdownTimeout 优雅停机。
