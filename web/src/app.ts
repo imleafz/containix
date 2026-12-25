@@ -3,6 +3,8 @@
 import "htmx.org";
 import "htmx.org/dist/ext/hx-sse";
 import { startIslandRuntime, stopIslandRuntime } from "./islands/runtime";
+// 供浏览器 E2E/调试动态 import 同一模块以构造隔离的运行时实例（不暴露额外全局）。
+export { createIslandRuntime } from "./islands/runtime";
 
 declare const htmx: {
   config: Record<string, unknown>;

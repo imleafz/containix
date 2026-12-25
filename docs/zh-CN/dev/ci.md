@@ -15,13 +15,13 @@
 
 | 输出 | 匹配路径 | 触发 job |
 | --- | --- | --- |
-| `go` | `cmd/`、`internal/`、`tools/`、`e2e/`、`schema/`、`deploy/`、`Dockerfile`、`go.mod`、`go.sum`、`mise.toml`、`mise.lock`、`.github/workflows/` | `go`（`web` 变更时下载复用 Web 资源，构建后上传二进制） |
+| `go` | `cmd/`、`internal/`、`tools/`、`e2e/`、`schema/`、`deploy/`、`Dockerfile`、`go.mod`、`go.sum`、`web/`、`mise.toml`、`mise.lock`、`.github/workflows/` | `go`（`web` 变更时下载复用 Web 资源，否则本地安装依赖并构建资产，构建后上传二进制） |
 | `web` | `web/`、`mise.toml`、`mise.lock`、`.github/workflows/` | `web` |
 | `e2e` | `cmd/`、`internal/`、`e2e/`、`schema/`、`web/`、`go.mod`、`go.sum`、`mise.toml`、`mise.lock`、`.github/workflows/` | `e2e` |
 | `docs` | `docs/`、`README*`、`AGENTS.md`、`tools/docscheck/` | `docs` |
 | `actions` | `.github/workflows/`、`.github/actions/`、`renovate.json`、`.github/dependabot.yml`、`mise.toml`、`mise.lock` | `actionlint` |
 
-`tools/docscheck/` 变更同时命中 `go`（`tools/`）与 `docs`，不触发 `e2e`；`mise.toml`/`mise.lock` 与 `.github/workflows/` 变更会命中 `go`、`web`、`e2e` 与 `actions`。
+`tools/docscheck/` 变更同时命中 `go`（`tools/`）与 `docs`，不触发 `e2e`；`web/` 变更同时命中 `web` 与 `go`（并触发 `e2e`），确保 Go 侧静态安全扫描/清单嵌入测试不会因仅改 Web 而跳过；`mise.toml`/`mise.lock` 与 `.github/workflows/` 变更会命中 `go`、`web`、`e2e` 与 `actions`。
 
 ## 缓存与 artifact
 

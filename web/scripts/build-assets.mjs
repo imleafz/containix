@@ -144,6 +144,104 @@ function runTailwind(stageDir) {
   return cssName;
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function acquirePublishLock(lockPath) {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeFileSync(fd, `${process.pid} ${Date.now()}\n`);
+      return fd;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 120_000) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // 锁文件在检查时被释放，直接重试。
+      }
+      if (Date.now() > deadline) throw new Error("publish lock 等待超时");
+      await sleep(25);
+    }
+  }
+}
+
+function releasePublishLock(fd, lockPath) {
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // ignore
+  }
+  try {
+    fs.rmSync(lockPath, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+// 同文件系统暂存 + 加锁备份/回滚发布：旧目录先改名为备份，新目录就位后删除备份；
+// 任一步失败恢复旧目录，保证旧 manifest 与资产字节不被破坏。
+async function publishStage(stageDir, outDir) {
+  const parentDir = path.dirname(outDir);
+  const base = path.basename(outDir);
+  fs.mkdirSync(parentDir, { recursive: true });
+  // mkdtemp 默认 0700；发布前显式设为可读目录/文件权限。
+  fs.chmodSync(stageDir, 0o755);
+  for (const entry of fs.readdirSync(stageDir)) {
+    const full = path.join(stageDir, entry);
+    if (fs.statSync(full).isFile()) fs.chmodSync(full, 0o644);
+  }
+  const lockPath = path.join(parentDir, `.${base}.publish.lock`);
+  const lockFd = await acquirePublishLock(lockPath);
+  const backupDir = path.join(parentDir, `.${base}.backup-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  let movedOld = false;
+  let published = false;
+  try {
+    if (fs.existsSync(outDir)) {
+      fs.renameSync(outDir, backupDir);
+      movedOld = true;
+    }
+    if (process.env.CONTAINIX_ASSETS_TEST_FAIL_PUBLISH === "1") {
+      throw new Error("injected publish failure");
+    }
+    try {
+      fs.renameSync(stageDir, outDir);
+      published = true;
+    } catch (err) {
+      if (movedOld && !fs.existsSync(outDir)) {
+        try {
+          fs.renameSync(backupDir, outDir);
+          movedOld = false;
+        } catch (restoreErr) {
+          throw new Error(`publish failed: ${err.message}; rollback failed: ${restoreErr.message}`);
+        }
+      }
+      throw err;
+    }
+    if (movedOld) {
+      try {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      } catch {
+        // 新目录已就位；清理备份失败不破坏本次发布。
+      }
+      movedOld = false;
+    }
+  } finally {
+    if (!published && movedOld && fs.existsSync(backupDir)) {
+      try {
+        if (!fs.existsSync(outDir)) fs.renameSync(backupDir, outDir);
+      } catch {
+        // 恢复失败保留备份供人工/下次发布处理；错误仍由上层抛出。
+      }
+    }
+    releasePublishLock(lockFd, lockPath);
+  }
+}
+
 async function buildOnce(outDir) {
   fs.mkdirSync(tmpRoot, { recursive: true });
   const stageDir = fs.mkdtempSync(path.join(tmpRoot, "assets-build-"));
@@ -237,9 +335,7 @@ async function buildOnce(outDir) {
       if (!allowed.has(actual)) throw new Error(`产物目录存在非预期文件: ${actual}`);
     }
 
-    fs.mkdirSync(path.dirname(outDir), { recursive: true });
-    fs.rmSync(outDir, { recursive: true, force: true });
-    fs.renameSync(stageDir, outDir);
+    await publishStage(stageDir, outDir);
     return manifest;
   } catch (err) {
     fs.rmSync(stageDir, { recursive: true, force: true });

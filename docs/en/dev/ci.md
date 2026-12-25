@@ -15,13 +15,13 @@ The `changes` job emits `go`, `web`, `docs`, `actions` and `e2e`; jobs whose pat
 
 | Output | Matching paths | Triggered job |
 | --- | --- | --- |
-| `go` | `cmd/`, `internal/`, `tools/`, `e2e/`, `schema/`, `deploy/`, `Dockerfile`, `go.mod`, `go.sum`, `mise.toml`, `mise.lock`, `.github/workflows/` | `go` (downloads reused web assets when `web` also changed, then uploads binaries after building) |
+| `go` | `cmd/`, `internal/`, `tools/`, `e2e/`, `schema/`, `deploy/`, `Dockerfile`, `go.mod`, `go.sum`, `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `go` (downloads reused web assets when `web` changed, otherwise installs deps and builds assets locally, then uploads binaries after building) |
 | `web` | `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `web` |
 | `e2e` | `cmd/`, `internal/`, `e2e/`, `schema/`, `web/`, `go.mod`, `go.sum`, `mise.toml`, `mise.lock`, `.github/workflows/` | `e2e` |
 | `docs` | `docs/`, `README*`, `AGENTS.md`, `tools/docscheck/` | `docs` |
 | `actions` | `.github/workflows/`, `.github/actions/`, `renovate.json`, `.github/dependabot.yml`, `mise.toml`, `mise.lock` | `actionlint` |
 
-`tools/docscheck/` changes match both `go` (via `tools/`) and `docs` but do not trigger `e2e`; `mise.toml`/`mise.lock` and `.github/workflows/` changes match `go`, `web`, `e2e` and `actions`.
+`tools/docscheck/` changes match both `go` (via `tools/`) and `docs` but do not trigger `e2e`; `web/` changes match both `web` and `go` (and trigger `e2e`), ensuring Go static security scans/manifest embedding tests are never skipped for web-only changes; `mise.toml`/`mise.lock` and `.github/workflows/` changes match `go`, `web`, `e2e` and `actions`.
 
 ## Caches and artifacts
 

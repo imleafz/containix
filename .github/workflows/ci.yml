@@ -47,7 +47,7 @@ jobs:
           actions=false
           e2e=false
 
-          if grep -Eq '^(cmd/|internal/|tools/|e2e/|schema/|deploy/|Dockerfile$|go\.(mod|sum)$|mise\.(toml|lock)$|\.github/workflows/)' <<< "$changed"; then
+          if grep -Eq '^(cmd/|internal/|tools/|e2e/|schema/|deploy/|Dockerfile$|go\.(mod|sum)$|web/|mise\.(toml|lock)$|\.github/workflows/)' <<< "$changed"; then
             go=true
           fi
           if grep -Eq '^(web/|mise\.(toml|lock)$|\.github/workflows/)' <<< "$changed"; then

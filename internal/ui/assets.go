@@ -41,8 +41,8 @@ type Asset struct {
 // 除 entry/islands/files 外保留清单规范要求的 app.js/app.css 哈希 URL 顶层键。
 type Manifest struct {
 	Version int                       `json:"version"`
-	AppJS   string                    `json:"app.js,omitempty"`
-	AppCSS  string                    `json:"app.css,omitempty"`
+	AppJS   string                    `json:"app.js"`
+	AppCSS  string                    `json:"app.css"`
 	Entry   ManifestEntry             `json:"entry"`
 	Islands map[string]string         `json:"islands"`
 	Files   map[string]ManifestDigest `json:"files"`
@@ -72,16 +72,31 @@ const (
 	// NoticesFile 是随嵌入产物保留的第三方许可声明文件名。
 	NoticesFile = "THIRD_PARTY_NOTICES.txt"
 
-	manifestVersion  = 1
-	generatedDirName = "generated"
+	manifestVersion   = 1
+	generatedDirName  = "generated"
+	maxManifestBytes  = 1 << 20
+	maxNoticesBytes   = 4 << 20
+	maxAssetFileBytes = 64 << 20
+	maxJSONNesting    = 64
 )
 
 var (
 	generatedFilePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*-[A-Za-z0-9]{8,64}\.(js|css)$`)
-	islandNamePattern    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	sha256HexPattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	integrityPattern     = regexp.MustCompile(`^sha256-[A-Za-z0-9+/]{43}=$`)
+	// closedIslandNames 是封闭清单（与 web/scripts/build-assets.mjs、运行时静态映射一致）。
+	// 新增/移除岛必须先更新规格/ADR 与此处，并同步构建脚本与测试夹具。
+	closedIslandNames = []string{"chart", "upload", "yaml-editor"}
 )
+
+func isClosedIslandName(name string) bool {
+	for _, candidate := range closedIslandNames {
+		if name == candidate {
+			return true
+		}
+	}
+	return false
+}
 
 // DefaultAssets 严格加载嵌入二进制的静态资源清单；缺失/损坏/额外文件均失败（fail-closed）。
 func DefaultAssets() (Assets, error) {
@@ -99,15 +114,41 @@ func DefaultAssets() (Assets, error) {
 // ManifestAssets 是 DefaultAssets 的显式命名别名。
 func ManifestAssets() (Assets, error) { return DefaultAssets() }
 
-// LoadAssets 从根为 static/ 的 fsys 中读取 generated/manifest.json，校验
-// 版本、文件名格式、sha256/integrity、文件存在性与目录内无多余文件（禁止 .map/源码）。
+// LoadAssets 从根为 static/ 的 fsys 中读取 generated/manifest.json，严格校验：
+// 清单字节上限与重复 JSON 键、未知字段、版本、required app.js/app.css/entry、
+// 封闭岛集合、sha256/integrity 重算、普通文件（拒绝符号链接/目录/设备）、生成目录
+// 仅包含 manifest/notices/已列文件，且必需非空 THIRD_PARTY_NOTICES.txt。
 func LoadAssets(fsys fs.FS) (Assets, error) {
 	if fsys == nil {
 		return Assets{}, errors.New("nil filesystem")
 	}
-	manifestBytes, err := fs.ReadFile(fsys, path.Join(generatedDirName, "manifest.json"))
+	entries, err := fs.ReadDir(fsys, generatedDirName)
 	if err != nil {
-		return Assets{}, fmt.Errorf("missing asset manifest: %w", err)
+		return Assets{}, fmt.Errorf("read generated dir: %w", err)
+	}
+	entryNames := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != path.Base(name) || name == "" || strings.ContainsAny(name, "/\\") {
+			return Assets{}, fmt.Errorf("unsafe entry name in generated assets: %q", name)
+		}
+		if !entry.Type().IsRegular() {
+			return Assets{}, fmt.Errorf("non-regular file in generated assets (symlink/dir/device rejected): %q", name)
+		}
+		if entryNames[name] {
+			return Assets{}, fmt.Errorf("duplicate generated entry: %q", name)
+		}
+		entryNames[name] = true
+	}
+	if !entryNames["manifest.json"] {
+		return Assets{}, errors.New("missing asset manifest")
+	}
+	manifestBytes, err := readRegularFileBounded(fsys, path.Join(generatedDirName, "manifest.json"), maxManifestBytes)
+	if err != nil {
+		return Assets{}, fmt.Errorf("invalid asset manifest: %w", err)
+	}
+	if err := detectDuplicateJSONKeys(manifestBytes); err != nil {
+		return Assets{}, fmt.Errorf("invalid asset manifest: %w", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(manifestBytes))
 	dec.DisallowUnknownFields()
@@ -121,30 +162,39 @@ func LoadAssets(fsys fs.FS) (Assets, error) {
 	if manifest.Version != manifestVersion {
 		return Assets{}, fmt.Errorf("unsupported manifest version %d", manifest.Version)
 	}
-	if len(manifest.Files) == 0 {
-		return Assets{}, errors.New("manifest has no files")
-	}
 	if !generatedFilePattern.MatchString(manifest.Entry.JS) || !strings.HasSuffix(manifest.Entry.JS, ".js") {
 		return Assets{}, fmt.Errorf("invalid entry js %q", manifest.Entry.JS)
 	}
 	if !generatedFilePattern.MatchString(manifest.Entry.CSS) || !strings.HasSuffix(manifest.Entry.CSS, ".css") {
 		return Assets{}, fmt.Errorf("invalid entry css %q", manifest.Entry.CSS)
 	}
-	if manifest.AppJS != "" && manifest.AppJS != GeneratedDir+manifest.Entry.JS {
-		return Assets{}, fmt.Errorf("app.js manifest entry mismatch: %q", manifest.AppJS)
+	if manifest.AppJS != GeneratedDir+manifest.Entry.JS {
+		return Assets{}, fmt.Errorf("missing or mismatched app.js manifest URL %q", manifest.AppJS)
 	}
-	if manifest.AppCSS != "" && manifest.AppCSS != GeneratedDir+manifest.Entry.CSS {
-		return Assets{}, fmt.Errorf("app.css manifest entry mismatch: %q", manifest.AppCSS)
+	if manifest.AppCSS != GeneratedDir+manifest.Entry.CSS {
+		return Assets{}, fmt.Errorf("missing or mismatched app.css manifest URL %q", manifest.AppCSS)
 	}
-	for name, file := range manifest.Islands {
-		if !islandNamePattern.MatchString(name) {
-			return Assets{}, fmt.Errorf("invalid island name %q", name)
+	if len(manifest.Files) == 0 {
+		return Assets{}, errors.New("manifest has no files")
+	}
+	if len(manifest.Islands) != len(closedIslandNames) {
+		return Assets{}, fmt.Errorf("manifest islands must be exactly the closed list %v, got %v", closedIslandNames, sortedKeys(manifest.Islands))
+	}
+	for _, name := range closedIslandNames {
+		file, ok := manifest.Islands[name]
+		if !ok {
+			return Assets{}, fmt.Errorf("manifest islands missing %q", name)
 		}
 		if !generatedFilePattern.MatchString(file) || !strings.HasSuffix(file, ".js") {
 			return Assets{}, fmt.Errorf("invalid island chunk %q for %s", file, name)
 		}
 		if _, ok := manifest.Files[file]; !ok {
 			return Assets{}, fmt.Errorf("island %s references unlisted file %q", name, file)
+		}
+	}
+	for name := range manifest.Islands {
+		if !isClosedIslandName(name) {
+			return Assets{}, fmt.Errorf("island %q not in closed list %v", name, closedIslandNames)
 		}
 	}
 	for file, digest := range manifest.Files {
@@ -168,7 +218,7 @@ func LoadAssets(fsys fs.FS) (Assets, error) {
 		if digest.Integrity != wantIntegrity {
 			return Assets{}, fmt.Errorf("integrity mismatch for %q", file)
 		}
-		data, err := fs.ReadFile(fsys, path.Join(generatedDirName, file))
+		data, err := readRegularFileBounded(fsys, path.Join(generatedDirName, file), maxAssetFileBytes)
 		if err != nil {
 			return Assets{}, fmt.Errorf("missing asset file %q: %w", file, err)
 		}
@@ -183,25 +233,23 @@ func LoadAssets(fsys fs.FS) (Assets, error) {
 		}
 	}
 	// 生成目录只允许清单、许可声明与被清单列出的文件（防止陈旧文件/.map/源码进入嵌入物）。
-	entries, err := fs.ReadDir(fsys, generatedDirName)
-	if err != nil {
-		return Assets{}, fmt.Errorf("read generated dir: %w", err)
-	}
 	allowed := map[string]bool{"manifest.json": true, NoticesFile: true}
 	for file := range manifest.Files {
 		allowed[file] = true
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() {
-			return Assets{}, fmt.Errorf("unexpected directory in generated assets: %q", name)
-		}
+	for name := range entryNames {
 		if !allowed[name] {
 			return Assets{}, fmt.Errorf("unexpected file in generated assets: %q", name)
 		}
 	}
-	// 许可声明文件可选存在，但若存在不得为空；构建脚本始终生成 THIRD_PARTY_NOTICES.txt。
-	if notices, err := fs.ReadFile(fsys, path.Join(generatedDirName, NoticesFile)); err == nil && len(bytes.TrimSpace(notices)) == 0 {
+	if !entryNames[NoticesFile] {
+		return Assets{}, errors.New("missing third-party notices in generated assets")
+	}
+	notices, err := readRegularFileBounded(fsys, path.Join(generatedDirName, NoticesFile), maxNoticesBytes)
+	if err != nil {
+		return Assets{}, fmt.Errorf("missing third-party notices in generated assets: %w", err)
+	}
+	if len(bytes.TrimSpace(notices)) == 0 {
 		return Assets{}, errors.New("empty third-party notices in generated assets")
 	}
 
@@ -230,6 +278,113 @@ func LoadAssets(fsys fs.FS) (Assets, error) {
 		return Assets{}, err
 	}
 	return assets, nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func readRegularFileBounded(fsys fs.FS, name string, limit int64) ([]byte, error) {
+	file, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file: %q", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file exceeds size limit: %q", name)
+	}
+	return data, nil
+}
+
+// detectDuplicateJSONKeys 在解码前用 json.Decoder token 遍历，拒绝任意对象中的重复键
+// （encoding/json 默认静默覆盖重复键）与过深嵌套。
+func detectDuplicateJSONKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := scanJSONValue(dec, 0); err != nil {
+		return err
+	}
+	if tok, err := dec.Token(); err == nil {
+		return fmt.Errorf("unexpected trailing token %v", tok)
+	} else if !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+func scanJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxJSONNesting {
+		return errors.New("json nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("object key is not a string")
+			}
+			if seen[key] {
+				return fmt.Errorf("duplicate json key %q", key)
+			}
+			seen[key] = true
+			if err := scanJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := end.(json.Delim); !ok || d != '}' {
+			return errors.New("malformed object")
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if err := scanJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := end.(json.Delim); !ok || d != ']' {
+			return errors.New("malformed array")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected delimiter %q", delim)
+	}
 }
 
 func ensureJSONEOF(dec *json.Decoder) error {
@@ -277,9 +432,17 @@ func (a Assets) Validate() error {
 	if a.CSSIntegrity != "" && !integrityPattern.MatchString(a.CSSIntegrity) {
 		return errors.New("ui: invalid css integrity")
 	}
+	if len(a.Islands) != len(closedIslandNames) {
+		return fmt.Errorf("ui: islands must be exactly the closed list %v, got %v", closedIslandNames, sortedKeys(a.Islands))
+	}
+	for _, required := range closedIslandNames {
+		if _, ok := a.Islands[required]; !ok {
+			return fmt.Errorf("ui: missing island %q", required)
+		}
+	}
 	for name, url := range a.Islands {
-		if !islandNamePattern.MatchString(name) {
-			return fmt.Errorf("ui: invalid island name %q", name)
+		if !isClosedIslandName(name) {
+			return fmt.Errorf("ui: island %q not in closed list %v", name, closedIslandNames)
 		}
 		if err := validateGeneratedURL(url, ".js"); err != nil {
 			return fmt.Errorf("ui: invalid island %q: %w", name, err)

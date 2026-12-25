@@ -1,1 +1,1 @@
-此目录中的 app.js 与 app.css 由 `mise run assets` 生成。
+内容哈希静态资源、manifest.json 与第三方许可声明由 `mise run assets` 生成到 generated/ 目录，不提交入库。

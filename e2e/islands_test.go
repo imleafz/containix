@@ -245,6 +245,8 @@ window.addEventListener('unhandledrejection', (e) => window.__pageErrors.push('u
 		return el && el.dataset.islandState === 'mounted' && el.dataset.islandReady === 'true';
 	})`)
 	waitFor(t, actCtx, `!!document.querySelector('#sample-yaml-editor .cm-editor') && document.querySelectorAll('#sample-chart svg rect.cx-chart-bar').length === 4`)
+	// 初始 YAML 示例必须保留换行（不能被模板折叠成非法单行）。
+	waitFor(t, actCtx, `document.querySelector('#sample-yaml-input')?.value === "name: demo\nimage: nginx:latest\n" && document.querySelector('#sample-yaml-editor .cm-content')?.innerText.includes('name: demo') === true`)
 
 	// 哈希入口/chunk 与无外链：仅同源 /static/generated/ 资源。
 	resources := evalValue[[]string](t, actCtx, `performance.getEntriesByType('resource').map((r) => r.name)`)
@@ -307,6 +309,45 @@ window.addEventListener('unhandledrejection', (e) => window.__pageErrors.push('u
 		t.Fatal(err)
 	}
 	waitFor(t, actCtx, `window.__chartEvents.length === 1 && window.__chartEvents[0].value === 3 && window.__chartEvents[0].index === 0`)
+	// 图表键盘可访问性：Enter/Space 激活柱条并派发同一事件。
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		const bars = document.querySelectorAll('#sample-chart rect.cx-chart-bar');
+		bars[0].focus();
+		bars[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+		bars[1].dispatchEvent(new KeyboardEvent('keydown', {key: ' ', bubbles: true}));
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `window.__chartEvents.length === 3 && window.__chartEvents[1].value === 3 && window.__chartEvents[2].value === 5 && window.__chartEvents[2].index === 1`)
+
+	// 上传骨架：文件选择与拖拽事件转发（不发请求），仅记录纯元数据。
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		window.__uploadEvents = [];
+		document.addEventListener('containix-upload-files', (e) => window.__uploadEvents.push(e.detail));
+		const dt = new DataTransfer();
+		dt.items.add(new File(['hello'], 'demo.txt', {type: 'text/plain'}));
+		const input = document.querySelector('#sample-upload-input');
+		input.files = dt.files;
+		input.dispatchEvent(new Event('change', {bubbles: true}));
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `window.__uploadEvents.length === 1 && window.__uploadEvents[0].source === 'input' && window.__uploadEvents[0].files.length === 1 && window.__uploadEvents[0].files[0].name === 'demo.txt' && window.__uploadEvents[0].files[0].size === 5`)
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		const dt = new DataTransfer();
+		dt.items.add(new File(['world!'], 'drop.txt', {type: 'text/plain'}));
+		const root = document.querySelector('#sample-upload');
+		root.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+		const hadClass = root.classList.contains('cx-upload-dragover');
+		root.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+		window.__uploadDragHadClass = hadClass && !root.classList.contains('cx-upload-dragover');
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `window.__uploadEvents.length === 2 && window.__uploadEvents[1].source === 'drop' && window.__uploadEvents[1].files[0].name === 'drop.txt' && window.__uploadEvents[1].files[0].size === 6 && window.__uploadDragHadClass === true`)
 
 	// 生命周期记录器（document 级；detached 销毁事件也在 document 派发）。
 	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
@@ -354,7 +395,7 @@ window.addEventListener('unhandledrejection', (e) => window.__pageErrors.push('u
 		t.Fatal("duplicate init produced duplicate island DOM or records")
 	}
 
-	// 错误隔离 + 非 htmx DOM 动态插入/移除 + terminal 延期。
+	// 错误隔离 + 非 htmx DOM 动态插入/移除 + terminal 延期 + 重复 scan 事件去重 + 修复重试。
 	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
 		const bad = document.createElement('div');
 		bad.id = 'bad-island';
@@ -367,21 +408,56 @@ window.addEventListener('unhandledrejection', (e) => window.__pageErrors.push('u
 		const term = document.createElement('div');
 		term.id = 'terminal-island';
 		term.dataset.island = 'terminal';
-		document.body.append(bad, good, term);
+		const unknown = document.createElement('div');
+		unknown.id = 'unknown-island';
+		unknown.dataset.island = 'unknown-island';
+		document.body.append(bad, good, term, unknown);
 		return true;
 	})()`)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, actCtx, `document.querySelector('#bad-island')?.dataset.islandState === 'error' && document.querySelector('#late-chart')?.dataset.islandState === 'mounted' && document.querySelector('#terminal-island')?.dataset.islandState === 'deferred' && window.ContainixIslands.activeCount() === 4`)
-	if got := evalValue[bool](t, actCtx, `window.__lifecycle.some((e) => e.type === 'containix-island-error' && e.id === 'bad-island' && e.reason === 'invalid_props') && window.__lifecycle.some((e) => e.type === 'containix-island-unavailable' && e.id === 'terminal-island') && document.querySelectorAll('#late-chart svg rect.cx-chart-bar').length === 2`); !got {
+	waitFor(t, actCtx, `document.querySelector('#bad-island')?.dataset.islandState === 'error' && document.querySelector('#late-chart')?.dataset.islandState === 'mounted' && document.querySelector('#terminal-island')?.dataset.islandState === 'deferred' && document.querySelector('#unknown-island')?.dataset.islandState === 'error' && window.ContainixIslands.activeCount() === 4`)
+	if got := evalValue[bool](t, actCtx, `window.__lifecycle.some((e) => e.type === 'containix-island-error' && e.id === 'bad-island' && e.reason === 'invalid_props') && window.__lifecycle.some((e) => e.type === 'containix-island-unavailable' && e.id === 'terminal-island') && window.__lifecycle.some((e) => e.type === 'containix-island-unavailable' && e.id === 'unknown-island') && document.querySelectorAll('#late-chart svg rect.cx-chart-bar').length === 2`); !got {
 		t.Fatal("error isolation/deferred terminal state wrong")
 	}
+	// 重复 scan/htmx:after:process 不得重复派发 invalid_props/未知岛/terminal deferred 事件，也不得重复更新已挂载岛。
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		for (let i = 0; i < 3; i++) {
+			window.ContainixIslands.scan();
+			document.dispatchEvent(new CustomEvent('htmx:after:process', {bubbles: true}));
+		}
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := chromedp.Do(actCtx, chromedp.Sleep(250*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if got := evalValue[bool](t, actCtx, `(() => {
+		const count = (type, id) => window.__lifecycle.filter((e) => e.type === type && e.id === id).length;
+		return count('containix-island-error', 'bad-island') === 1 &&
+			count('containix-island-unavailable', 'terminal-island') === 1 &&
+			count('containix-island-unavailable', 'unknown-island') === 1 &&
+			count('containix-island-mounted', 'late-chart') === 1 &&
+			window.ContainixIslands.activeCount() === 4;
+	})()`); !got {
+		t.Fatal("repeated scan duplicated invalid/unknown/deferred/mount events")
+	}
+	// 修正非法 props（属性变更解除已处理标记）后应可重新挂载。
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		document.querySelector('#bad-island').setAttribute('data-island-props', JSON.stringify({label: 'Fixed', values: [4, 4]}));
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `document.querySelector('#bad-island')?.dataset.islandState === 'mounted' && window.ContainixIslands.activeCount() === 5 && document.querySelectorAll('#bad-island svg rect.cx-chart-bar').length === 2`)
 	// 移除动态岛根：MutationObserver 销毁（非 powered 根主路径）。
 	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
 		window.__lateRoot = document.querySelector('#late-chart');
 		window.__lateRoot.remove();
 		document.querySelector('#bad-island').remove();
 		document.querySelector('#terminal-island').remove();
+		document.querySelector('#unknown-island').remove();
 		return true;
 	})()`)); err != nil {
 		t.Fatal(err)
@@ -428,6 +504,16 @@ window.addEventListener('unhandledrejection', (e) => window.__pageErrors.push('u
 	}
 	waitFor(t, actCtx, `document.querySelector('#demo-result [data-island]') && document.querySelector('#demo-result [data-island]') !== window.__oldResultChart && document.querySelector('#demo-result [data-island]')?.dataset.islandState === 'mounted' && window.__oldResultChart.dataset.islandState === 'destroyed' && !window.__oldResultChart.isConnected && window.__lifecycle.some((e) => e.type === 'containix-island-destroyed' && e.id === 'demo-result-chart' && e.reason === 'removed')`)
 
+	// bfcache 持久化 pagehide 不得销毁岛；pageshow 恢复时保持/重扫。
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		const before = window.ContainixIslands.activeCount();
+		window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+		window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+		return window.ContainixIslands.activeCount() === before && document.querySelector('#sample-chart')?.dataset.islandState === 'mounted';
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+
 	// 截图（仅 .tmp/）。
 	shots := filepath.Join("..", ".tmp", "screenshots")
 	if err := os.MkdirAll(shots, 0o755); err != nil {
@@ -472,6 +558,99 @@ window.addEventListener('unhandledrejection', (e) => window.__pageErrors.push('u
 		t.Fatal(err)
 	}
 	waitFor(t, actCtx, `document.querySelector('#sample-chart').dataset.islandState === 'mounted' && document.querySelector('#sample-yaml-editor').dataset.islandState === 'mounted'`)
+
+	// 隔离运行时（通过动态 import 同一入口模块取得 createIslandRuntime 测试工厂）：
+	// 1) mount 抛错时逆序执行已注册 cleanupFns；2) 加载中 props 变更新值在挂载后应用。
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		window.__islandModuleReady = false;
+		import(document.querySelector('script[type="module"][src]').src).then((mod) => {
+			window.__islandModule = mod;
+			window.__islandModuleReady = true;
+		}).catch(() => { window.__islandModuleReady = 'error'; });
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `window.__islandModuleReady === true && typeof window.__islandModule.createIslandRuntime === 'function'`)
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		window.ContainixIslands.stop();
+		window.__cleanupOrder = [];
+		const rt = window.__islandModule.createIslandRuntime((name) =>
+			name === 'test-fail'
+				? () => Promise.resolve({
+						mount(root, ctx) {
+							ctx.onCleanup(() => window.__cleanupOrder.push('first'));
+							ctx.onCleanup(() => window.__cleanupOrder.push('second'));
+							throw new Error('boom');
+						},
+					})
+				: null
+		);
+		window.__failRuntime = rt;
+		const root = document.createElement('div');
+		root.id = 'test-fail-island';
+		root.dataset.island = 'test-fail';
+		document.body.append(root);
+		rt.start();
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `document.querySelector('#test-fail-island')?.dataset.islandState === 'error' && window.__cleanupOrder.length === 2`)
+	if got := evalValue[string](t, actCtx, `window.__cleanupOrder.join(',')`); got != "second,first" {
+		t.Fatalf("mount failure cleanup order = %q, want second,first", got)
+	}
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		window.__failRuntime.stop();
+		document.querySelector('#test-fail-island')?.remove();
+		window.__slowMounts = 0;
+		window.__slowUpdates = [];
+		window.__slowInitial = null;
+		const rt = window.__islandModule.createIslandRuntime((name) =>
+			name === 'test-slow'
+				? () => new Promise((resolve) => {
+						window.__resolveSlow = () => resolve({
+							mount(root, ctx) {
+								window.__slowMounts += 1;
+								window.__slowInitial = ctx.props;
+								return { update(props) { window.__slowUpdates.push(props); } };
+							},
+						});
+					})
+				: null
+		);
+		window.__slowRuntime = rt;
+		const root = document.createElement('div');
+		root.id = 'test-slow-island';
+		root.dataset.island = 'test-slow';
+		root.setAttribute('data-island-props', JSON.stringify({v: 1}));
+		document.body.append(root);
+		rt.start();
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `document.querySelector('#test-slow-island')?.dataset.islandState === 'loading' && typeof window.__resolveSlow === 'function'`)
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		document.querySelector('#test-slow-island').setAttribute('data-island-props', JSON.stringify({v: 2}));
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := chromedp.Do(actCtx, chromedp.Sleep(150*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => { window.__resolveSlow(); return true; })()`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, actCtx, `document.querySelector('#test-slow-island')?.dataset.islandState === 'mounted' && window.__slowMounts === 1 && window.__slowUpdates.length === 1 && window.__slowUpdates[0].v === 2 && window.__slowInitial.v === 1`)
+	if _, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`(() => {
+		window.__slowRuntime.stop();
+		document.querySelector('#test-slow-island')?.remove();
+		return true;
+	})()`)); err != nil {
+		t.Fatal(err)
+	}
 
 	pageViolations := evalValue[[]map[string]any](t, actCtx, `window.__cspViolations || []`)
 	pageErrors := evalValue[[]string](t, actCtx, `window.__pageErrors || []`)

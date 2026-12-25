@@ -2,11 +2,13 @@
 // 不依赖 htmx 内部对象（仅监听 htmx 4 的标准 DOM 生命周期事件），可独立 stop/start。
 // CSP：无 eval/动态函数构造/内联脚本/内联样式；动态 import 仅使用静态映射。
 import { loadIsland } from "./index";
-import type { IslandContext, IslandHandle } from "./types";
+import type { IslandContext, IslandHandle, IslandLoader } from "./types";
 
 const ISLAND_NAME = /^[a-z][a-z0-9-]{1,40}$/;
 const EVENT_NAME = /^containix-[a-z0-9-]{1,60}$/;
 const MAX_PROPS_LENGTH = 64 * 1024;
+
+export type IslandLoaderResolver = (name: string) => IslandLoader | null;
 
 interface IslandRecord {
   name: string;
@@ -16,6 +18,7 @@ interface IslandRecord {
   mounted: boolean;
   destroyed: boolean;
   props: unknown;
+  propsDirty: boolean;
 }
 
 export interface IslandRuntime {
@@ -61,8 +64,11 @@ function collectIslands(node: Node): HTMLElement[] {
   return roots;
 }
 
-export function createIslandRuntime(): IslandRuntime {
+export function createIslandRuntime(resolveLoader: IslandLoaderResolver = loadIsland): IslandRuntime {
   const active = new Map<HTMLElement, IslandRecord>();
+  // inert 记录已处理过的不可用/失败根，重复 scan 不重复派发事件；
+  // 显式变更 data-island/data-island-props 时解除以允许重试。
+  const inert = new WeakSet<HTMLElement>();
   let running = false;
   let observer: MutationObserver | null = null;
   let runtimeAbort: AbortController | null = null;
@@ -79,11 +85,7 @@ export function createIslandRuntime(): IslandRuntime {
     }
   }
 
-  function destroyIsland(element: HTMLElement, reason: string): void {
-    const record = active.get(element);
-    if (!record) return;
-    active.delete(element);
-    record.destroyed = true;
+  function cleanupRecord(record: IslandRecord): void {
     try {
       record.handle?.destroy?.();
     } catch {
@@ -93,7 +95,7 @@ export function createIslandRuntime(): IslandRuntime {
       try {
         record.cleanupFns[i]();
       } catch {
-        // 同上，错误隔离且不回显细节。
+        // 单个清理回调失败不阻断其余逆序清理与页面。
       }
     }
     record.handle = null;
@@ -104,6 +106,14 @@ export function createIslandRuntime(): IslandRuntime {
       // AbortController.abort 同步派发 abort 事件，监听器异常在目标内已被隔离；
       // 若平台实现仍抛出则忽略以保证其他岛可继续销毁。
     }
+  }
+
+  function destroyIsland(element: HTMLElement, reason: string): void {
+    const record = active.get(element);
+    if (!record) return;
+    active.delete(element);
+    record.destroyed = true;
+    cleanupRecord(record);
     element.dataset.islandState = "destroyed";
     element.dataset.islandReady = "false";
     emitLifecycle(element, "containix-island-destroyed", { reason });
@@ -117,17 +127,18 @@ export function createIslandRuntime(): IslandRuntime {
   }
 
   function mountIsland(element: HTMLElement): void {
-    if (!running || active.has(element) || !element.isConnected) return;
-    if (element.dataset.islandReady === "true" && active.has(element)) return;
+    if (!running || active.has(element) || inert.has(element) || !element.isConnected) return;
     const name = (element.dataset.island || "").trim();
     if (!ISLAND_NAME.test(name)) {
+      inert.add(element);
       element.dataset.islandState = "error";
       element.dataset.islandReady = "false";
       emitLifecycle(element, "containix-island-error", { reason: "invalid_name" });
       return;
     }
-    const loader = loadIsland(name);
+    const loader = resolveLoader(name);
     if (!loader) {
+      inert.add(element);
       if (name === "terminal") {
         element.dataset.islandState = "deferred";
         element.dataset.islandReady = "false";
@@ -141,6 +152,7 @@ export function createIslandRuntime(): IslandRuntime {
     }
     const parsed = parseProps(element);
     if (!parsed.ok) {
+      inert.add(element);
       element.dataset.islandState = "error";
       element.dataset.islandReady = "false";
       emitLifecycle(element, "containix-island-error", { reason: "invalid_props" });
@@ -155,6 +167,7 @@ export function createIslandRuntime(): IslandRuntime {
       mounted: false,
       destroyed: false,
       props: parsed.value,
+      propsDirty: false,
     };
     active.set(element, record);
     element.dataset.islandState = "loading";
@@ -175,15 +188,22 @@ export function createIslandRuntime(): IslandRuntime {
     };
     void loader()
       .then(async (mod) => {
-        if (record.destroyed || !element.isConnected) return;
+        if (record.destroyed) return;
+        if (!element.isConnected) {
+          destroyIsland(element, "removed");
+          return;
+        }
         if (typeof mod.mount !== "function") throw new Error("missing mount export");
         const handle = await mod.mount(element, context);
-        if (record.destroyed || !element.isConnected) {
-          try {
-            handle?.destroy?.();
-          } catch {
-            // 已卸载的迟到句柄按尽力释放处理，不向页面抛错。
-          }
+        if (record.destroyed) {
+          // 加载/挂载期间已被销毁：释放迟到句柄与新增清理回调，但不得触碰可能的新记录。
+          record.handle = handle ?? null;
+          cleanupRecord(record);
+          return;
+        }
+        if (!element.isConnected) {
+          record.handle = handle ?? null;
+          destroyIsland(element, "removed");
           return;
         }
         record.handle = handle ?? null;
@@ -191,16 +211,33 @@ export function createIslandRuntime(): IslandRuntime {
         element.dataset.islandState = "mounted";
         element.dataset.islandReady = "true";
         emitLifecycle(element, "containix-island-mounted");
+        if (!record.propsDirty) return;
+        record.propsDirty = false;
+        if (record.handle?.update) {
+          try {
+            record.handle.update(record.props);
+            emitLifecycle(element, "containix-island-updated");
+          } catch {
+            inert.add(element);
+            destroyIsland(element, "update_failed");
+            element.dataset.islandState = "error";
+            element.dataset.islandReady = "false";
+            emitLifecycle(element, "containix-island-error", { reason: "update_failed" });
+          }
+        } else {
+          destroyIsland(element, "update");
+          mountIsland(element);
+        }
       })
       .catch(() => {
-        if (record.destroyed) return;
+        if (record.destroyed) {
+          cleanupRecord(record);
+          return;
+        }
         record.destroyed = true;
         active.delete(element);
-        try {
-          record.controller.abort();
-        } catch {
-          // ignore
-        }
+        cleanupRecord(record);
+        inert.add(element);
         element.dataset.islandState = "error";
         element.dataset.islandReady = "false";
         emitLifecycle(element, "containix-island-error", { reason: "mount_failed" });
@@ -210,18 +247,34 @@ export function createIslandRuntime(): IslandRuntime {
   function refresh(element: Element): void {
     if (!running) return;
     if (!(element instanceof HTMLElement) || !element.matches("[data-island]")) return;
+    inert.delete(element);
     const record = active.get(element);
     if (!record) {
       mountIsland(element);
       return;
     }
-    if (!record.mounted || record.destroyed) return;
+    if (record.destroyed) return;
     const parsed = parseProps(element);
+    if (!record.mounted) {
+      if (!parsed.ok) {
+        inert.add(element);
+        destroyIsland(element, "invalid_props");
+        element.dataset.islandState = "error";
+        element.dataset.islandReady = "false";
+        emitLifecycle(element, "containix-island-error", { reason: "invalid_props" });
+        return;
+      }
+      // 加载中收到 props 变更：记录最新值，加载完成后应用。
+      record.props = parsed.value;
+      record.propsDirty = true;
+      return;
+    }
     if (!parsed.ok) {
+      inert.add(element);
+      destroyIsland(element, "invalid_props");
       element.dataset.islandState = "error";
       element.dataset.islandReady = "false";
       emitLifecycle(element, "containix-island-error", { reason: "invalid_props" });
-      destroyIsland(element, "invalid_props");
       return;
     }
     record.props = parsed.value;
@@ -230,6 +283,7 @@ export function createIslandRuntime(): IslandRuntime {
         record.handle.update(parsed.value);
         emitLifecycle(element, "containix-island-updated");
       } catch {
+        inert.add(element);
         destroyIsland(element, "update_failed");
         element.dataset.islandState = "error";
         element.dataset.islandReady = "false";
@@ -244,12 +298,10 @@ export function createIslandRuntime(): IslandRuntime {
   function scan(root: ParentNode = document): void {
     if (!running) return;
     if (root instanceof HTMLElement && root.matches("[data-island]")) {
-      if (active.has(root) && root.dataset.islandState === "mounted") refresh(root);
-      else mountIsland(root);
+      if (!active.has(root)) mountIsland(root);
     }
     root.querySelectorAll<HTMLElement>("[data-island]").forEach((element) => {
-      if (active.get(element)?.mounted) return;
-      mountIsland(element);
+      if (!active.has(element)) mountIsland(element);
     });
   }
 
@@ -259,6 +311,7 @@ export function createIslandRuntime(): IslandRuntime {
       if (record.type === "attributes") {
         const target = record.target;
         if (!(target instanceof HTMLElement) || !target.matches("[data-island]")) continue;
+        inert.delete(target);
         if (record.attributeName === "data-island-props") {
           refresh(target);
         } else if (record.attributeName === "data-island") {
@@ -327,7 +380,21 @@ export function createIslandRuntime(): IslandRuntime {
       },
       { signal },
     );
-    window.addEventListener("pagehide", () => destroyAll("pagehide"), { signal });
+    window.addEventListener(
+      "pagehide",
+      (event) => {
+        // bfcache 持久化（event.persisted）时保留页面与岛；真正卸载才释放。
+        if (!event.persisted) destroyAll("pagehide");
+      },
+      { signal },
+    );
+    window.addEventListener(
+      "pageshow",
+      (event) => {
+        if (event.persisted) scan(document);
+      },
+      { signal },
+    );
     const runInitialScan = () => scan(document);
     if (document.readyState === "loading") {
       readyHandler = runInitialScan;

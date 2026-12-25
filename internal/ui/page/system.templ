@@ -70,9 +70,7 @@ templ systemContent(vm SystemViewModel) {
 					<h3 class="cx-island-title">{ i18n.T(ctx, "island.editor_title") }</h3>
 					<p class="cx-muted">{ i18n.T(ctx, "island.editor_desc") }</p>
 					<label for="sample-yaml-input">{ i18n.T(ctx, "island.editor_label") }</label>
-					<textarea id="sample-yaml-input" class="cx-textarea" data-editor-source rows="6" spellcheck="false">name: demo
-image: nginx:latest
-</textarea>
+					<textarea id="sample-yaml-input" class="cx-textarea" data-editor-source rows="6" spellcheck="false">{ exampleYAML() }</textarea>
 				</div>
 				<div id="sample-upload" class="cx-island cx-upload" data-island="upload" data-island-props={ uploadIslandProps(ctx) } hx-morph-skip>
 					<h3 class="cx-island-title">{ i18n.T(ctx, "island.upload_title") }</h3>

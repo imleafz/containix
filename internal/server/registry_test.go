@@ -254,7 +254,7 @@ func TestServerVersionEnvelopeAccessSurfaceDefaultsAndStaticExemption(t *testing
 		t.Fatalf("static response = %d headers=%v", rec.Code, rec.Header())
 	}
 	rec = do(h, http.MethodPost, "/static/placeholder.txt", nil)
-	if rec.Code != 405 || rec.Header().Get("Allow") != "GET" {
+	if rec.Code != 405 || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("static POST = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
 	rec = do(h, http.MethodGet, "/static/missing.txt", nil)

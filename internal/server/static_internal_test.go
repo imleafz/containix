@@ -100,7 +100,7 @@ func TestStaticHandlerETagCacheAndRejections(t *testing.T) {
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "http://example.test/static/generated/app-0123456789abcdef.js", nil)
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("POST static = %d allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
 

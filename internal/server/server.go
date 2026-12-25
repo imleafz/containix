@@ -434,7 +434,7 @@ func staticHandler(staticFS fs.FS, assets ui.Assets) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w, r)
+			httpx.WriteError(w, r, core.New(core.CodeMethodNotAllowed, core.WithAllow(http.MethodGet, http.MethodHead)), httpx.RequestID(r.Context()))
 			return
 		}
 		entry, ok := entries[r.URL.Path]

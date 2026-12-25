@@ -46,6 +46,11 @@ func uploadIslandProps(ctx context.Context) string {
 	return mustJSON(islandUploadProps{Hint: i18n.T(ctx, "island.upload_hint")})
 }
 
+// exampleYAML 通过表达式输出多行 YAML，避免 templ 字面文本折叠换行成非法单行。
+func exampleYAML() string {
+	return "name: demo\nimage: nginx:latest\n"
+}
+
 // mustJSON 仅序列化服务端静态/本地化数据；encoding/json 默认转义 HTML 敏感字符。
 func mustJSON(v any) string {
 	data, err := json.Marshal(v)
