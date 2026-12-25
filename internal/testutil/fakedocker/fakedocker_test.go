@@ -1459,6 +1459,7 @@ func TestImageDeleteTagIDForceAndPruneInUse(t *testing.T) {
 	img1 := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	img2 := "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	img3 := "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	img4 := "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 	dangling := "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 	danglingUsed := "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	s := New(
@@ -1467,6 +1468,7 @@ func TestImageDeleteTagIDForceAndPruneInUse(t *testing.T) {
 			Image{ID: img1, RepoTags: []string{"nginx:1.0", "nginx:latest"}},
 			Image{ID: img2, RepoTags: []string{"app:1", "app:2"}},
 			Image{ID: img3, RepoTags: []string{"unused:1", "unused:2"}},
+			Image{ID: img4, RepoTags: []string{"single:1"}},
 			Image{ID: dangling, Labels: map[string]string{"dangling": "yes"}},
 			Image{ID: danglingUsed, Labels: map[string]string{"dangling": "used"}},
 		),
@@ -1551,12 +1553,27 @@ func TestImageDeleteTagIDForceAndPruneInUse(t *testing.T) {
 		t.Fatalf("delete used image by ID force = %d %+v", status, items)
 	}
 
-	// 按短 ID 删除未使用镜像：移除所有 tag 并删除镜像。
+	// 按短 ID 删除多引用（2 tags）镜像：未 force 返回 409 "referenced in multiple repositories"，
+	// force 才清全部 tag 并删除镜像。
 	shortID := img3[len("sha256:"):][:12]
-	status, items, _ = del("/images/" + shortID)
+	status, _, msg = del("/images/" + shortID)
+	if status != 409 || !strings.Contains(msg, "referenced in multiple repositories") {
+		t.Fatalf("delete multi-ref image by short ID without force = %d %q", status, msg)
+	}
+	still := doRequest(t, client, http.MethodGet, srv.URL+"/images/"+img3+"/json", nil)
+	if still.StatusCode != 200 {
+		t.Fatalf("multi-ref image removed by rejected delete: %d", still.StatusCode)
+	}
+	readBody(t, still)
+	status, items, _ = del("/images/" + shortID + "?force=1")
 	if status != 200 || len(items) != 3 ||
 		items[0].Untagged != "unused:1" || items[1].Untagged != "unused:2" || items[2].Deleted != img3 {
-		t.Fatalf("delete unused image by short ID = %d %+v", status, items)
+		t.Fatalf("delete multi-ref image by short ID force = %d %+v", status, items)
+	}
+	// 单引用未使用镜像按完整 ID 无 force 可删。
+	status, items, _ = del("/images/" + img4)
+	if status != 200 || len(items) != 2 || items[0].Untagged != "single:1" || items[1].Deleted != img4 {
+		t.Fatalf("delete single-ref image by ID = %d %+v", status, items)
 	}
 	status, _, msg = del("/images/no-such-image")
 	if status != 404 || !strings.Contains(msg, "No such image") {
@@ -1749,6 +1766,76 @@ func TestEventsUntilUsesInjectedClockAndLogWaitersCleanup(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, closeResp.Body)
 	_ = closeResp.Body.Close()
+}
+
+func TestFollowAfterCloseAndCloseWakesWaiters(t *testing.T) {
+	s := New(WithAutoEvents(false), WithContainers(Container{ID: strings.Repeat("d", 64), Name: "closelogs", Running: true}))
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+
+	followCtx, cancelFollow := context.WithCancel(context.Background())
+	defer cancelFollow()
+	followReq, _ := http.NewRequestWithContext(followCtx, http.MethodGet, srv.URL+"/containers/closelogs/logs?follow=1&stdout=1&tail=0", nil)
+	followResp, err := client.Do(followReq)
+	if err != nil {
+		t.Fatalf("open follow: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		n := len(s.logWaiters)
+		s.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("follow handler did not register log waiter")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Close 关闭并清空 waiter，已存在的 follow 被唤醒并结束。
+	s.Close()
+	s.mu.Lock()
+	waitersAfterClose := len(s.logWaiters)
+	s.mu.Unlock()
+	if waitersAfterClose != 0 {
+		t.Fatalf("logWaiters not cleared by Close: %d", waitersAfterClose)
+	}
+	followDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, followResp.Body)
+		_ = followResp.Body.Close()
+		close(followDone)
+	}()
+	select {
+	case <-followDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("existing follow was not woken by Close")
+	}
+
+	// Close 后新 follow 返回 503 且不重新登记 waiter。
+	after := doRequest(t, client, http.MethodGet, srv.URL+"/containers/closelogs/logs?follow=1&stdout=1&tail=0", nil)
+	if after.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("follow after Close status = %d", after.StatusCode)
+	}
+	readBody(t, after)
+	s.mu.Lock()
+	waitersFinal := len(s.logWaiters)
+	s.mu.Unlock()
+	if waitersFinal != 0 {
+		t.Fatalf("logWaiters repopulated after Close: %d", waitersFinal)
+	}
+	// Close 后 AppendLog 失败且不重建 waiter。
+	if err := s.AppendLog("closelogs", 1, "after-close"); err == nil {
+		t.Fatal("AppendLog after Close returned nil error")
+	}
+	s.mu.Lock()
+	waitersAfterAppend := len(s.logWaiters)
+	s.mu.Unlock()
+	if waitersAfterAppend != 0 {
+		t.Fatalf("logWaiters repopulated by AppendLog after Close: %d", waitersAfterAppend)
+	}
 }
 
 func TestRequestBodyLimitAndFaultMatchReentrant(t *testing.T) {

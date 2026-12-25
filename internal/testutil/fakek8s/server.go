@@ -130,10 +130,11 @@ type objectRef struct {
 }
 
 type watchRecord struct {
-	rv     int64
-	ref    objectRef
-	typ    string
-	object map[string]any
+	rv        int64
+	ref       objectRef
+	typ       string
+	object    map[string]any
+	oldObject map[string]any // MODIFIED 前的对象快照（用于按 resourceVersion 重建选择器状态）
 }
 
 type watcher struct {
@@ -1014,7 +1015,7 @@ func reviewResourceNotFound(w http.ResponseWriter) {
 
 // ---------------- server lifecycle / watch helpers ----------------
 
-// Close 关闭活跃 watch 与被劫持连接；可重复调用。
+// Close 关闭活跃 watch、日志跟随等待与被劫持连接；可重复调用。
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
@@ -1022,6 +1023,10 @@ func (s *Server) Close() {
 		close(s.closeCh)
 		for w := range s.watchers {
 			w.stop()
+		}
+		for key, ch := range s.logWaiters {
+			close(ch)
+			delete(s.logWaiters, key)
 		}
 		for conn := range s.hijacked {
 			_ = conn.Close()

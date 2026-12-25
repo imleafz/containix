@@ -86,7 +86,17 @@ func (s *Server) ensurePodLogLocked(key string) *podLogState {
 	return state
 }
 
+// closedWaitCh 是 Close 后 logWaitLocked 返回的永久已关闭通道，不会写入 logWaiters。
+var closedWaitCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 func (s *Server) notifyLogLocked(key string) {
+	if s.closed {
+		return
+	}
 	if ch, ok := s.logWaiters[key]; ok {
 		close(ch)
 	}
@@ -94,6 +104,9 @@ func (s *Server) notifyLogLocked(key string) {
 }
 
 func (s *Server) logWaitLocked(key string) <-chan struct{} {
+	if s.closed {
+		return closedWaitCh
+	}
 	ch, ok := s.logWaiters[key]
 	if !ok {
 		ch = make(chan struct{})
@@ -149,6 +162,13 @@ func (s *Server) handlePodLog(w http.ResponseWriter, r *http.Request, namespace,
 	}
 	q := r.URL.Query()
 	s.mu.Lock()
+	follow := queryBool(q, "follow", false)
+	previous := queryBool(q, "previous", false)
+	if follow && !previous && s.closed {
+		s.mu.Unlock()
+		writeStatusError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "apiserver is shutting down")
+		return
+	}
 	_, names, ok := s.podContainersLocked(namespace, pod)
 	if !ok {
 		s.mu.Unlock()
@@ -162,9 +182,7 @@ func (s *Server) handlePodLog(w http.ResponseWriter, r *http.Request, namespace,
 		return
 	}
 	key := logKey(namespace, pod, container)
-	follow := queryBool(q, "follow", false)
 	timestamps := queryBool(q, "timestamps", false)
-	previous := queryBool(q, "previous", false)
 	tailLines := -1
 	if raw := strings.TrimSpace(q.Get("tailLines")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -279,6 +297,10 @@ func (s *Server) handlePodLog(w http.ResponseWriter, r *http.Request, namespace,
 	}
 	for {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
 		cur := s.logs[key]
 		if cur == nil {
 			s.mu.Unlock()
@@ -562,7 +584,13 @@ func (wr *wsReader) ReadMessage() (wsMessage, error) {
 			}
 			length = int64(binary.BigEndian.Uint64(ext[:]))
 		}
-		if length < 0 || length > int64(limit) {
+		if opcode >= 0x8 {
+			// RFC 6455 控制帧：必须 FIN 且负载 ≤125 字节，不套用数据消息上限；
+			// 控制帧可穿插在分片之间并保留 fragOpcode/fragPayload 状态。
+			if !fin || length > 125 {
+				return wsMessage{}, fmt.Errorf("%w: invalid control frame", errWSProtocol)
+			}
+		} else if length < 0 || length > int64(limit) {
 			return wsMessage{}, errWSMessageTooLarge
 		}
 		var mask [4]byte

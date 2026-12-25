@@ -667,7 +667,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request, rr resolve
 		return
 	}
 	s.objects[ref] = cloneMap(obj)
-	s.emitWatchLocked("ADDED", ref, obj, rv)
+	s.emitWatchLocked("ADDED", ref, nil, obj, rv)
 	writeJSON(w, http.StatusCreated, cloneMap(obj))
 }
 
@@ -798,7 +798,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request, rr resolve
 		return
 	}
 	s.objects[ref] = cloneMap(obj)
-	s.emitWatchLocked("MODIFIED", ref, obj, rv)
+	s.emitWatchLocked("MODIFIED", ref, existing, obj, rv)
 	writeJSON(w, http.StatusOK, cloneMap(obj))
 }
 
@@ -850,7 +850,7 @@ func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request, rr r
 	meta["resourceVersion"] = strconv.FormatInt(rv, 10)
 	if !dryRun {
 		s.objects[ref] = cloneMap(updated)
-		s.emitWatchLocked("MODIFIED", ref, updated, rv)
+		s.emitWatchLocked("MODIFIED", ref, existing, updated, rv)
 	}
 	writeJSON(w, http.StatusOK, cloneMap(updated))
 }
@@ -872,7 +872,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rr resolve
 	}
 	delete(s.objects, ref)
 	rv := s.nextRVLocked()
-	s.emitWatchLocked("DELETED", ref, existing, rv)
+	s.emitWatchLocked("DELETED", ref, existing, existing, rv)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -909,7 +909,7 @@ func (s *Server) handleDeleteCollection(w http.ResponseWriter, r *http.Request, 
 		for _, t := range targets {
 			delete(s.objects, t.ref)
 			rv := s.nextRVLocked()
-			s.emitWatchLocked("DELETED", t.ref, t.obj, rv)
+			s.emitWatchLocked("DELETED", t.ref, t.obj, t.obj, rv)
 		}
 	}
 	writeSuccessStatus(w)
@@ -1042,7 +1042,7 @@ func (s *Server) patchObject(w http.ResponseWriter, r *http.Request, rr resolved
 	meta["resourceVersion"] = strconv.FormatInt(rv, 10)
 	if !dryRun {
 		s.objects[ref] = cloneMap(patched)
-		s.emitWatchLocked("MODIFIED", ref, patched, rv)
+		s.emitWatchLocked("MODIFIED", ref, existing, patched, rv)
 	}
 	writeJSON(w, http.StatusOK, cloneMap(patched))
 }
@@ -1429,7 +1429,7 @@ func (s *Server) handlePutScale(w http.ResponseWriter, r *http.Request, rr resol
 	rv := s.nextRVLocked()
 	meta["resourceVersion"] = strconv.FormatInt(rv, 10)
 	s.objects[ref] = cloneMap(updated)
-	s.emitWatchLocked("MODIFIED", ref, updated, rv)
+	s.emitWatchLocked("MODIFIED", ref, existing, updated, rv)
 	writeJSON(w, http.StatusOK, scaleObject(updated))
 }
 
@@ -1462,8 +1462,21 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 		if parsed > currentRV {
 			s.mu.Unlock()
 			// 与真实 apiserver storage.NewTooLargeResourceVersionError 一致：
-			// HTTP 504 + Reason=Timeout + "Too large resource version" 可重试超时。
-			writeStatusError(w, http.StatusGatewayTimeout, "Timeout", fmt.Sprintf("Too large resource version: %d, current: %d", parsed, currentRV))
+			// HTTP 504 + Reason=Timeout + details.causes(ResourceVersionTooLarge)。
+			writeJSON(w, http.StatusGatewayTimeout, map[string]any{
+				"kind":       "Status",
+				"apiVersion": "v1",
+				"metadata":   map[string]any{},
+				"status":     "Failure",
+				"message":    fmt.Sprintf("Too large resource version: %d, current: %d", parsed, currentRV),
+				"reason":     "Timeout",
+				"details": map[string]any{
+					"causes": []map[string]any{
+						{"reason": "ResourceVersionTooLarge", "message": "Too large resource version"},
+					},
+				},
+				"code": http.StatusGatewayTimeout,
+			})
 			return
 		}
 		startRV = parsed
@@ -1498,45 +1511,84 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 		ch:            make(chan watchRecord, 256),
 		done:          make(chan struct{}),
 	}
-	if ss.label != nil || ss.field != nil {
-		// 记录当前匹配选择器的对象，供 live watch 在选择器不再匹配时合成 DELETED 事件。
-		w0.matched = map[objectRef]map[string]any{}
-		for ref, obj := range s.objects {
-			if ref.def != rr.def {
-				continue
-			}
-			if rr.def.Namespaced && rr.namespace != "" && ref.namespace != rr.namespace {
-				continue
-			}
-			if !ss.matches(obj) {
-				continue
-			}
-			w0.matched[ref] = cloneMap(obj)
+	inScope := func(ref objectRef) bool {
+		if ref.def != rr.def {
+			return false
 		}
+		if rr.def.Namespaced && rr.namespace != "" && ref.namespace != rr.namespace {
+			return false
+		}
+		return true
 	}
-	s.watchers[w0] = struct{}{}
+	selectorsEnabled := ss.label != nil || ss.field != nil
+	if selectorsEnabled {
+		w0.matched = map[objectRef]map[string]any{}
+	}
 	var replay []watchRecord
-	if !initialSnapshot && rawRV != "" {
-		for _, rec := range s.history {
-			if rec.rv <= startRV {
-				continue
+	switch {
+	case rawRV != "" && rawRV != "0":
+		// 指定 resourceVersion 回放：无选择器直接过滤历史；带选择器时先反推
+		// startRV 时刻的对象状态（以当前对象为基础倒放 startRV 之后的历史），
+		// 再按时间顺序走与 live 相同的 selectorTransitions，合成 ADDED/DELETED/MODIFIED。
+		if selectorsEnabled {
+			stateAtStart := map[objectRef]map[string]any{}
+			for ref, obj := range s.objects {
+				if inScope(ref) {
+					stateAtStart[ref] = cloneMap(obj)
+				}
 			}
-			if !w0.matches(rec) {
-				continue
+			for i := len(s.history) - 1; i >= 0; i-- {
+				rec := s.history[i]
+				if rec.rv <= startRV {
+					break
+				}
+				if !inScope(rec.ref) {
+					continue
+				}
+				switch rec.typ {
+				case "ADDED":
+					delete(stateAtStart, rec.ref)
+				case "MODIFIED":
+					if rec.oldObject != nil {
+						stateAtStart[rec.ref] = cloneMap(rec.oldObject)
+					} else {
+						delete(stateAtStart, rec.ref)
+					}
+				case "DELETED":
+					stateAtStart[rec.ref] = cloneMap(rec.object)
+				}
 			}
-			replay = append(replay, rec)
+			for ref, obj := range stateAtStart {
+				if ss.matches(obj) {
+					w0.matched[ref] = cloneMap(obj)
+				}
+			}
+			for _, rec := range s.history {
+				if rec.rv <= startRV || !inScope(rec.ref) {
+					continue
+				}
+				replay = append(replay, selectorTransitions(w0, rec)...)
+			}
+		} else {
+			for _, rec := range s.history {
+				if rec.rv > startRV && inScope(rec.ref) {
+					replay = append(replay, rec)
+				}
+			}
+		}
+	case selectorsEnabled:
+		// 从当前头开始（或 resourceVersion=0 快照）：记录当前匹配选择器的对象，
+		// 供后续 live transition（不再匹配合成 DELETED、重新匹配发 ADDED）使用。
+		for ref, obj := range s.objects {
+			if inScope(ref) && ss.matches(obj) {
+				w0.matched[ref] = cloneMap(obj)
+			}
 		}
 	}
 	var snapshot []map[string]any
 	if initialSnapshot {
 		for ref, obj := range s.objects {
-			if ref.def != rr.def {
-				continue
-			}
-			if rr.def.Namespaced && rr.namespace != "" && ref.namespace != rr.namespace {
-				continue
-			}
-			if !ss.matches(obj) {
+			if !inScope(ref) || !ss.matches(obj) {
 				continue
 			}
 			snapshot = append(snapshot, cloneMap(obj))
@@ -1545,6 +1597,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 			return objectNamespace(snapshot[i])+"/"+objectName(snapshot[i]) < objectNamespace(snapshot[j])+"/"+objectName(snapshot[j])
 		})
 	}
+	s.watchers[w0] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -1614,16 +1667,6 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 	}
 }
 
-func (w *watcher) matches(rec watchRecord) bool {
-	if rec.ref.def != w.def {
-		return false
-	}
-	if w.def.Namespaced && w.namespace != "" && rec.ref.namespace != w.namespace {
-		return false
-	}
-	return w.selectorMatches(rec.object)
-}
-
 func (w *watcher) inNamespace(ref objectRef) bool {
 	if !w.def.Namespaced {
 		return true
@@ -1659,8 +1702,49 @@ func sendToWatcher(w *watcher, rec watchRecord) {
 	}
 }
 
-func (s *Server) emitWatchLocked(typ string, ref objectRef, obj map[string]any, rv int64) {
+// selectorTransitions 用一条历史/实时记录更新 watcher 的选择器匹配状态，
+// 返回实际应发送的 watch 事件（不再匹配时合成 DELETED，重新匹配时合成 ADDED）。
+func selectorTransitions(w *watcher, rec watchRecord) []watchRecord {
+	if w.matched == nil {
+		w.matched = map[objectRef]map[string]any{}
+	}
+	switch rec.typ {
+	case "ADDED", "MODIFIED":
+		if w.selectorMatches(rec.object) {
+			_, wasMatched := w.matched[rec.ref]
+			w.matched[rec.ref] = cloneMap(rec.object)
+			if !wasMatched {
+				return []watchRecord{{rv: rec.rv, ref: rec.ref, typ: "ADDED", object: cloneMap(rec.object)}}
+			}
+			return []watchRecord{rec}
+		}
+		if prev, ok := w.matched[rec.ref]; ok {
+			delete(w.matched, rec.ref)
+			return []watchRecord{{rv: rec.rv, ref: rec.ref, typ: "DELETED", object: cloneMap(prev)}}
+		}
+		return nil
+	case "DELETED":
+		if _, ok := w.matched[rec.ref]; ok {
+			delete(w.matched, rec.ref)
+			return []watchRecord{rec}
+		}
+		if w.selectorMatches(rec.object) {
+			return []watchRecord{rec}
+		}
+		return nil
+	default:
+		if w.selectorMatches(rec.object) {
+			return []watchRecord{rec}
+		}
+		return nil
+	}
+}
+
+func (s *Server) emitWatchLocked(typ string, ref objectRef, oldObj, obj map[string]any, rv int64) {
 	rec := watchRecord{rv: rv, ref: ref, typ: typ, object: cloneMap(obj)}
+	if oldObj != nil {
+		rec.oldObject = cloneMap(oldObj)
+	}
 	s.history = append(s.history, rec)
 	for w := range s.watchers {
 		if w.def != ref.def || !w.inNamespace(ref) {
@@ -1670,36 +1754,8 @@ func (s *Server) emitWatchLocked(typ string, ref objectRef, obj map[string]any, 
 			sendToWatcher(w, rec)
 			continue
 		}
-		if w.matched == nil {
-			w.matched = map[objectRef]map[string]any{}
-		}
-		switch typ {
-		case "ADDED", "MODIFIED":
-			if w.selectorMatches(rec.object) {
-				_, wasMatched := w.matched[ref]
-				w.matched[ref] = cloneMap(rec.object)
-				if !wasMatched {
-					// 新匹配（含此前不匹配的对象重新匹配）按 K8s watch 语义发 ADDED。
-					sendToWatcher(w, watchRecord{rv: rv, ref: ref, typ: "ADDED", object: cloneValue(rec.object).(map[string]any)})
-				} else {
-					sendToWatcher(w, rec)
-				}
-			} else if prev, ok := w.matched[ref]; ok {
-				// 对象仍存在但不再匹配 label/fieldSelector：合成 DELETED（K8s watch 语义）。
-				delete(w.matched, ref)
-				sendToWatcher(w, watchRecord{rv: rv, ref: ref, typ: "DELETED", object: cloneMap(prev)})
-			}
-		case "DELETED":
-			if _, ok := w.matched[ref]; ok {
-				delete(w.matched, ref)
-				sendToWatcher(w, rec)
-			} else if w.selectorMatches(rec.object) {
-				sendToWatcher(w, rec)
-			}
-		default:
-			if w.selectorMatches(rec.object) {
-				sendToWatcher(w, rec)
-			}
+		for _, out := range selectorTransitions(w, rec) {
+			sendToWatcher(w, out)
 		}
 	}
 }

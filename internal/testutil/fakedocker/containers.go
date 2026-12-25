@@ -747,6 +747,11 @@ func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request, ref
 		writeError(w, http.StatusNotFound, "No such container: "+ref)
 		return
 	}
+	if follow && s.closed {
+		s.mu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, "daemon is shutting down")
+		return
+	}
 	tty := c.Tty
 	initial := append([]LogLine(nil), c.Logs...)
 	startIdx := len(c.Logs)
@@ -827,6 +832,10 @@ func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request, ref
 	}
 	for {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
 		cur := s.containers[containerID]
 		if cur == nil {
 			s.mu.Unlock()

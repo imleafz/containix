@@ -806,6 +806,15 @@ func TestWatchStreamFilterReplayBookmarkAndDisconnect(t *testing.T) {
 	if reason, msg, code := statusOf(t, bodyFuture); reason != "Timeout" || !strings.Contains(msg, "Too large resource version: 999999") || code != 504 {
 		t.Fatalf("future rv status = %q %q %v", reason, msg, code)
 	}
+	futureDoc := decodeMap(t, bodyFuture)
+	details, _ := futureDoc["details"].(map[string]any)
+	causes, _ := details["causes"].([]any)
+	if len(causes) != 1 {
+		t.Fatalf("future rv details.causes = %v", futureDoc["details"])
+	}
+	if cause, _ := causes[0].(map[string]any); cause["reason"] != "ResourceVersionTooLarge" || cause["message"] != "Too large resource version" {
+		t.Fatalf("future rv cause = %v", causes[0])
+	}
 	_ = cm
 }
 
@@ -916,6 +925,158 @@ func TestWatchSelectorTransitionSynthesizesDeleted(t *testing.T) {
 	if ev := next(); ev.Type != "DELETED" || metaString(ev.Object, "name") != "transition" {
 		t.Fatalf("delete event = %s %s", ev.Type, metaString(ev.Object, "name"))
 	}
+}
+
+func TestWatchSelectorReplaySynthesizesTransitions(t *testing.T) {
+	s := New()
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+
+	create := func(name string, labels map[string]any) map[string]any {
+		t.Helper()
+		resp, body := req(t, client, http.MethodPost, srv.URL+"/api/v1/namespaces/default/configmaps", jsonBody(t, map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": name, "labels": labels},
+		}))
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", name, resp.StatusCode, body)
+		}
+		return decodeMap(t, body)
+	}
+	get := func(name string) map[string]any {
+		t.Helper()
+		resp, body := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps/"+name, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("get %s = %d %s", name, resp.StatusCode, body)
+		}
+		return decodeMap(t, body)
+	}
+	put := func(name string, obj map[string]any) {
+		t.Helper()
+		resp, body := req(t, client, http.MethodPut, srv.URL+"/api/v1/namespaces/default/configmaps/"+name, jsonBody(t, obj))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("put %s = %d %s", name, resp.StatusCode, body)
+		}
+	}
+	setLabels := func(name string, labels map[string]any) {
+		t.Helper()
+		obj := get(name)
+		obj["metadata"].(map[string]any)["labels"] = labels
+		put(name, obj)
+	}
+	listRV := func() string {
+		t.Helper()
+		_, body := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps", nil)
+		return decodeMap(t, body)["metadata"].(map[string]any)["resourceVersion"].(string)
+	}
+	type watchStream struct {
+		resp   *http.Response
+		dec    *json.Decoder
+		cancel context.CancelFunc
+	}
+	openWatch := func(rv string) *watchStream {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		u := srv.URL + "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=" + url.QueryEscape(rv) + "&labelSelector=" + url.QueryEscape("app=demo")
+		r, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		resp, err := client.Do(r)
+		if err != nil {
+			cancel()
+			t.Fatalf("open watch: %v", err)
+		}
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(resp.Body)
+			cancel()
+			t.Fatalf("watch status = %d body=%s", resp.StatusCode, b)
+		}
+		return &watchStream{resp: resp, dec: json.NewDecoder(resp.Body), cancel: cancel}
+	}
+	next := func(ws *watchStream) WatchEvent {
+		t.Helper()
+		type result struct {
+			ev  WatchEvent
+			err error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			var ev WatchEvent
+			err := ws.dec.Decode(&ev)
+			ch <- result{ev, err}
+		}()
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Fatalf("decode watch event: %v", r.err)
+			}
+			return r.ev
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out reading watch event")
+			return WatchEvent{}
+		}
+	}
+
+	// 场景 1（审阅复现）：baseRV 前创建后更新为不匹配；从 baseRV 带 selector 重连
+	// 应按历史重放 [ADDED, DELETED]，而不是只过滤当前对象。
+	baseRV := listRV()
+	create("r1", map[string]any{"app": "demo"})
+	setLabels("r1", map[string]any{"app": "other"})
+	ws1 := openWatch(baseRV)
+	if err := s.WaitWatchers(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	ev := next(ws1)
+	if ev.Type != "ADDED" || metaString(ev.Object, "name") != "r1" {
+		t.Fatalf("replay event 1 = %s %s, want ADDED r1", ev.Type, metaString(ev.Object, "name"))
+	}
+	ev = next(ws1)
+	if ev.Type != "DELETED" || metaString(ev.Object, "name") != "r1" {
+		t.Fatalf("replay event 2 = %s %s, want DELETED r1", ev.Type, metaString(ev.Object, "name"))
+	}
+	ws1.cancel()
+	_ = ws1.resp.Body.Close()
+	deadline := time.Now().Add(time.Second)
+	for s.WatcherCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// 场景 2：baseRV2 时刻已有匹配 pre/gone、不匹配 off；之后：
+	// pre 仍匹配更新 -> MODIFIED；gone 变为不匹配 -> 合成 DELETED；
+	// off 变为匹配 -> 合成 ADDED；newmatch 创建 -> ADDED。
+	create("pre", map[string]any{"app": "demo"})
+	create("gone", map[string]any{"app": "demo"})
+	create("off", map[string]any{"app": "other"})
+	baseRV2 := listRV()
+	preObj := get("pre")
+	preObj["data"] = map[string]any{"v": "2"}
+	put("pre", preObj)
+	setLabels("gone", map[string]any{"app": "other"})
+	setLabels("off", map[string]any{"app": "demo"})
+	create("newmatch", map[string]any{"app": "demo"})
+
+	ws2 := openWatch(baseRV2)
+	want := []struct {
+		typ  string
+		name string
+	}{
+		{"MODIFIED", "pre"},
+		{"DELETED", "gone"},
+		{"ADDED", "off"},
+		{"ADDED", "newmatch"},
+	}
+	for i, w := range want {
+		ev := next(ws2)
+		if ev.Type != w.typ || metaString(ev.Object, "name") != w.name {
+			t.Fatalf("replay2 event %d = %s %s, want %s %s", i, ev.Type, metaString(ev.Object, "name"), w.typ, w.name)
+		}
+	}
+	// 回放后 live 流沿用正确的 matched 状态：pre 改为不匹配应合成 DELETED。
+	setLabels("pre", map[string]any{"app": "other"})
+	ev = next(ws2)
+	if ev.Type != "DELETED" || metaString(ev.Object, "name") != "pre" {
+		t.Fatalf("live after selector replay = %s %s, want DELETED pre", ev.Type, metaString(ev.Object, "name"))
+	}
+	ws2.cancel()
+	_ = ws2.resp.Body.Close()
 }
 
 // TestJSONPatchArrayAndRFC6902Semantics 覆盖 RFC 6902 数组 add 插入/追加、越界、replace/remove
@@ -1299,6 +1460,73 @@ func TestPodLogsTailFollowPreviousAndValidation(t *testing.T) {
 	}
 }
 
+func TestPodLogFollowAfterCloseAndCloseWakesWaiters(t *testing.T) {
+	pod := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"name": "closepod"},
+		"spec":     map[string]any{"containers": []any{map[string]any{"name": "app", "image": "busybox"}}},
+	}
+	s := New(WithObjects(pod))
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+	s.SetPodLog("default", "closepod", "app", "line1")
+
+	followCtx, cancelFollow := context.WithCancel(context.Background())
+	defer cancelFollow()
+	followReq, _ := http.NewRequestWithContext(followCtx, http.MethodGet, srv.URL+"/api/v1/namespaces/default/pods/closepod/log?container=app&follow=1&tailLines=0", nil)
+	followResp, err := client.Do(followReq)
+	if err != nil {
+		t.Fatalf("open follow: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		n := len(s.logWaiters)
+		s.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("follow handler did not register log waiter")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Close 清除并关闭 waiter，已存在的 follow 被唤醒并结束。
+	s.Close()
+	s.mu.Lock()
+	waitersAfterClose := len(s.logWaiters)
+	s.mu.Unlock()
+	if waitersAfterClose != 0 {
+		t.Fatalf("logWaiters not cleared by Close: %d", waitersAfterClose)
+	}
+	followDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, followResp.Body)
+		_ = followResp.Body.Close()
+		close(followDone)
+	}()
+	select {
+	case <-followDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("existing pod log follow was not woken by Close")
+	}
+
+	// Close 后新 follow 返回 503 且不重新登记 waiter。
+	resp, _ := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/pods/closepod/log?container=app&follow=1", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("follow after Close status = %d", resp.StatusCode)
+	}
+	// Close 后写入日志（notifyLogLocked）也不得重新创建 waiter 映射。
+	s.SetPodLog("default", "closepod", "app", "after-close")
+	s.mu.Lock()
+	waitersFinal := len(s.logWaiters)
+	s.mu.Unlock()
+	if waitersFinal != 0 {
+		t.Fatalf("logWaiters repopulated after Close: %d", waitersFinal)
+	}
+}
+
 // ---------------- WebSocket helpers for exec -------------------------------
 
 func writeClientWSFrame(t *testing.T, conn net.Conn, fin bool, opcode byte, payload []byte) {
@@ -1585,6 +1813,22 @@ func TestPodExecWebSocketFragmentsControlAndLimits(t *testing.T) {
 		t.Fatalf("single frame overflow reply = op=%d payload=%v err=%v", op, payload, err)
 	}
 	_ = conn5.Close()
+
+	// 控制帧上限独立于数据消息 max：20 字节 ping（> maxMessage 16）仍应得到 pong；
+	// 126 字节控制帧违反 RFC 6455 ≤125 约束 -> 1002。
+	conn6, br6, _ := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+	pingPayload := []byte(strings.Repeat("p", 20))
+	writeClientWSFrame(t, conn6, true, 0x9, pingPayload)
+	op, payload, err = readServerWSFrame(t, br6)
+	if err != nil || op != 0xA || string(payload) != string(pingPayload) {
+		t.Fatalf("oversized-data-limit ping reply = op=%d payload=%q err=%v", op, payload, err)
+	}
+	writeClientWSFrame(t, conn6, true, 0x9, []byte(strings.Repeat("q", 126)))
+	op, payload, err = readServerWSFrame(t, br6)
+	if err != nil || op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1002 {
+		t.Fatalf("control frame >125 reply = op=%d payload=%v err=%v", op, payload, err)
+	}
+	_ = conn6.Close()
 }
 
 func TestKubeconfigHelpersAndTLS(t *testing.T) {

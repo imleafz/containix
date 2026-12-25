@@ -766,7 +766,17 @@ func (s *Server) AppendLog(ref string, stream int, text string) error {
 	return nil
 }
 
+// closedWaitCh 是 Close 后 logWaitLocked 返回的永久已关闭通道，不会写入 logWaiters。
+var closedWaitCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 func (s *Server) notifyLogLocked(id string) {
+	if s.closed {
+		return
+	}
 	if ch, ok := s.logWaiters[id]; ok {
 		close(ch)
 	}
@@ -782,6 +792,9 @@ func (s *Server) dropLogWaiterLocked(id string) {
 }
 
 func (s *Server) logWaitLocked(id string) <-chan struct{} {
+	if s.closed {
+		return closedWaitCh
+	}
 	ch, ok := s.logWaiters[id]
 	if !ok {
 		ch = make(chan struct{})

@@ -387,11 +387,13 @@ func (s *Server) firstContainerUsingImageLocked(imageID string) *Container {
 	return nil
 }
 
-// handleImageDelete 遵循 Docker 语义：
-//   - 按 tag 删除：仅移除该 tag；仍有其它 tag 时保留镜像且只返回该 Untagged；
-//     最后一个 tag 被移除时才删除镜像并返回 Untagged + Deleted（被容器占用且未 force 时 409 且不改动）；
-//   - 按镜像 ID（或唯一前缀）删除：移除全部 tag 并删除镜像（返回各 Untagged + Deleted）；
-//     被容器占用且未 force 时 409；force 时允许删除镜像。
+// handleImageDelete 删除镜像：
+//   - 按 tag 删除：仅移除该 tag 并只报该 Untagged；仍有其它 tag 时保留镜像；
+//     最后一个 tag 被移除时才删除镜像并追加 Deleted（被容器占用且未 force 时 409 且不改动）；
+//   - 按镜像 ID/短 ID 删除：未 force 时若引用数（RepoTags+RepoDigests）>1 返回 409
+//     "referenced in multiple repositories"，被容器占用返回 409 "being used by container"；
+//     仅单引用且未被容器使用时删除全部 tag/digest 与镜像；force 时忽略上述两项检查并清空全部引用后删除
+//     （简化：不阻止/标记仍引用该镜像的容器，运行中容器继续保留原 ImageID）。
 func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request, ref string) {
 	force := queryBool(r, "force", false)
 	type imageDeleteItem struct {
@@ -434,13 +436,24 @@ func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request, ref s
 		writeError(w, http.StatusNotFound, "No such image: "+ref)
 		return
 	}
-	if c := s.firstContainerUsingImageLocked(img.ID); c != nil && !force {
-		writeError(w, http.StatusConflict, fmt.Sprintf("conflict: unable to delete %s (must be forced) - image is being used by container %s", compactID(img.ID), compactID(c.ID)))
-		return
+	if !force {
+		// 与 Moby 语义一致：按 ID/短 ID 删除多引用（tag/digest 合计 >1）镜像
+		// 未 force 时返回 409；仅单引用且未被容器使用时可直接删除。
+		if refs := len(img.RepoTags) + len(img.RepoDigests); refs > 1 {
+			writeError(w, http.StatusConflict, fmt.Sprintf("conflict: unable to delete %s (must be forced) - image is referenced in multiple repositories", compactID(img.ID)))
+			return
+		}
+		if c := s.firstContainerUsingImageLocked(img.ID); c != nil {
+			writeError(w, http.StatusConflict, fmt.Sprintf("conflict: unable to delete %s (must be forced) - image is being used by container %s", compactID(img.ID), compactID(c.ID)))
+			return
+		}
 	}
-	items := make([]imageDeleteItem, 0, len(img.RepoTags)+1)
+	items := make([]imageDeleteItem, 0, len(img.RepoTags)+len(img.RepoDigests)+1)
 	for _, tag := range img.RepoTags {
 		items = append(items, imageDeleteItem{Untagged: tag})
+	}
+	for _, digest := range img.RepoDigests {
+		items = append(items, imageDeleteItem{Untagged: digest})
 	}
 	items = append(items, imageDeleteItem{Deleted: img.ID})
 	delete(s.images, img.ID)
