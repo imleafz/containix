@@ -130,13 +130,52 @@ func ValidateReturnTo(decoded string) (string, error) {
 	if hasForbiddenPathChars(decoded) {
 		return "", fmt.Errorf("%w: control character in return_to", ErrUnsafePath)
 	}
-	lower := strings.ToLower(decoded)
-	for _, seq := range []string{"%2f", "%5c", "%00", "%0a", "%0d"} {
-		if strings.Contains(lower, seq) {
-			return "", fmt.Errorf("%w: double-encoded delimiter in return_to", ErrUnsafePath)
-		}
+	if hasUnsafePercentEscape(decoded) {
+		return "", fmt.Errorf("%w: encoded control character or delimiter in return_to", ErrUnsafePath)
 	}
 	return decoded, nil
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// hasUnsafePercentEscape 逐轮检查 %xx 序列（大小写不敏感）：
+// 拒绝解码字节 <0x20、0x7f、'/' 与 '\'，并最多三轮 PathUnescape 以阻断
+// %2509 / %252F 等双重编码绕过；字面 '+' 与不合法百分号字面量保持不变。
+func hasUnsafePercentEscape(input string) bool {
+	cur := input
+	for pass := 0; pass < 3; pass++ {
+		for i := 0; i+2 < len(cur); i++ {
+			if cur[i] != '%' {
+				continue
+			}
+			hi, ok1 := hexNibble(cur[i+1])
+			lo, ok2 := hexNibble(cur[i+2])
+			if !ok1 || !ok2 {
+				continue
+			}
+			b := hi<<4 | lo
+			if b < 0x20 || b == 0x7f || b == '/' || b == '\\' {
+				return true
+			}
+		}
+		next, err := url.PathUnescape(cur)
+		if err != nil || next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
 }
 
 // ValidateEncodedReturnTo 校验仍为百分号编码的 return_to：

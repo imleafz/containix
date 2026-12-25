@@ -411,6 +411,125 @@ func TestReturnToFromURLValues(t *testing.T) {
 	}
 }
 
+// 第二轮复核：成功 OK / 普通错误允许数组 data，仅固定对象细节码强制对象。
+func TestEnvelopeArrayDataAllowedForNonObjectCodes(t *testing.T) {
+	okArray, err := NewSuccessEnvelope(testRequestID, []string{"a", "b"}, testNow)
+	if err != nil || okArray.Validate() != nil {
+		t.Fatalf("success OK with array data rejected: %v", err)
+	}
+	errArray := Envelope{
+		Success: false, Code: CodeInvalidRequest, Message: "Invalid request.",
+		Data: json.RawMessage(`["a"]`), RequestID: testRequestID, Timestamp: testNow.Format(),
+	}
+	if err := errArray.Validate(); err != nil {
+		t.Fatalf("error code with array data rejected: %v", err)
+	}
+	// 要求对象细节的码遇到数组 data 必须失败。
+	for _, code := range []Code{CodeBatchPartialFailure, CodeOperationNotAllowed, CodeScanPolicyBlocked, CodeHelmAgentModeUnsupported} {
+		env := Envelope{
+			Success: code.IsSuccess(), Code: code, Message: code.DefaultMessage(),
+			Data: json.RawMessage(`["a"]`), RequestID: testRequestID, Timestamp: testNow.Format(),
+		}
+		if err := env.Validate(); !errors.Is(err, ErrInvalidEnvelope) {
+			t.Errorf("%s with array data accepted", code)
+		}
+	}
+}
+
+// 第二轮复核：必填 data 的四个码缺 data 必失败，可选 data 的码仍可通过。
+func TestEnvelopeRequiredDataCodes(t *testing.T) {
+	required := map[Code]json.RawMessage{
+		CodeBatchPartialFailure:      json.RawMessage(`{"items":[{"id":"a","status":"succeeded"},{"id":"b","status":"failed"}],"summary":{"total":2,"succeeded":1,"failed":1}}`),
+		CodeOperationNotAllowed:      json.RawMessage(`{"restriction":"allow_host_network"}`),
+		CodeScanPolicyBlocked:        json.RawMessage(`{"reason":"severity"}`),
+		CodeHelmAgentModeUnsupported: json.RawMessage(`{"reason":"agent_capability_missing"}`),
+	}
+	for code, data := range required {
+		missing := Envelope{
+			Success: code.IsSuccess(), Code: code, Message: code.DefaultMessage(),
+			RequestID: testRequestID, Timestamp: testNow.Format(),
+		}
+		if err := missing.Validate(); !errors.Is(err, ErrInvalidEnvelope) {
+			t.Errorf("%s without data accepted", code)
+		}
+		present := missing
+		present.Data = data
+		if err := present.Validate(); err != nil {
+			t.Errorf("%s with required data rejected: %v", code, err)
+		}
+	}
+	// BATCH_PARTIAL_FAILURE 汇总字段一致性与非法边界。
+	badSummaries := []string{
+		`{"summary":{"total":2,"succeeded":2,"failed":0}}`,
+		`{"summary":{"total":3,"succeeded":1,"failed":1}}`,
+		`{"summary":{"total":2,"failed":1}}`,
+		`{"summary":{"total":2,"succeeded":-1,"failed":3}}`,
+		`{"items":[{"id":"a"}],"summary":{"total":2,"succeeded":1,"failed":1}}`,
+	}
+	for _, data := range badSummaries {
+		env := Envelope{
+			Success: true, Code: CodeBatchPartialFailure, Message: CodeBatchPartialFailure.DefaultMessage(),
+			Data: json.RawMessage(data), RequestID: testRequestID, Timestamp: testNow.Format(),
+		}
+		if err := env.Validate(); !errors.Is(err, ErrInvalidEnvelope) {
+			t.Errorf("BATCH_PARTIAL_FAILURE data=%s accepted", data)
+		}
+	}
+	// 可选 data 的错误码缺 data 仍合法。
+	for _, code := range []Code{CodeFeatureDisabled, CodeVersionConflict, CodeForbidden, CodeInternalError} {
+		env := Envelope{
+			Success: false, Code: code, Message: code.DefaultMessage(),
+			RequestID: testRequestID, Timestamp: testNow.Format(),
+		}
+		if err := env.Validate(); err != nil {
+			t.Errorf("optional data code %s rejected: %v", code, err)
+		}
+	}
+}
+
+// 第二轮复核：%xx 通用控制/分隔符检测含双重编码。
+func TestReturnToEncodedControlAndDelimiterRejection(t *testing.T) {
+	decodedBad := []string{
+		"/a%09b", "/a%1fb", "/a%7fb", "/a%2509b", "/a%251Fb",
+		"/a%252Fb", "/a%255Cb", "/a%0Ab", "/a%0Db", "/a%2Fb", "/a%5Cb", "/a%00b",
+	}
+	for _, bad := range decodedBad {
+		if _, err := ValidateReturnTo(bad); !errors.Is(err, ErrUnsafePath) {
+			t.Errorf("ValidateReturnTo(%q) accepted", bad)
+		}
+	}
+	encodedBad := []string{
+		"/a%09b", "/a%1fb", "/a%7fb", "/a%2509b", "/a%251Fb",
+		"/a%252Fb", "/a%255Cb", "/a%0Ab", "/a%0Db", "/a%00b",
+		"/%2F%2Fevil.example", "%252F%252Fevil.example", "%5Cevil", "%zz",
+	}
+	for _, bad := range encodedBad {
+		if _, err := ValidateEncodedReturnTo(bad); !errors.Is(err, ErrUnsafePath) {
+			t.Errorf("ValidateEncodedReturnTo(%q) accepted", bad)
+		}
+	}
+	for _, ok := range []string{"/environments?a=1+2", "/a%2Bb", "/a%20b"} {
+		if got, err := ValidateEncodedReturnTo(ok); err != nil || got != strings.ReplaceAll(strings.ReplaceAll(ok, "%2B", "+"), "%20", " ") {
+			t.Errorf("ValidateEncodedReturnTo(%q) = %q, %v", ok, got, err)
+		}
+	}
+}
+
+// 非阻塞：WithData(map{"fields": ...}) 归一化与 HTML 空字段切片。
+func TestCustomFieldsMapNormalizedAndHTMLEmptyFields(t *testing.T) {
+	custom := New(CodeValidationError, WithData(map[string]any{"fields": []FieldError{
+		{Field: "b", Code: FieldRequired}, {Field: "a", Code: FieldInvalidFormat},
+	}}))
+	env := NewErrorEnvelope(custom, testRequestID, testNow)
+	if env.Validate() != nil || string(env.Data) != `{"fields":[{"field":"a","code":"invalid_format","message":""},{"field":"b","code":"required","message":""}]}` {
+		t.Fatalf("custom fields map not normalized: %s, %v", env.Data, env.Validate())
+	}
+	html := HTMLMappingOf(New(CodeForbidden), testRequestID)
+	if html.Fields == nil || len(html.Fields) != 0 {
+		t.Fatalf("HTML empty fields should be non-nil empty slice: %#v", html.Fields)
+	}
+}
+
 // 非阻塞：UUIDv7 默认时钟经过短暂推进接近当前时间。
 func TestUUIDv7DefaultClockAdvances(t *testing.T) {
 	first, err := NewUUIDv7()

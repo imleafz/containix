@@ -10,7 +10,7 @@ import (
 const (
 	// MaxFieldSelections 是 fields 参数允许的最大字段数。
 	MaxFieldSelections = 50
-	// MaxSearchLength 是自由文本搜索 q 的最大字符数（按字节保守计）。
+	// MaxSearchLength 是自由文本搜索 q 的最大 Unicode 字符数（utf8.RuneCountInString）。
 	MaxSearchLength = 200
 	// IDField 是始终返回的稳定唯一主标识与排序 tiebreaker。
 	IDField = "id"

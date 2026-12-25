@@ -46,6 +46,7 @@ func HTMLMappingOf(err error, requestID string) HTMLError {
 		Status:     status,
 		Code:       code,
 		Message:    msg,
+		Fields:     []FieldError{},
 		RequestID:  requestID,
 		Allow:      append([]string(nil), appErr.Allow...),
 		RetryAfter: appErr.RetryAfter,

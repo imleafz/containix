@@ -22,6 +22,8 @@ var ErrInvalidEnvelope = errors.New("core: invalid API envelope")
 
 // fallbackRequestID 仅在 CSPRNG 失败且调用方未提供 request_id 时作为安全回退，
 // 保持 UUIDv7 格式以满足外壳校验，不作为真实请求标识。
+// 正常请求由上游请求 ID 中间件（#42）使用 crypto/rand 生成并注入，
+// 上游应对 CSPRNG 失败记录告警指标；此处回退仅为避免 panic 的兜底。
 const fallbackRequestID = "00000000-0000-7000-8000-000000000000"
 
 // Envelope 是 /api/v1 统一响应外壳（API 契约 §3.1）。
@@ -125,7 +127,37 @@ func NewErrorEnvelope(err error, requestID string, now Millis) Envelope {
 			env.Data = raw
 		}
 	}
+	if len(env.Data) > 0 {
+		env.Data = normalizeDataFields(env.Data)
+	}
 	return env
+}
+
+// normalizeDataFields 对任何含顶层 fields 数组的自定义 data 做统一排序与截断，
+// 确保 WithData(map[string]any{"fields": ...}) 与 WithFields 得到一致顺序。
+func normalizeDataFields(raw json.RawMessage) json.RawMessage {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return raw
+	}
+	fieldRaw, ok := obj["fields"]
+	if !ok {
+		return raw
+	}
+	var parsed []FieldError
+	if json.Unmarshal(fieldRaw, &parsed) != nil || parsed == nil {
+		return raw
+	}
+	normalized, err := json.Marshal(NormalizeFieldErrors(parsed))
+	if err != nil {
+		return raw
+	}
+	obj["fields"] = normalized
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // Validate 校验外壳字段与稳定码值约束（供生成侧与测试断言复用）。
@@ -200,24 +232,52 @@ func validateSortedFieldErrors(fields []FieldError) error {
 	return nil
 }
 
-// validateCodeSpecificData 校验 API 契约 §3.4/§3.5 固定 data 细节键与枚举。
+// 固定 data 细节为必填的错误码（API 契约 §3.4/§3.5）；其它码的 data 均为可选。
+func requiresData(e Code) bool {
+	switch e {
+	case CodeBatchPartialFailure, CodeOperationNotAllowed, CodeScanPolicyBlocked, CodeHelmAgentModeUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateCodeSpecificData 仅校验要求对象形状 data 的固定码；
+// 成功 OK 与其它码允许 data 为数组或对象，不在此强制对象形状。
 func validateCodeSpecificData(e Envelope) error {
-	if len(e.Data) == 0 {
+	if !requiresData(e.Code) {
 		return nil
 	}
+	if len(e.Data) == 0 {
+		return fmt.Errorf("%w: %s requires data", ErrInvalidEnvelope, e.Code)
+	}
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(e.Data, &raw); err != nil {
-		return fmt.Errorf("%w: decode data: %v", ErrInvalidEnvelope, err)
+	if err := json.Unmarshal(e.Data, &raw); err != nil || raw == nil {
+		return fmt.Errorf("%w: %s data must be an object", ErrInvalidEnvelope, e.Code)
 	}
 	switch e.Code {
 	case CodeBatchPartialFailure:
 		var detail struct {
-			Summary struct {
-				Failed int `json:"failed"`
+			Items   json.RawMessage `json:"items"`
+			Summary *struct {
+				Total     *int `json:"total"`
+				Succeeded *int `json:"succeeded"`
+				Failed    *int `json:"failed"`
 			} `json:"summary"`
 		}
-		if err := json.Unmarshal(e.Data, &detail); err != nil || detail.Summary.Failed <= 0 {
-			return fmt.Errorf("%w: BATCH_PARTIAL_FAILURE requires data.summary.failed > 0", ErrInvalidEnvelope)
+		if err := json.Unmarshal(e.Data, &detail); err != nil || detail.Summary == nil ||
+			detail.Summary.Total == nil || detail.Summary.Succeeded == nil || detail.Summary.Failed == nil {
+			return fmt.Errorf("%w: BATCH_PARTIAL_FAILURE requires summary.total/succeeded/failed", ErrInvalidEnvelope)
+		}
+		total, succeeded, failed := *detail.Summary.Total, *detail.Summary.Succeeded, *detail.Summary.Failed
+		if succeeded < 0 || failed <= 0 || total != succeeded+failed {
+			return fmt.Errorf("%w: BATCH_PARTIAL_FAILURE requires failed > 0 and total == succeeded + failed", ErrInvalidEnvelope)
+		}
+		if len(detail.Items) > 0 {
+			var items []json.RawMessage
+			if err := json.Unmarshal(detail.Items, &items); err != nil || len(items) != total {
+				return fmt.Errorf("%w: BATCH_PARTIAL_FAILURE items length must equal summary.total", ErrInvalidEnvelope)
+			}
 		}
 	case CodeOperationNotAllowed:
 		var detail RestrictionData

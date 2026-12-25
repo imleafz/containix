@@ -59,6 +59,68 @@ func TestTunnelCodesExactAndUnique(t *testing.T) {
 	}
 }
 
+// 完整集合比对：所有已知隧道码必须恰好落在「已映射」与「显式无 HTTP 映射」两个集合之一。
+func TestTunnelCodeSetCompleteness(t *testing.T) {
+	expectedAll := []TunnelCode{
+		TunnelInvalidRequest, TunnelUnauthenticated, TunnelForbidden, TunnelNotFound,
+		TunnelAgentOwnershipConflict, TunnelAgentUnavailable, TunnelInternalForwardUnavailable,
+		TunnelServiceUnavailable, TunnelPayloadTooLarge, TunnelInternalError,
+		TunnelNodeRevoked, TunnelEnvironmentDeleted, TunnelNodeMismatch, TunnelAgentPolicyDenied,
+		TunnelBodyTooLarge, TunnelUpstreamUnavailable, TunnelUpstreamTimeout, TunnelHeadersTooLarge,
+		TunnelProtocolVersionUnsupported, TunnelMalformedMessage, TunnelMessageTooLarge,
+		TunnelInvalidStream, TunnelAgentVersionIncompatible, TunnelCapabilityUnsupported,
+		TunnelServiceUnsupported, TunnelOwnershipLost, TunnelTooManyStreams, TunnelSlowConsumer,
+		TunnelRegisterTimeout, TunnelHeartbeatTimeout, TunnelKeepaliveTimeout, TunnelDrainAckTimeout,
+		TunnelCredentialRevoked, TunnelCredentialRotated, TunnelCredentialExpired,
+		TunnelTCPTargetDenied, TunnelTCPConnectFailed, TunnelTCPConnectTimeout,
+		TunnelTCPUnsupported, TunnelGoingAway,
+		TunnelFileUnsupported, TunnelFileInvalidPath, TunnelFileNotFound, TunnelFilePermissionDenied,
+		TunnelFileIsSymlink, TunnelFileNotFile, TunnelFileNotDir, TunnelFileTooLarge,
+		TunnelFileTooManyEntries, TunnelFileExists, TunnelFileIOError,
+	}
+	unmapped := map[TunnelCode]bool{
+		TunnelNodeMismatch: true, TunnelHeadersTooLarge: true,
+		TunnelProtocolVersionUnsupported: true, TunnelMalformedMessage: true,
+		TunnelMessageTooLarge: true, TunnelInvalidStream: true,
+		TunnelAgentVersionIncompatible: true, TunnelCapabilityUnsupported: true,
+		TunnelServiceUnsupported: true, TunnelOwnershipLost: true,
+		TunnelRegisterTimeout: true, TunnelHeartbeatTimeout: true,
+		TunnelKeepaliveTimeout: true, TunnelDrainAckTimeout: true,
+		TunnelCredentialRevoked: true, TunnelCredentialRotated: true,
+		TunnelCredentialExpired: true, TunnelGoingAway: true,
+		TunnelFileUnsupported: true, TunnelFilePermissionDenied: true,
+		TunnelFileNotFile: true, TunnelFileNotDir: true,
+		TunnelFileTooLarge: true, TunnelFileTooManyEntries: true,
+		TunnelFileExists: true, TunnelFileIOError: true,
+	}
+	all := make(map[TunnelCode]bool, len(expectedAll))
+	for _, c := range expectedAll {
+		if all[c] {
+			t.Fatalf("duplicate code in set %q", c)
+		}
+		all[c] = true
+	}
+	for c := range tunnelAPIMapping {
+		if !all[c] {
+			t.Errorf("mapping contains unknown tunnel code %q", c)
+		}
+		if unmapped[c] {
+			t.Errorf("code %q appears in both mapped and unmapped sets", c)
+		}
+	}
+	for c := range unmapped {
+		if !all[c] {
+			t.Errorf("unmapped set contains unknown tunnel code %q", c)
+		}
+		if _, ok := c.MappedAPICode(); ok {
+			t.Errorf("code %q is both unmapped and mapped", c)
+		}
+	}
+	if len(tunnelAPIMapping)+len(unmapped) != len(expectedAll) {
+		t.Fatalf("partition incomplete: mapped=%d unmapped=%d total=%d", len(tunnelAPIMapping), len(unmapped), len(expectedAll))
+	}
+}
+
 func TestTunnelToAPICodeMappingConsistency(t *testing.T) {
 	// §11.1 对外映射逐项核对。
 	want := map[TunnelCode]struct {
