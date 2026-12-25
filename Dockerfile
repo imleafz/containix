@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 RUN --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags="-s -w" -o /out/containix-agent ./cmd/containix-agent
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    go run ./tools/cryptocheck -binary /out/containix -binary /out/containix-agent
+    go run ./tools/cryptocheck -binary-only -binary /out/containix -binary /out/containix-agent
 
 FROM gcr.io/distroless/static:nonroot AS runtime
 LABEL org.opencontainers.image.source="https://github.com/imleafz/containix"

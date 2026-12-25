@@ -276,48 +276,49 @@ type Rotator interface {
 | `mise run crypto-check`（等价 `go run ./tools/cryptocheck`） | 静态扫描公开仓库（模块图/源码 import/构建约束/构建配置）；纳入 `mise run verify` 与 CI `go` job。 |
 | `mise run build` | 构建 `dist/containix` 与 `dist/containix-agent` 后运行 `go run ./tools/cryptocheck -binary dist/containix -binary dist/containix-agent`（静态+二进制检查）。 |
 | `mise run verify` | 包含 `mise run crypto-check`；发布工作流 `release.yml` 在镜像构建前执行 `mise run verify`。 |
-| `Dockerfile` 构建阶段 | 编译两个二进制后执行 `go run ./tools/cryptocheck -binary /out/containix -binary /out/containix-agent`，失败阻断镜像构建。 |
-| `go build ./...`（人工/其他 CI） | 公开仓库无私有模块依赖与正向后端标签文件，默认构建自然不含私有/SM；由上述静态检查 + 二进制检查兜底。 |
-| `go run ./tools/cryptocheck -binary <path>` | 独立验证任意公开构建产物（可重复传 `-binary`）。 |
+| `Dockerfile` 构建阶段 | 编译两个二进制后执行 `go run ./tools/cryptocheck -binary-only -binary /out/containix -binary /out/containix-agent`，失败阻断镜像构建。该阶段仅 COPY `go.mod`/`go.sum`/`cmd`/`internal`/`tools/cryptocheck` 与静态资源，无 `mise.toml`/`Dockerfile`/`.github/workflows`，因此必须使用 `-binary-only` 跳过仓库源码/配置检查；完整静态检查仍由 `mise run crypto-check`/CI 承担。 |
+| `go build ./...`（人工/其他 CI） | 公开仓库无私有模块依赖与正向私有标签文件，默认构建自然不含私有/SM；由上述静态检查 + 二进制检查兜底。 |
+| `go run ./tools/cryptocheck -binary-only -binary <path>` | 仅验证二进制产物（跳过仓库源码/配置检查）；未传 `-binary` 视为用法错误（退出码 2）。 |
+| `-forbid-module <prefix>` / `-local-dev` | `-forbid-module` 可重复追加真实私有模块/包禁用前缀（真实私有路径不写入公开仓库/文档）；`-local-dev` 仅在 Git 确认 `crypto-gm/` 被 `.gitignore` 忽略且未被跟踪时允许跳过它（默认不跳过）。 |
 
 ### 7.2 检查规则
 
-- **R1 模块图与 go.mod/go.sum**：模块路径必须为 `github.com/imleafz/containix`；`require`/`go.sum` 不得出现禁用模块前缀；公开 `go.mod` 禁止任何 `replace` 指令；禁止根目录 `go.work` 与 `vendor/` 目录（防止本地路径/私有 overlay 依赖注入）。
-- **R2 Go 源码 import**：用 `go/parser` 解析仓库内全部 `.go` 文件（含测试/工具，不依赖构建标签过滤）的 import；命中禁用模块/包前缀即失败；禁止 `import "C"`（CGO）与 `plugin` 标准库包。
-- **R3 构建约束**：解析 `//go:build` 约束；凡引用 `containix_private_crypto` 的文件只允许纯否定守卫（如 `//go:build !containix_private_crypto`），正向使用（私有 overlay 误入公开仓库）失败；旧式 `// +build` 含该标签也失败。
-- **R4 构建配置**：`mise.toml` 必须设置 `CGO_ENABLED = "0"`；`Dockerfile` 必须 `ENV CGO_ENABLED=0` 且调用 `tools/cryptocheck`；`ci.yml` 必须包含 `mise run crypto-check` 与 `mise run build`；`mise.toml`/`Dockerfile`/`.github/workflows/*.yml|yaml` 不得出现私有构建标签、私有模块路径、禁用模块前缀或 `-tags` 构建参数。
-- **R5 二进制 build info**：读取 `debug/buildinfo`（不依赖外部工具）：主模块路径必须匹配；所有依赖及替换模块不得命中禁用模块；构建设置 `CGO_ENABLED` 必须为 `0`；不得有任何 `-tags` 设置（公开二进制不得使用构建标签；含 `containix_private_crypto` 直接失败）。
-- **R6 二进制字符串/符号**：原始字节扫描禁用模块路径与 `internal/crypto/private`；未剥离符号表时运行 `go tool nm` 扫描符号名中的禁用模块/私有路径；`-ldflags "-s -w"` 剥离的二进制跳过符号扫描但不跳过 build info 与字符串扫描，跳过不视为失败。
-- **R7 私有目录**：`crypto-gm/` 是本地私有 overlay 工作目录（`.gitignore` 已忽略），静态扫描跳过；若被提交则 R2–R4/CI 仍会拒绝其内容/配置。扫描同样跳过 `.git`、`.tmp`、`dist`、`bin`、`node_modules`、`vendor`、`.worktrees`、`.openchamber`、`.mise`、`.playwright*` 等本机/产物目录。
+- **R1 模块图与 go.mod/go.sum**：模块路径必须为 `github.com/imleafz/containix`；`require`/`go.sum` 不得出现禁用模块前缀（按 Go 模块大小写转义 `!x`→`X` 反转义后比对，如 `github.com/!z!z!marquis/gm` 与原始大小写都能识别）；公开 `go.mod` 禁止任何 `replace` 指令；禁止根目录 `go.work` 与 `vendor/` 目录（防止本地路径/私有 overlay 依赖注入）。
+- **R2 Go 源码 import**：用 `go/parser` 解析仓库内全部 `.go` 文件（含测试/工具、`crypto-gm/`、`dist/`、`bin/`、`.tmp/` 等存在文件，不依赖构建标签过滤）的 import；命中禁用模块/包前缀即失败；禁止 `import "C"`（CGO）、`plugin` 与 `unsafe`。
+- **R3 构建约束**：解析 `//go:build` 约束；凡精确引用 `containix_private_crypto` 的文件（1）原始表达式文本中每个出现必须是否定形式 `!containix_private_crypto`（带括号/嵌套取反/析取/正向出现均拒绝），且（2）枚举其余所有标签赋值，私有标签为真时表达式恒假；仅允许 `!containix_private_crypto` 或顶层合取守卫（如 `linux && !containix_private_crypto`）。混合条件（如 `containix_private_crypto && amd64 && !arm64`）、析取（`!containix_private_crypto || linux`）与嵌套取反（`!(containix_private_crypto)`）均拒绝；旧式 `// +build` 含该标签也失败。
+- **R4 构建配置**：只检查实际构建配置指令/命令行（`mise.toml` 的 `run` 行/数组与 `GOFLAGS`、`Dockerfile` 的 `RUN`/`ENV`/`ARG`/`COPY`/`ADD` 逻辑指令、工作流的 `run` 块与 `GOFLAGS` 行），忽略整行注释与行内注释；注释不能触发规则，也不能满足必需命令。`mise.toml` 必须设置 `CGO_ENABLED = "0"`；`Dockerfile` 必须 `ENV CGO_ENABLED=0` 且实际 `RUN` 调用 `tools/cryptocheck -binary-only`；`ci.yml` 的实际 `run` 命令必须包含 `mise run crypto-check` 与 `mise run build`；配置命令不得出现私有构建标签、私有模块占位/配置前缀、禁用模块前缀或 `-tags` 构建参数（含 `GOFLAGS=-tags=...` 等以 `=` 连接形式）。
+- **R5 二进制 build info**：读取 `debug/buildinfo`（不依赖外部工具）：主模块路径必须匹配；所有依赖及替换模块不得命中禁用模块（同样支持大小写转义匹配）；构建设置 `CGO_ENABLED` 必须为 `0`；不得有任何 `-tags` 设置（公开二进制不得使用构建标签；含 `containix_private_crypto` 直接失败）。
+- **R6 二进制字符串/符号**：原始字节扫描禁用模块路径（原始与 `!` 转义形式）与 `internal/crypto/private`；未剥离符号表时运行 `go tool nm` 扫描符号名中的禁用模块/私有路径。`go tool nm` 仅对“无符号表”输出（`no symbol section`/`no symbols`，如 `-ldflags "-s -w"` 剥离的 Linux ELF）跳过符号扫描且不算失败；其他执行/解析错误必须报告 `binary-symbol-check` 失败，不得静默跳过。
+- **R7 目录扫描与本地开发例外**：默认扫描仓库内全部目录中的 `.go` 文件，只固定跳过 `.git/` 与 `node_modules/`；因此 `crypto-gm/`、`dist/`、`bin/`、`.tmp/` 中存在的 `.go` 文件默认都会检查，提交到这些目录的禁用 import 必须失败。`-local-dev` 仅在同时满足 Git 环境确认（位于 Git 工作树内）、`crypto-gm/` 下无任何已跟踪文件（`git ls-files` 为空）且 `git check-ignore` 确认其被忽略时，才跳过硬编码的顶层 `crypto-gm/`；否则（含非 Git 目录、未忽略、强制跟踪）照常扫描。`vendor/` 存在本身即失败。
 
 ### 7.3 禁用清单与固定名称
 
 - 私有构建标签：`containix_private_crypto`。
-- 私有模块/包前缀：`github.com/imleafz/containix-private`。
+- 保留私有模块占位前缀（RFC 2606 `.invalid` 不可路由标识符，非真实私有仓库路径）：`private.containix.invalid/containix-private`。真实私有模块/包前缀不得写入公开仓库、文档或示例，由私有流水线通过 `-forbid-module` 可重复配置并用于静态与二进制检查。
 - 禁用国密/多算法 Go 库模块前缀（可扩展，修改须同步英文镜像、ADR/规格与工具测试）：
   `github.com/tjfoc/gmsm`、`github.com/emmansun/gmsm`、`github.com/deatil/go-cryptobin`、`github.com/ZZMarquis/gm`、`github.com/need-being/gmcrypto`、`github.com/GmSSL/GmSSL-Go`、`github.com/xlcetc/cryptogm`、`github.com/rongzer/gm`、`github.com/weiji-bilibili/SMGo`。
-- 禁用标准库/特殊 import：`C`（cgo）、`plugin`。
-- 禁用原始二进制标记：上述模块前缀、`internal/crypto/private`。
-- Go 标准库 `crypto/*`、`golang.org/x/crypto/argon2`（计划 #49）不在禁用范围；私有 module 前缀仅用于阻止公开仓库误引用。
+- 禁用标准库/特殊 import：`C`（cgo）、`plugin`、`unsafe`。
+- 禁用原始二进制标记：上述模块前缀（原始与大小写转义形式）、`internal/crypto/private`、配置的额外私有前缀。
+- Go 标准库 `crypto/*`、`golang.org/x/crypto/argon2`（计划 #49）不在禁用范围；私有模块占位/配置前缀仅用于阻止公开仓库误引用。
 
 ### 7.4 通过/失败语义
 
-- 退出码：`0` 通过，输出 `cryptocheck: OK: N Go files[, M binaries]; no SM/private implementation found`；`1` 有违规，stderr 逐条输出 `<path>[:line]: <rule>: <detail>` 与 `cryptocheck: FAILED: ...`；`2` 用法/IO/读取二进制失败。
+- 退出码：`0` 通过，普通模式输出 `cryptocheck: OK: N Go files[, M binaries]; no SM/private implementation found`，`-binary-only` 输出 `cryptocheck: OK: N binaries (binary-only); no SM/private implementation found`；`1` 有违规，stderr 逐条输出 `<path>[:line]: <rule>: <detail>` 与 `cryptocheck: FAILED: ...`；`2` 用法/IO/读取二进制失败（含 `-binary-only` 未提供 `-binary`）。
 - 任何规则命中即失败，无“只警告”模式；不存在代码内忽略标记（如 `//cryptocheck:ignore`）；例外只能通过修改 ADR/规格与工具清单并评审，不得在 CI 中禁用检查或泄放退出码。检查工具本身不执行网络/不修改仓库（只读扫描与 `go tool nm` 只读调用）。
-- `mise run crypto-check` 静态检查失败会阻断 `mise run verify` 与 CI `go` job；`mise run build` 二进制检查失败会阻断二进制上传/镜像构建。
+- `mise run crypto-check` 静态检查失败会阻断 `mise run verify` 与 CI `go` job；`mise run build` 二进制检查失败会阻断二进制上传/镜像构建；Dockerfile 构建阶段 `-binary-only` 检查失败阻断镜像构建。
 
-### 7.5 防误报与例外
+### 7.5 防误报、例外与残余风险
 
-- 仅按 Go AST import、模块指令、构建约束、指定构建配置与二进制 build info/显式标记判定；**不做** `sm`/`SM`/`gmsm` 等宽泛子串扫描，因此注释、字符串、标识符（如 `small`/`sms`）、文档/ADR/规格中对国密标准或禁用库的说明不会误报；`docs/` 不参与源码/配置扫描。
-- `tools/cryptocheck` 自身源码/测试包含禁用路径字符串作为数据（不是 import），不触发；测试夹具在 `t.TempDir()` 创建，不落在仓库。
-- 负向构建标签守卫 `//go:build !containix_private_crypto`（及带其他平台条件且仅否定该标签的表达式）允许；任何正向/可能启用私有构建的表达式拒绝。
-- 二进制字符串扫描只用明确模块路径/私有包路径标记；不对通用 `SM` 字节、算法名称或合法标准库字符串做匹配；剥离符号的二进制作符号扫描跳过。
-- 扫描排除本机/产物目录与 `crypto-gm/`（私有 overlay 本地工作目录）不是公开源码豁免：若这些文件被提交或进入构建上下文，`git`/CI/镜像构建不包含它们才有效；`vendor/` 存在本身即失败而非跳过。
-- 文档/规范提到的禁用库名称是说明性内容；新增真实依赖或私有引用必须走 ADR 评审，不在检查器中加白名单静默放行。
+- 仅按 Go AST import、模块指令、构建约束、实际构建配置命令行与二进制 build info/显式标记判定；**不做** `sm`/`SM`/`gmsm` 等宽泛子串扫描，因此注释、字符串、标识符（如 `small`/`sms`）、文档/ADR/规格中对国密标准或禁用库的说明不会误报；`docs/` 不参与源码/配置扫描；构建配置的整行/行内注释不触发规则，也不能满足必需命令（有反例测试）。
+- `tools/cryptocheck` 自身源码/测试包含禁用路径/占位字符串作为数据（不是 import），不触发；测试夹具在 `t.TempDir()` 创建，不落在仓库。
+- 负向构建标签守卫只允许 `!containix_private_crypto` 原始否定形式并在私有标签为真时对其他标签任意赋值恒假的表达式；任何正向、混合、析取或嵌套取反表达式拒绝。
+- 二进制字符串扫描只用明确模块路径/私有包路径标记（含 `!` 大小写转义）；不对通用 `SM` 字节、算法名称或合法标准库字符串做匹配；`go tool nm` 仅对无符号表输出跳过，其他失败报告 `binary-symbol-check`。
+- `crypto-gm/` 默认扫描；仅显式 `-local-dev` 且 Git 确认被忽略+未被跟踪时跳过，不是公开源码豁免。`dist/`、`bin/`、`.tmp/` 默认扫描 `.go` 源文件；`vendor/` 存在本身即失败。文档/规范提到的禁用库名称是说明性占位；新增真实依赖/真实私有前缀必须走 ADR/私有流水线配置，不在检查器中加白名单静默放行。
+- **残余风险与人工评审边界**：本检查器不分析 `.s` 汇编、`.syso` 目标文件、编译器指令/链接器注入，也无法识别完全本地手写且不命中禁用 import/模块/字符串/符号标记的 SM 算法实现；`unsafe` 已作为禁用 import 由 R2 强制拒绝，但 `unsafe` 的间接使用/汇编/自写密码实现仍需人工评审。公开仓库变更涉及密码、汇编（`.s`/`.syso`）、构建脚本/标签、`unsafe` 或密码依赖时必须经 CODEOWNERS/指定安全评审人审查；检查器门禁不能替代人工评审，也不能证明“绝对无国密代码”。（当前仓库不含 `.s`/`.syso` 文件，新增此类文件不属于正常业务变更。）
 
 ### 7.6 当前测试状态与下游
 
-- 已落地：`internal/crypto/spec_test.go` 校验信封/密钥环 JSON 字段、常量上限、算法/用途/状态与错误哨兵；`tools/cryptocheck/main_test.go` 覆盖干净仓库、真实仓库通过、禁用 import/模块/replace、正/负构建标签、构建配置规则、`go.work`/`vendor`、build info 规则与子串/文档防误报；`mise run crypto-check` 与 `mise run build` 的二进制检查接入 verify/CI/Dockerfile。
+- 已落地：`internal/crypto/spec_test.go` 校验信封/密钥环 JSON 字段、常量上限、算法/用途/状态与错误哨兵；`tools/cryptocheck/main_test.go` 覆盖干净仓库、真实仓库通过、禁用 import（含 `unsafe`/`plugin`/`C`）/模块/replace、go.sum 与 go.mod 大写转义（`!z!z!marquis`）、构建约束正例/混合/析取/嵌套取反反例、构建配置规则（含 `GOFLAGS=-tags=`、注释反例、注释不能充当必需命令、Dockerfile `-binary-only` 要求）、`go.work`/`vendor`、默认扫描 `crypto-gm/`/`dist/`/`bin/`/`.tmp/`、`-local-dev` Git 忽略/未跟踪/强制跟踪条件、`-forbid-module` 可配置前缀、build info 规则、二进制 raw string 与符号实测（真实构建）、无符号表跳过与 `go tool nm` 执行错误报告、内部临时模块的 Docker build stage 等价模拟（仅 COPY 文件 + `-binary-only`）与真实 Dockerfile 断言；`mise run crypto-check` 与 `mise run build` 的二进制检查接入 verify/CI/Dockerfile。
 - 未落地（下游）：#41 的标准 provider/信封实现/密钥环加载/重加密与对应单元/双方言/集成测试；#38 配置/启动校验矩阵；#49 口令哈希；#51 TOTP 信封；#66/#132/#133 审计锚点；#76/#77/#81 Agent 凭据/入网 secret；#107/#118/#125/#126/#136/#137 各秘密字段；#153 镜像最终化（保留 binary check）；#156 发布 SBOM/签名（公开 SBOM 无私密模块）；#157 许可/脱敏。未完成前不得视为密码实现/轮换/私有构建验收通过。
 
 ## 8. 配置、运维与备份衔接
@@ -352,7 +353,7 @@ type Rotator interface {
   5. 密钥轮换周期与用量监控（NIST SP 800-57 / SP 800-38D 2^32 限制下应用无法跨副本计数；是否接受仅靠保守周期/`not_after` 与运维监控）；未来 KMS/HSM 接入另立 ADR。
   6. 口令哈希是否允许私有 profile 注册额外 PHC 算法及其参数/合规评估；审计锚点 HMAC 私有算法字段的兼容评测（ADR 0013 现有 HMAC-SHA256 默认）。
   7. 禁用清单与 `tools/cryptocheck` 规则的演进治理（新增库/构建配置形态变更需同 PR 更新规格/工具/测试）。
-- **已知风险**：非热加载导致轮换需要两次滚动重启与运维协调；错误密钥环可在重启时导致 fail-closed 不可用；主用密钥/密钥环丢失不可恢复；跨副本无法精确强制 2^32 次加密次数上限（依赖保守轮换与监控）；兼容只读 `stacks.git_auth` 旧密文仍需 `envelope` 解密能力且不能新写；私有构建的供应链/许可/SBOM 独立治理，公开检查不能替代私有验收；当前标准实现/轮换/私有构建尚未实现（#38/#41 等），仅有契约骨架与检查门禁。
+- **已知风险**：非热加载导致轮换需要两次滚动重启与运维协调；错误密钥环可在重启时导致 fail-closed 不可用；主用密钥/密钥环丢失不可恢复；跨副本无法精确强制 2^32 次加密次数上限（依赖保守轮换与监控）；兼容只读 `stacks.git_auth` 旧密文仍需 `envelope` 解密能力且不能新写；私有构建的供应链/许可/SBOM 独立治理，公开检查不能替代私有验收；当前标准实现/轮换/私有构建尚未实现（#38/#41 等），仅有契约骨架与检查门禁。no-SM 检查器的残余风险（不分析 `.s`/`.syso`/编译器或链接器注入/本地手写 SM 实现；禁用 import 无法替代代码语义审查）必须由 CODEOWNERS/人工安全评审覆盖；公开仓库只使用 `.invalid` 占位私有前缀，真实私有前缀由私有流水线 `-forbid-module` 配置。`-local-dev` 跳过 `crypto-gm/` 依赖 Git 可验证忽略且未被跟踪，非 Git/强制跟踪/未忽略环境不会跳过。
 
 ## 11. 来源
 
