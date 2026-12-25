@@ -24,4 +24,6 @@ Defaults, failure semantics and acceptance methods for multi-replica/HA, leader 
 
 Authentication, sessions and API keys, the authorization chain and permission catalog, password/TOTP/SSO boundaries, break-glass, SSRF/upload/path safety, CSP/security headers/cache/CORS and redaction are in the [Security Baseline](./specs/security-baseline.md) (draft, pending review) and [ADR 0016–0018](./adr/README.md); rate-limit tiers align with that baseline.
 
+API versioning, response envelope, error model and codes, pagination/filtering/field selection, idempotency/concurrency/batch, htmx 4 fragment response conventions, OpenAPI 3.2.1 generation and validation gate, route registry metadata and shared page/API service boundaries are in the [API Contract, Error Model and Route Conventions](./specs/api-contract.md) (draft, pending review) and [ADR 0019](./adr/0019-api-contract-and-route-conventions.md).
+
 Before v1.0.0 there is no database migration guarantee; the release docs state this explicitly.

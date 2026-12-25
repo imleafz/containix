@@ -11,7 +11,7 @@
 - **事实源**：数据库与共享 `STORAGE_DIR` 是唯一权威状态；进程内缓存只可有界、非权威优化（ADR 0006）。文件内容不落数据库；共享存储只保存相对对象键（`users.avatar_key`、`system_settings` JSON 中的品牌/登录路径、`audit_exports.artifact_key` 等），管理员配置的节点本地路径（如 `environment_file_roots.root_path`）不在此列。
 - **下游承接**：
   - #38 配置与组合根：SQLite 本地数据目录/锁文件、WAL/PRAGMA、HA fail-closed；不新增表。
-  - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型；映射本文字段约定。
+  - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型与字段错误；映射本文字段约定，API 响应外壳/错误码/分页/并发/幂等约定见 [API 契约规格](./specs/api-contract.md) 与 [ADR 0019](./adr/0019-api-contract-and-route-conventions.md)（草案，待评审）。
   - #40 Store 双方言与单初始 schema 初始化：pgx 与纯 Go SQLite 驱动、DDL 执行、SQLite 临时文件库（禁用 `:memory:`）、结构指纹、初始化 `schema_meta`。**显式阻塞项**：必须使用 SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN`）实际执行两份 DDL/初始化并覆盖第 6 节显式测试项，未完成不得视为 #40 完成；承接本文第 7 节中标注的执行级校验。
   - #41 CryptoSuite：`*_encrypted` 列的信封加解密、密钥轮换；不改变表形状。
   - #44 outbox、事件总线与 worker：`event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期。

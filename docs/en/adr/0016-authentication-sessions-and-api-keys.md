@@ -37,7 +37,7 @@ Normative constants and rule tables are in the [Security Baseline](../specs/secu
 - Every request reads at least session/API key and user state (request-scoped memoization allowed, no cross-request cache), increasing database reads in exchange for immediate revocation and non-sticky replicas.
 - Login uses 64 MiB Argon2id and must bound concurrency; two-phase rate limiting (pre-auth IP/account fallback + post-auth principal tier) and uniform same-parameter dummy verification for all four failure classes mitigate credential stuffing and enumeration. Losing the only admin's TOTP requires operator intervention, a documented risk.
 - Downstream implementation/tests: sessions/cookies/CSRF/login/TOTP by #49/#50/#51/#54, API keys by #57/#64, SSO by #125–#129; acceptance assertions in Security Baseline Section 11 must be included in `mise run verify`.
-- Open dependencies: #33 finalizes error envelope/code names; #36/#38 aggregate trusted-proxy/public-origin config names; #35/#34 unify WS frame/close codes and htmx redirect details; #41 provides envelope encryption.
+- Open dependencies: the error envelope, error codes and htmx response conventions are finalized by [ADR 0019](./0019-api-contract-and-route-conventions.md) and the API contract spec (draft, pending review); #36/#38 aggregate trusted-proxy/public-origin config names; #35 unifies WS frame/close codes and #34/#45 perform htmx browser verification; #41 provides envelope encryption.
 
 ## Sources
 
