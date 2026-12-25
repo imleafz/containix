@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"encoding/base64"
 	"net/http"
 	"strings"
 )
@@ -53,14 +54,13 @@ func validTokenFormat(token, prefix string) bool {
 	if len(token) != len(prefix)+tokenBase64URLTailLen || !strings.HasPrefix(token, prefix) {
 		return false
 	}
-	for i := len(prefix); i < len(token); i++ {
-		c := token[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-			continue
-		}
+	tail := token[len(prefix):]
+	decoded, err := base64.RawURLEncoding.DecodeString(tail)
+	if err != nil || len(decoded) != 32 {
 		return false
 	}
-	return true
+	// 拒绝 non-canonical 尾段（非零填充位）：重新编码必须与原文一致，否则不算格式合法。
+	return base64.RawURLEncoding.EncodeToString(decoded) == tail
 }
 
 // SingleHeaderNonEmpty 返回单一非空头的值（用于内部令牌等头凭据的存在性/格式判定）。

@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,15 +55,20 @@ func TestParseBearerToken(t *testing.T) {
 }
 
 func TestTokenFormatValidators(t *testing.T) {
-	tail := strings.Repeat("aZ09-_", 8)[:43]
-	if len(tail) != 43 {
-		t.Fatalf("test fixture len = %d", len(tail))
+	canonicalTail := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	if len(canonicalTail) != 43 {
+		t.Fatalf("canonical tail len = %d", len(canonicalTail))
 	}
-	api := "cnx_" + tail
-	session := "cnxs_" + tail
-	cnxn := "cnxn_" + tail
-	cnxt := "cnxt_" + tail
-	if !IsValidAPIKeyToken(api) {
+	// 非零 32 字节的 canonical 尾段同样合法。
+	nonzeroTail := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	if len(nonzeroTail) != 43 {
+		t.Fatalf("nonzero canonical tail len = %d", len(nonzeroTail))
+	}
+	api := "cnx_" + canonicalTail
+	session := "cnxs_" + canonicalTail
+	cnxn := "cnxn_" + nonzeroTail
+	cnxt := "cnxt_" + canonicalTail
+	if !IsValidAPIKeyToken(api) || !IsValidAPIKeyToken("cnx_"+nonzeroTail) {
 		t.Fatal("valid API key rejected")
 	}
 	if !IsValidSessionToken(session) {
@@ -71,20 +77,30 @@ func TestTokenFormatValidators(t *testing.T) {
 	if !IsValidMachineToken(cnxn) || !IsValidMachineToken(cnxt) {
 		t.Fatal("valid machine token rejected")
 	}
+	// 非 canonical 尾段（末字符含非零填充位）不算格式合法，避免进入逐次失败审计。
+	nonCanonicalTail := canonicalTail[:42] + "B" // 全零 32 字节的末字符应为 A；B 带非零 pad bits
+	nonCanonicalASCII := strings.Repeat("a", 43)
+	if IsValidAPIKeyToken("cnx_" + nonCanonicalTail) {
+		t.Fatal("non-canonical base64url tail (B) accepted")
+	}
+	if IsValidAPIKeyToken("cnx_" + nonCanonicalASCII) {
+		t.Fatal("non-canonical base64url tail (all a) accepted")
+	}
+	if IsValidSessionToken("cnxs_"+nonCanonicalTail) || IsValidMachineToken("cnxn_"+nonCanonicalASCII) {
+		t.Fatal("non-canonical token accepted for session/machine")
+	}
 	for _, bad := range []string{
-		"", "cnx_", "cnx_" + tail[:42], "cnx_" + tail + "a",
-		"cnxs_" + tail, "cnx_" + tail[:42] + "=", "cnx_" + tail[:42] + "+",
-		"cnx_" + tail[:42] + "/", "cnx_" + strings.Repeat("a", 42) + "!",
+		"", "cnx_", "cnx_" + canonicalTail[:42], "cnx_" + canonicalTail + "a",
+		"cnxs_" + canonicalTail, "cnx_" + canonicalTail[:42] + "=", "cnx_" + canonicalTail[:42] + "+",
+		"cnx_" + canonicalTail[:42] + "/", "cnx_" + canonicalTail[:42] + "!",
+		"cnx_" + canonicalTail + "\n",
 	} {
 		if IsValidAPIKeyToken(bad) {
 			t.Errorf("invalid API key %q accepted", bad)
 		}
 	}
-	if IsValidSessionToken("cnx_"+tail) || IsValidMachineToken("cnxt_"+tail[:42]) {
+	if IsValidSessionToken("cnx_"+canonicalTail) || IsValidMachineToken("cnxt_"+canonicalTail[:42]) {
 		t.Fatal("prefix/length crossing accepted")
-	}
-	if IsValidAPIKeyToken("cnx_" + strings.Repeat("a", 43) + "\n") {
-		t.Fatal("token with control char accepted")
 	}
 }
 

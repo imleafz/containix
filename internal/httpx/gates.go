@@ -113,9 +113,11 @@ type AccessSurfaceDecision struct {
 // Authorizer 是路由级授权与访问面决策接口（#57/#58 实现）。
 // 路由级 permission 非空、需要环境/团队/对象范围判定或路由声明 elevation=required 时，
 // 网关调用 Authorize；返回 *core.Error 可表达 403 Forbidden 或防枚举 404 NotFound；
-// 任何其它错误按 403 fail-closed。elevation=required 路由的授权必须验证操作者具备
-// platform_admin 平台管理员资格（不满足返回 403，不泄露权限细节）；通过该授权后，
-// 网关再校验 break-glass 头与有效用户会话（API Key/机器凭据返回 ELEVATION_REQUIRED）。
+// 任何其它错误按 403 fail-closed。对 elevation=required 路由：先按 permission/通道/范围
+// 照常授权；用户会话还须验证 platform_admin 平台管理员资格（非管理员返回 403，不泄露
+// 权限细节）。API Key/机器凭据不要求会话或 platform_admin 资格，但仍先完成 permission
+// 授权；permission 通过后由网关的 elevation 阶段返回 ELEVATION_REQUIRED（不在此提前
+// 返回 ELEVATION_REQUIRED，也不因 elevation 跳过 permission 授权）。
 type Authorizer interface {
 	Authorize(ctx context.Context, r *http.Request, meta RouteMeta, principal Principal) error
 	AccessSurface(ctx context.Context, r *http.Request, sel ScopeSelection, principal Principal) (AccessSurfaceDecision, error)

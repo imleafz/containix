@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -1588,7 +1589,15 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
-func testAPIKeyToken() string   { return "cnx_" + strings.Repeat("a", 43) }
-func testSessionToken() string  { return "cnxs_" + strings.Repeat("b", 43) }
-func testMachineToken() string  { return "cnxn_" + strings.Repeat("c", 43) }
+func testTokenTail(seed byte) string {
+	var raw [32]byte
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:])
+}
+
+func testAPIKeyToken() string   { return "cnx_" + testTokenTail(1) }
+func testSessionToken() string  { return "cnxs_" + testTokenTail(2) }
+func testMachineToken() string  { return "cnxn_" + testTokenTail(3) }
 func testInternalToken() string { return "internal-token-value-0123456789abcdef" }
