@@ -10,14 +10,26 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"text/template"
 	"time"
 )
 
 const (
-	defaultVersion = "v4.3.3"
-	defaultCommit  = "0123456789abcdef0123456789abcdef01234567"
-	defaultGo      = "go1.27.5"
+	defaultVersion    = "v4.3.3"
+	defaultCommit     = "0123456789abcdef0123456789abcdef01234567"
+	defaultGo         = "go1.27.5"
+	defaultKubeClient = "v1.37"
 )
+
+// versionBuildInfo 与 Helm 4.3.3 internal/version.BuildInfo 字段一致，
+// 供 --template 访问 .Version/.GitCommit/.GitTreeState/.GoVersion/.KubeClientVersion。
+type versionBuildInfo struct {
+	Version           string
+	GitCommit         string
+	GitTreeState      string
+	GoVersion         string
+	KubeClientVersion string
+}
 
 type responseConfig struct {
 	Stdout   string `json:"stdout,omitempty"`
@@ -149,19 +161,60 @@ func ruleMatches(rule ruleConfig, args []string) bool {
 
 func defaultResponse(version string, args []string) responseConfig {
 	if len(args) > 0 && args[0] == "version" {
-		if slices.Contains(args, "--template") || slices.Contains(args, "-t") {
-			return responseConfig{Stdout: version + "\n"}
+		bi := versionBuildInfo{
+			Version:           version,
+			GitCommit:         defaultCommit,
+			GitTreeState:      "clean",
+			GoVersion:         defaultGo,
+			KubeClientVersion: defaultKubeClient,
 		}
-		if slices.Contains(args, "--short") || slices.Contains(args, "-s") {
-			commit := defaultCommit
+		short, tmpl, err := parseVersionFlags(args[1:])
+		if err != nil {
+			return responseConfig{ExitCode: 1, Stderr: "fakehelm: " + err.Error() + "\n"}
+		}
+		if tmpl != "" {
+			t, err := template.New("_").Parse(tmpl)
+			if err != nil {
+				return responseConfig{ExitCode: 1, Stderr: "fakehelm: parse version template: " + err.Error() + "\n"}
+			}
+			var out strings.Builder
+			if err := t.Execute(&out, bi); err != nil {
+				return responseConfig{ExitCode: 1, Stderr: "fakehelm: execute version template: " + err.Error() + "\n"}
+			}
+			return responseConfig{Stdout: out.String()}
+		}
+		if short {
+			commit := bi.GitCommit
 			if len(commit) >= 7 {
 				commit = commit[:7]
 			}
-			return responseConfig{Stdout: version + "+g" + commit + "\n"}
+			return responseConfig{Stdout: bi.Version + "+g" + commit + "\n"}
 		}
-		return responseConfig{Stdout: fmt.Sprintf("version.BuildInfo{Version:%q, GitCommit:%q, GitTreeState:%q, GoVersion:%q}\n", version, defaultCommit, "clean", defaultGo)}
+		return responseConfig{Stdout: fmt.Sprintf("version.BuildInfo{Version:%q, GitCommit:%q, GitTreeState:%q, GoVersion:%q, KubeClientVersion:%q}\n",
+			bi.Version, bi.GitCommit, bi.GitTreeState, bi.GoVersion, bi.KubeClientVersion)}
 	}
 	return responseConfig{ExitCode: 1, Stderr: "fakehelm: unexpected invocation: " + strings.Join(args, " ") + "\n"}
+}
+
+func parseVersionFlags(args []string) (short bool, tmpl string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--short" || arg == "-s":
+			short = true
+		case arg == "--template":
+			if i+1 >= len(args) {
+				return false, "", fmt.Errorf("flag needs an argument: --template")
+			}
+			i++
+			tmpl = args[i]
+		case strings.HasPrefix(arg, "--template="):
+			tmpl = strings.TrimPrefix(arg, "--template=")
+		default:
+			// 忽略其它（全局）flag；版本输出只依赖 --short/--template。
+		}
+	}
+	return short, tmpl, nil
 }
 
 func recordInvocation(logPath string, argv []string) {

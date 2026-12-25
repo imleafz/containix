@@ -836,18 +836,24 @@ func TestImagesNetworksVolumes(t *testing.T) {
 		t.Fatalf("bad pull status = %d", badPull.StatusCode)
 	}
 	readBody(t, badPull)
-	// 删除被容器使用的镜像 409；force 后可删。
-	conflictDelete := doRequest(t, client, http.MethodDelete, srv.URL+"/images/nginx:1.0", nil)
+	// 按镜像 ID 删除被容器使用的镜像 409；按 tag 删除多 tag 之一仅 untag；force 按 ID 可删。
+	conflictDelete := doRequest(t, client, http.MethodDelete, srv.URL+"/images/"+imgID, nil)
 	if conflictDelete.StatusCode != 409 {
-		t.Fatalf("delete used image status = %d", conflictDelete.StatusCode)
+		t.Fatalf("delete used image by ID status = %d", conflictDelete.StatusCode)
 	}
 	readBody(t, conflictDelete)
-	okDelete := doRequest(t, client, http.MethodDelete, srv.URL+"/images/nginx:1.0?force=1", nil)
+	untagDelete := doRequest(t, client, http.MethodDelete, srv.URL+"/images/nginx:1.0", nil)
+	var untagged []map[string]any
+	if untagDelete.StatusCode != 200 || json.Unmarshal(readBody(t, untagDelete), &untagged) != nil ||
+		len(untagged) != 1 || untagged[0]["Untagged"] != "nginx:1.0" || untagged[0]["Deleted"] != nil {
+		t.Fatalf("untag response = %d %v", untagDelete.StatusCode, untagged)
+	}
+	okDelete := doRequest(t, client, http.MethodDelete, srv.URL+"/images/"+imgID+"?force=1", nil)
 	if okDelete.StatusCode != 200 {
-		t.Fatalf("delete image status = %d", okDelete.StatusCode)
+		t.Fatalf("delete image by ID force status = %d", okDelete.StatusCode)
 	}
 	var deleted []map[string]any
-	if err := json.Unmarshal(readBody(t, okDelete), &deleted); err != nil || len(deleted) == 0 {
+	if err := json.Unmarshal(readBody(t, okDelete), &deleted); err != nil || len(deleted) < 2 {
 		t.Fatalf("delete image response = %v err=%v", deleted, err)
 	}
 	// prune 删除 dangling 镜像。
@@ -1447,6 +1453,342 @@ func TestLargeContainerListResponse(t *testing.T) {
 	if len(body) < 100*1024 {
 		t.Fatalf("bulk response unexpectedly small: %d bytes", len(body))
 	}
+}
+
+func TestImageDeleteTagIDForceAndPruneInUse(t *testing.T) {
+	img1 := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	img2 := "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	img3 := "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	dangling := "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	danglingUsed := "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	s := New(
+		WithAutoEvents(false),
+		WithImages(
+			Image{ID: img1, RepoTags: []string{"nginx:1.0", "nginx:latest"}},
+			Image{ID: img2, RepoTags: []string{"app:1", "app:2"}},
+			Image{ID: img3, RepoTags: []string{"unused:1", "unused:2"}},
+			Image{ID: dangling, Labels: map[string]string{"dangling": "yes"}},
+			Image{ID: danglingUsed, Labels: map[string]string{"dangling": "used"}},
+		),
+		WithContainers(
+			Container{ID: strings.Repeat("1", 64), Name: "u1", Image: "nginx:latest", ImageID: img1},
+			Container{ID: strings.Repeat("2", 64), Name: "u2", Image: "app:2", ImageID: img2},
+			Container{ID: strings.Repeat("3", 64), Name: "u3", Image: "dangling", ImageID: danglingUsed},
+		),
+	)
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+
+	type item struct {
+		Untagged string `json:"Untagged"`
+		Deleted  string `json:"Deleted"`
+	}
+	del := func(path string) (int, []item, string) {
+		t.Helper()
+		resp := doRequest(t, client, http.MethodDelete, srv.URL+path, nil)
+		body := readBody(t, resp)
+		status := resp.StatusCode
+		if status != 200 {
+			var doc map[string]string
+			_ = json.Unmarshal(body, &doc)
+			return status, nil, doc["message"]
+		}
+		var items []item
+		if err := json.Unmarshal(body, &items); err != nil {
+			t.Fatalf("decode delete response %q: %v", body, err)
+		}
+		return status, items, ""
+	}
+
+	// 多 tag 镜像按 tag 删除：仅移除该 tag 并只报 Untagged；镜像保留。
+	status, items, _ := del("/images/nginx:1.0")
+	if status != 200 || len(items) != 1 || items[0].Untagged != "nginx:1.0" || items[0].Deleted != "" {
+		t.Fatalf("delete tag with other tags = %d %+v", status, items)
+	}
+	ins := doRequest(t, client, http.MethodGet, srv.URL+"/images/"+img1+"/json", nil)
+	var doc map[string]any
+	if err := json.Unmarshal(readBody(t, ins), &doc); err != nil || ins.StatusCode != 200 {
+		t.Fatalf("image should remain after untag: status=%d err=%v", ins.StatusCode, err)
+	}
+	tags := doc["RepoTags"].([]any)
+	if len(tags) != 1 || tags[0] != "nginx:latest" {
+		t.Fatalf("remaining tags = %v", tags)
+	}
+
+	// 最后一个 tag 且镜像被容器使用：未 force -> 409 且不改动；force -> Untagged + Deleted。
+	status, _, msg := del("/images/nginx:latest")
+	if status != 409 || !strings.Contains(msg, "must be forced") {
+		t.Fatalf("delete last used tag without force = %d %q", status, msg)
+	}
+	ins = doRequest(t, client, http.MethodGet, srv.URL+"/images/"+img1+"/json", nil)
+	if ins.StatusCode != 200 {
+		t.Fatalf("conflict must not remove image/tag: %d", ins.StatusCode)
+	}
+	readBody(t, ins)
+	status, items, _ = del("/images/nginx:latest?force=1")
+	if status != 200 || len(items) != 2 || items[0].Untagged != "nginx:latest" || items[1].Deleted != img1 {
+		t.Fatalf("delete last used tag with force = %d %+v", status, items)
+	}
+	missing := doRequest(t, client, http.MethodGet, srv.URL+"/images/"+img1+"/json", nil)
+	if missing.StatusCode != 404 {
+		t.Fatalf("deleted image still inspectable: %d", missing.StatusCode)
+	}
+	readBody(t, missing)
+
+	// force 按 tag 删除多 tag 中的非最后 tag：仍只 untag 该 tag。
+	status, items, _ = del("/images/app:1?force=1")
+	if status != 200 || len(items) != 1 || items[0].Untagged != "app:1" || items[0].Deleted != "" {
+		t.Fatalf("force untag non-last tag = %d %+v", status, items)
+	}
+
+	// 按镜像 ID 删除：被容器使用时未 force 409；force 删除全部剩余 tag 与镜像。
+	status, _, msg = del("/images/" + img2)
+	if status != 409 || !strings.Contains(msg, "must be forced") {
+		t.Fatalf("delete used image by ID = %d %q", status, msg)
+	}
+	status, items, _ = del("/images/" + img2 + "?force=1")
+	if status != 200 || len(items) != 2 || items[0].Untagged != "app:2" || items[1].Deleted != img2 {
+		t.Fatalf("delete used image by ID force = %d %+v", status, items)
+	}
+
+	// 按短 ID 删除未使用镜像：移除所有 tag 并删除镜像。
+	shortID := img3[len("sha256:"):][:12]
+	status, items, _ = del("/images/" + shortID)
+	if status != 200 || len(items) != 3 ||
+		items[0].Untagged != "unused:1" || items[1].Untagged != "unused:2" || items[2].Deleted != img3 {
+		t.Fatalf("delete unused image by short ID = %d %+v", status, items)
+	}
+	status, _, msg = del("/images/no-such-image")
+	if status != 404 || !strings.Contains(msg, "No such image") {
+		t.Fatalf("delete missing image = %d %q", status, msg)
+	}
+
+	// prune 跳过仍被容器引用的 dangling 镜像，仅清理未被引用的 dangling。
+	prune := doRequest(t, client, http.MethodPost, srv.URL+"/images/prune", nil)
+	var pruneDoc struct {
+		ImagesDeleted []map[string]string
+	}
+	if err := json.Unmarshal(readBody(t, prune), &pruneDoc); err != nil || len(pruneDoc.ImagesDeleted) != 1 || pruneDoc.ImagesDeleted[0]["Deleted"] != dangling {
+		t.Fatalf("prune dangling = %+v err=%v", pruneDoc, err)
+	}
+	kept := doRequest(t, client, http.MethodGet, srv.URL+"/images/"+danglingUsed+"/json", nil)
+	if kept.StatusCode != 200 {
+		t.Fatalf("referenced dangling image pruned: %d", kept.StatusCode)
+	}
+	readBody(t, kept)
+}
+
+func TestContainerCreateMountsPreventVolumeDelete(t *testing.T) {
+	s := New(
+		WithAutoEvents(false),
+		WithImages(Image{RepoTags: []string{"nginx:latest"}}),
+		WithVolumes(Volume{Name: "data"}, Volume{Name: "data2"}),
+	)
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+	createBody := mustJSON(t, map[string]any{
+		"Image": "nginx:latest",
+		"HostConfig": map[string]any{
+			"Binds": []string{"data:/data"},
+			"Mounts": []any{
+				map[string]any{"Type": "volume", "Source": "data2", "Target": "/mnt/data2"},
+			},
+		},
+	})
+	resp := doRequest(t, client, http.MethodPost, srv.URL+"/containers/create?name=mounted", createBody)
+	if resp.StatusCode != 201 {
+		t.Fatalf("create mounted container = %d body=%s", resp.StatusCode, readBody(t, resp))
+	}
+	readBody(t, resp)
+	ins := doRequest(t, client, http.MethodGet, srv.URL+"/containers/mounted/json", nil)
+	var doc map[string]any
+	if err := json.Unmarshal(readBody(t, ins), &doc); err != nil {
+		t.Fatalf("inspect JSON: %v", err)
+	}
+	mounts, _ := doc["Mounts"].([]any)
+	if len(mounts) != 2 {
+		t.Fatalf("inspect mounts = %v", doc["Mounts"])
+	}
+	for _, vol := range []string{"data", "data2"} {
+		del := doRequest(t, client, http.MethodDelete, srv.URL+"/volumes/"+vol, nil)
+		if del.StatusCode != 409 || !strings.Contains(decodeError(t, del), "volume is in use") {
+			t.Fatalf("delete volume %s in use = %d", vol, del.StatusCode)
+		}
+	}
+	delContainer := doRequest(t, client, http.MethodDelete, srv.URL+"/containers/mounted", nil)
+	if delContainer.StatusCode != 204 {
+		t.Fatalf("delete mounted container = %d", delContainer.StatusCode)
+	}
+	readBody(t, delContainer)
+	for _, vol := range []string{"data", "data2"} {
+		del := doRequest(t, client, http.MethodDelete, srv.URL+"/volumes/"+vol, nil)
+		if del.StatusCode != 204 {
+			t.Fatalf("delete volume %s after container removal = %d", vol, del.StatusCode)
+		}
+		readBody(t, del)
+	}
+}
+
+func TestEventsUntilUsesInjectedClockAndLogWaitersCleanup(t *testing.T) {
+	var clockMu sync.Mutex
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	s := New(
+		WithAutoEvents(false),
+		WithClock(clock),
+		WithContainers(
+			Container{ID: strings.Repeat("a", 64), Name: "events-clock", Running: true},
+			Container{ID: strings.Repeat("b", 64), Name: "waiter-delete", Running: true},
+			Container{ID: strings.Repeat("c", 64), Name: "waiter-close", Running: true},
+		),
+	)
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+
+	// /events?until 使用注入时钟：推进 fake clock 后立即结束流。
+	until := now.Add(2 * time.Second).Format(time.RFC3339Nano)
+	evReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/events?until="+url.QueryEscape(until), nil)
+	evResp, err := client.Do(evReq)
+	if err != nil {
+		t.Fatalf("open events until: %v", err)
+	}
+	if err := s.WaitSubscribers(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, evResp.Body)
+		_ = evResp.Body.Close()
+		close(done)
+	}()
+	advance(3 * time.Second)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("events stream with until did not close after fake clock advanced")
+	}
+
+	// 日志 follow 后删除容器：logWaiters 条目被移除且 handler 结束。
+	followCtx, cancelFollow := context.WithCancel(context.Background())
+	defer cancelFollow()
+	followReq, _ := http.NewRequestWithContext(followCtx, http.MethodGet, srv.URL+"/containers/waiter-delete/logs?follow=1&stdout=1&tail=0", nil)
+	followResp, err := client.Do(followReq)
+	if err != nil {
+		t.Fatalf("follow logs: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		_, ok := s.logWaiters[strings.Repeat("b", 64)]
+		s.mu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("follow handler did not register log waiter")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	del := doRequest(t, client, http.MethodDelete, srv.URL+"/containers/waiter-delete?force=1", nil)
+	if del.StatusCode != 204 {
+		t.Fatalf("force delete running container = %d", del.StatusCode)
+	}
+	readBody(t, del)
+	s.mu.Lock()
+	_, leaked := s.logWaiters[strings.Repeat("b", 64)]
+	s.mu.Unlock()
+	if leaked {
+		t.Fatal("logWaiters entry leaked after container delete")
+	}
+	readDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, followResp.Body)
+		_ = followResp.Body.Close()
+		close(readDone)
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("follow logs handler did not exit after container delete")
+	}
+
+	// Close 关闭并清空剩余 waiter。
+	closeFollowReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/containers/waiter-close/logs?follow=1&stdout=1&tail=0", nil)
+	closeResp, err := client.Do(closeFollowReq)
+	if err != nil {
+		t.Fatalf("follow logs for close: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		_, ok := s.logWaiters[strings.Repeat("c", 64)]
+		s.mu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second follow handler did not register log waiter")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	s.Close()
+	s.mu.Lock()
+	waiters := len(s.logWaiters)
+	s.mu.Unlock()
+	if waiters != 0 {
+		t.Fatalf("logWaiters not cleared by Close: %d", waiters)
+	}
+	_, _ = io.Copy(io.Discard, closeResp.Body)
+	_ = closeResp.Body.Close()
+}
+
+func TestRequestBodyLimitAndFaultMatchReentrant(t *testing.T) {
+	s := New(WithAutoEvents(false))
+	srv := s.ServeTCP(t)
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	// Fault.Match 在锁外执行：回调内访问 Requests 不应死锁。
+	s.Inject(Fault{
+		Match: func(r *http.Request) bool {
+			_ = s.Requests()
+			_ = s.SubscriberCount()
+			return r.URL.Path == "/version"
+		},
+		Status: http.StatusTeapot,
+		Body:   `{"message":"teapot"}`,
+	})
+	resp := doRequest(t, client, http.MethodGet, srv.URL+"/version", nil)
+	if resp.StatusCode != http.StatusTeapot || !strings.Contains(decodeError(t, resp), "teapot") {
+		t.Fatalf("reentrant fault match = %d", resp.StatusCode)
+	}
+	s.ClearFaults()
+
+	// 请求体超限：413 Docker 错误 JSON，审计截断且不超过 1 MiB。
+	oversized := bytes.Repeat([]byte("x"), maxRequestBodyBytes+1)
+	resp = doRequest(t, client, http.MethodPost, srv.URL+"/containers/create", oversized)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || decodeError(t, resp) != "request body too large" {
+		t.Fatalf("oversized body status = %d", resp.StatusCode)
+	}
+	reqs := s.Requests()
+	last := reqs[len(reqs)-1]
+	if !last.BodyTruncated || len(last.Body) > maxAuditBody {
+		t.Fatalf("oversized audit record = truncated=%v len=%d", last.BodyTruncated, len(last.Body))
+	}
+	// 之后正常请求仍可用（版本/列表）。
+	okResp := doRequest(t, client, http.MethodGet, srv.URL+"/containers/json", nil)
+	if okResp.StatusCode != 200 {
+		t.Fatalf("list after oversized body = %d", okResp.StatusCode)
+	}
+	readBody(t, okResp)
 }
 
 func TestNoGoroutineLeakAfterClose(t *testing.T) {

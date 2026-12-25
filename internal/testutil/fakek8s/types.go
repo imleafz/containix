@@ -71,6 +71,7 @@ type Fault struct {
 type faultState struct {
 	fault     Fault
 	remaining int
+	gone      bool
 }
 
 type customRoute struct {

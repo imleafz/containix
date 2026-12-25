@@ -125,6 +125,35 @@ func TestFakeRunnerTimeoutBlockAndStartError(t *testing.T) {
 	}
 }
 
+func TestFakeRunnerMatchCallbackReentrant(t *testing.T) {
+	runner := fakehelm.NewFakeRunner()
+	runner.AddRule(fakehelm.Rule{
+		Match: func(cmd fakehelm.Command) bool {
+			// 锁外执行：回调内访问 Runner 不应死锁。
+			_ = runner.Calls()
+			return len(cmd.Args) > 0 && cmd.Args[0] == "reentrant"
+		},
+		Response: fakehelm.Response{Stdout: "ok"},
+	})
+	type outcome struct {
+		res fakehelm.Result
+		err error
+	}
+	ch := make(chan outcome, 1)
+	go func() {
+		res, err := runner.Run(context.Background(), fakehelm.Command{Name: "helm", Args: []string{"reentrant"}})
+		ch <- outcome{res, err}
+	}()
+	select {
+	case out := <-ch:
+		if out.err != nil || string(out.res.Stdout) != "ok" {
+			t.Fatalf("reentrant match run = %+v err=%v", out.res, out.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("FakeRunner.Run deadlocked calling Rule.Match while holding mutex")
+	}
+}
+
 func TestFakeRunnerConcurrent(t *testing.T) {
 	runner := fakehelm.NewFakeRunner()
 	runner.On([]string{"version"}, fakehelm.Response{Stdout: "ok"})
@@ -222,8 +251,17 @@ func TestFakeExecutable(t *testing.T) {
 		t.Fatalf("version --short stdout = %q, want %q", stdout, fakehelm.VersionShort(""))
 	}
 	stdout, _, code, err = buildAndRun(t, cfgPath, logPath, 30*time.Second, "version")
-	if err != nil || code != 0 || stdout != fakehelm.VersionBuildInfo("") {
+	if err != nil || code != 0 || stdout != fakehelm.VersionBuildInfo("") || !strings.Contains(stdout, `KubeClientVersion:"v1.37"`) {
 		t.Fatalf("version: code=%d err=%v stdout=%q", code, err, stdout)
+	}
+	// --template 输出与 Helm 4.3.3 一致：直接 Execute 模板、无额外换行，并暴露 KubeClientVersion。
+	stdout, _, code, err = buildAndRun(t, cfgPath, logPath, 30*time.Second, "version", "--template", "{{.Version}}")
+	if err != nil || code != 0 || stdout != "v4.3.3" {
+		t.Fatalf("version --template: code=%d err=%v stdout=%q", code, err, stdout)
+	}
+	stdout, _, code, err = buildAndRun(t, cfgPath, logPath, 30*time.Second, "version", "--template={{.KubeClientVersion}}:{{.GitTreeState}}")
+	if err != nil || code != 0 || stdout != "v1.37:clean" {
+		t.Fatalf("version --template=: code=%d err=%v stdout=%q", code, err, stdout)
 	}
 	stdout, stderr, code, err = buildAndRun(t, cfgPath, logPath, 30*time.Second, "install", "demo", "chart.tgz", "--namespace", "default")
 	if err != nil || code != 0 || !strings.Contains(stdout, "NAME: demo") || !strings.Contains(stderr, "fake install") {
@@ -247,8 +285,8 @@ func TestFakeExecutable(t *testing.T) {
 	}
 
 	logs := fakehelm.ReadLog(t, logPath)
-	if len(logs) != 6 {
-		t.Fatalf("logged invocations = %d, want 6", len(logs))
+	if len(logs) != 8 {
+		t.Fatalf("logged invocations = %d, want 8", len(logs))
 	}
 	first := logs[0]
 	if len(first.Args()) != 2 || first.Args()[0] != "version" || first.Args()[1] != "--short" {
@@ -315,8 +353,19 @@ func TestFakeExecutableSignalExit(t *testing.T) {
 		t.Fatalf("start fake helm: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for len(fakehelm.ReadLog(t, logPath)) == 0 && time.Now().Before(deadline) {
+	recorded := false
+	for time.Now().Before(deadline) {
+		// 进程可能在写日志行中途被读取：容忍半行 JSONL，先按原始字节等待关键内容。
+		data, _ := os.ReadFile(logPath)
+		if strings.Contains(string(data), `"hang"`) {
+			recorded = true
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !recorded {
+		_ = cmd.Process.Kill()
+		t.Fatal("fake helm did not record invocation before SIGTERM")
 	}
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("signal fake helm: %v", err)
@@ -332,17 +381,26 @@ func TestFakeExecutableSignalExit(t *testing.T) {
 		_ = cmd.Process.Kill()
 		t.Fatal("fake helm did not exit after SIGTERM")
 	}
+	logs := fakehelm.ReadLog(t, logPath)
+	if len(logs) != 1 || len(logs[0].Args()) != 1 || logs[0].Args()[0] != "hang" {
+		t.Fatalf("signal exit log = %+v", logs)
+	}
 }
 
 func TestTemplates(t *testing.T) {
 	if got := fakehelm.VersionShort("4.3.3"); got != "v4.3.3+g0123456\n" {
 		t.Fatalf("VersionShort = %q", got)
 	}
-	if got := fakehelm.VersionPlain("v4.3.3"); got != "v4.3.3\n" {
-		t.Fatalf("VersionPlain = %q", got)
+	if got := fakehelm.VersionPlain("v4.3.3"); got != "v4.3.3" {
+		t.Fatalf("VersionPlain = %q, want no trailing newline", got)
 	}
-	if got := fakehelm.VersionBuildInfo(""); !strings.Contains(got, `Version:"v4.3.3"`) || !strings.Contains(got, `GitTreeState:"clean"`) {
-		t.Fatalf("VersionBuildInfo = %q", got)
+	buildInfo := fakehelm.VersionBuildInfo("")
+	if !strings.Contains(buildInfo, `Version:"v4.3.3"`) || !strings.Contains(buildInfo, `GitTreeState:"clean"`) ||
+		!strings.Contains(buildInfo, `KubeClientVersion:"v1.37"`) {
+		t.Fatalf("VersionBuildInfo = %q", buildInfo)
+	}
+	if custom := fakehelm.VersionBuildInfo("v4.4.0", "v2.0"); !strings.Contains(custom, `Version:"v4.4.0"`) || !strings.Contains(custom, `KubeClientVersion:"v2.0"`) {
+		t.Fatalf("VersionBuildInfo custom = %q", custom)
 	}
 	var list []fakehelm.ReleaseSummary
 	if err := json.Unmarshal([]byte(fakehelm.ListJSON()), &list); err != nil || len(list) != 0 {
@@ -353,10 +411,50 @@ func TestTemplates(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &history); err != nil || len(history) != 1 || history[0].Revision != 1 || history[0].Status != "deployed" {
 		t.Fatalf("HistoryJSON = %q err=%v", raw, err)
 	}
-	if got := fakehelm.StatusText("demo", "default", 2, "failed", "Thu Jan  1 00:00:00 2026"); !strings.Contains(got, "REVISION: 2") || !strings.Contains(got, "STATUS: failed") {
-		t.Fatalf("StatusText = %q", got)
+	statusText := fakehelm.StatusText("demo", "default", 2, "failed", "Thu Jan  1 00:00:00 2026")
+	for _, want := range []string{"NAME: demo", "LAST DEPLOYED: Thu Jan  1 00:00:00 2026", "NAMESPACE: default", "STATUS: failed", "REVISION: 2", "DESCRIPTION: ", "TEST SUITE: None"} {
+		if !strings.Contains(statusText, want) {
+			t.Fatalf("StatusText missing %q: %q", want, statusText)
+		}
 	}
-	if got := fakehelm.InstallOutput("demo", "default", "1", "deployed"); !strings.Contains(got, "NAME: demo") || !strings.Contains(got, "REVISION: 1") {
-		t.Fatalf("InstallOutput = %q", got)
+	install := fakehelm.InstallOutput("demo", "default", "1", "deployed")
+	for _, want := range []string{"NAME: demo", "NAMESPACE: default", "STATUS: deployed", "REVISION: 1", "DESCRIPTION: Install complete", "TEST SUITE: None"} {
+		if !strings.Contains(install, want) {
+			t.Fatalf("InstallOutput missing %q: %q", want, install)
+		}
+	}
+	full := fakehelm.StatusOutput(fakehelm.ReleaseOutput{
+		Name: "demo", Namespace: "team", Status: "deployed", Revision: "3",
+		LastDeployed: "Thu Jan  1 00:00:00 2026", ShowMetadata: true,
+		ChartName: "demo", ChartVersion: "1.2.3", AppVersion: "4.5.6",
+		Description: "Upgrade complete", TestSuite: "demo-test", Notes: "visit https://example.invalid\n",
+	})
+	for _, want := range []string{"CHART: demo", "VERSION: 1.2.3", "APP_VERSION: 4.5.6", "DESCRIPTION: Upgrade complete", "TEST SUITE: demo-test", "NOTES:\nvisit https://example.invalid"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("StatusOutput missing %q: %q", want, full)
+		}
+	}
+	hidden := fakehelm.StatusOutput(fakehelm.ReleaseOutput{Name: "demo", Notes: "secret-ish note", HideNotes: true})
+	if strings.Contains(hidden, "NOTES:") {
+		t.Fatalf("HideNotes did not suppress NOTES: %q", hidden)
+	}
+}
+
+func TestWriteConfigTightensExistingFileMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("setup mode = %v %v", info, err)
+	}
+	fakehelm.WriteConfig(t, path, fakehelm.DefaultConfig(filepath.Join(dir, "log.jsonl")))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("WriteConfig did not tighten existing file mode: got %o, want 600", info.Mode().Perm())
 	}
 }

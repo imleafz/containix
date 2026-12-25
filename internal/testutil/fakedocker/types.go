@@ -176,6 +176,7 @@ type Fault struct {
 type faultState struct {
 	fault     Fault
 	remaining int // <0 无限
+	gone      bool
 }
 
 type customRoute struct {

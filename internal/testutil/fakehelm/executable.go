@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +101,10 @@ func WriteConfig(t testing.TB, path string, cfg Config) string {
 	data = append(data, '\n')
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("fakehelm: write config %s: %v", path, err)
+	}
+	// os.WriteFile 仅在创建时应用 mode；对已存在文件显式收紧到 0600。
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("fakehelm: chmod config %s: %v", path, err)
 	}
 	return path
 }
@@ -199,6 +204,9 @@ const (
 	DefaultVersion   = "v4.3.3"
 	DefaultCommit    = "0123456789abcdef0123456789abcdef01234567"
 	DefaultGoVersion = "go1.27.5"
+	// DefaultKubeClientVersion 对应 Helm 4.3.3 go.mod 构建所用 k8s.io/client-go v0.37.2：
+	// Helm internal/version.Get 以 client-go major+1/minor 生成 "v1.37"。
+	DefaultKubeClientVersion = "v1.37"
 )
 
 func normalizeVersion(version string) string {
@@ -223,16 +231,23 @@ func VersionShort(version string) string {
 	return fmt.Sprintf("%s+g%s\n", v, commit)
 }
 
-// VersionBuildInfo 返回不带 --short 时 `helm version` 的 BuildInfo 文本格式（含换行）。
-func VersionBuildInfo(version string) string {
+// VersionBuildInfo 返回不带 --short 时 `helm version` 的 BuildInfo 文本格式（含换行），
+// 字段顺序/格式与 Helm 4.3.3 `fmt.Sprintf("%#v", version.Get())` 对齐；
+// 可选 kubeClientVersion 省略时使用 DefaultKubeClientVersion。
+func VersionBuildInfo(version string, kubeClientVersion ...string) string {
 	v := normalizeVersion(version)
-	return fmt.Sprintf("version.BuildInfo{Version:%q, GitCommit:%q, GitTreeState:%q, GoVersion:%q}\n",
-		v, DefaultCommit, "clean", DefaultGoVersion)
+	kubeClient := DefaultKubeClientVersion
+	if len(kubeClientVersion) > 0 && strings.TrimSpace(kubeClientVersion[0]) != "" {
+		kubeClient = strings.TrimSpace(kubeClientVersion[0])
+	}
+	return fmt.Sprintf("version.BuildInfo{Version:%q, GitCommit:%q, GitTreeState:%q, GoVersion:%q, KubeClientVersion:%q}\n",
+		v, DefaultCommit, "clean", DefaultGoVersion, kubeClient)
 }
 
-// VersionPlain 返回 `helm version --template '{{.Version}}'` 风格的纯版本输出（含换行）。
+// VersionPlain 返回 `helm version --template '{{.Version}}'` 风格的纯版本输出；
+// 与 Helm 4.3.3 pkg/cmd/version.go（直接 text/template Execute，无额外换行）一致，不带换行。
 func VersionPlain(version string) string {
-	return normalizeVersion(version) + "\n"
+	return normalizeVersion(version)
 }
 
 // ReleaseSummary 对齐 `helm list -o json` 的单个元素（revision 为字符串）。
@@ -281,26 +296,75 @@ func HistoryJSON(entries ...HistoryEntry) string {
 	return string(data) + "\n"
 }
 
-// StatusText 生成 `helm status` 表格输出（NAME/NAMESPACE/STATUS/REVISION 等固定行）。
-func StatusText(name, namespace string, revision int, status, lastDeployed string) string {
+// ReleaseOutput 构造与 Helm 4.3.3 statusPrinter.WriteTable 字段/顺序对齐的表格输出。
+// 这是最小子集模板：不包含 RESOURCES、debug 的 USER-SUPPLIED/COMPUTED VALUES、
+// HOOKS/MANIFEST 等部分；Notes 非空且 HideNotes=false 时输出 NOTES 段。
+type ReleaseOutput struct {
+	Name         string
+	Namespace    string
+	Status       string
+	Revision     string
+	LastDeployed string
+	// ShowMetadata 对应 status --show-resources 等显示 CHART/VERSION/APP_VERSION。
+	ShowMetadata bool
+	ChartName    string
+	ChartVersion string
+	AppVersion   string
+	Description  string
+	// TestSuite 为空或 None 时输出 "TEST SUITE: None"。
+	TestSuite string
+	Notes     string
+	HideNotes bool
+}
+
+// StatusOutput 生成 Helm statusPrinter.WriteTable 风格的输出（最小子集，见 ReleaseOutput）。
+func StatusOutput(o ReleaseOutput) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "NAME: %s\n", name)
-	if lastDeployed != "" {
-		fmt.Fprintf(&b, "LAST DEPLOYED: %s\n", lastDeployed)
+	fmt.Fprintf(&b, "NAME: %s\n", o.Name)
+	if o.LastDeployed != "" {
+		fmt.Fprintf(&b, "LAST DEPLOYED: %s\n", o.LastDeployed)
 	}
-	fmt.Fprintf(&b, "NAMESPACE: %s\n", namespace)
-	fmt.Fprintf(&b, "STATUS: %s\n", status)
-	fmt.Fprintf(&b, "REVISION: %d\n", revision)
+	fmt.Fprintf(&b, "NAMESPACE: %s\n", o.Namespace)
+	fmt.Fprintf(&b, "STATUS: %s\n", o.Status)
+	fmt.Fprintf(&b, "REVISION: %s\n", o.Revision)
+	if o.ShowMetadata {
+		fmt.Fprintf(&b, "CHART: %s\n", o.ChartName)
+		fmt.Fprintf(&b, "VERSION: %s\n", o.ChartVersion)
+		fmt.Fprintf(&b, "APP_VERSION: %s\n", o.AppVersion)
+	}
+	fmt.Fprintf(&b, "DESCRIPTION: %s\n", o.Description)
+	if strings.TrimSpace(o.TestSuite) == "" || strings.EqualFold(strings.TrimSpace(o.TestSuite), "none") {
+		fmt.Fprintln(&b, "TEST SUITE: None")
+	} else {
+		fmt.Fprintf(&b, "TEST SUITE: %s\n", o.TestSuite)
+	}
+	if !o.HideNotes && strings.TrimSpace(o.Notes) != "" {
+		fmt.Fprintf(&b, "NOTES:\n%s\n", strings.TrimSpace(o.Notes))
+	}
 	return b.String()
 }
 
-// InstallOutput 生成安装/升级成功的命令输出。
+// StatusText 生成最小子集 `helm status` 输出（NAME/可选 LAST DEPLOYED/NAMESPACE/
+// STATUS/REVISION/DESCRIPTION/TEST SUITE；不含 CHART/RESOURCES/NOTES 等，完整字段用 StatusOutput）。
+func StatusText(name, namespace string, revision int, status, lastDeployed string) string {
+	return StatusOutput(ReleaseOutput{
+		Name:         name,
+		Namespace:    namespace,
+		Status:       status,
+		Revision:     strconv.Itoa(revision),
+		LastDeployed: lastDeployed,
+	})
+}
+
+// InstallOutput 生成最小子集安装输出（含 DESCRIPTION: Install complete 与 TEST SUITE: None；
+// 不含 NOTES；需要 notes/chart 元数据等使用 StatusOutput）。
 func InstallOutput(name, namespace, revision, status string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "NAME: %s\n", name)
-	fmt.Fprintf(&b, "LAST DEPLOYED: %s\n", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.ANSIC))
-	fmt.Fprintf(&b, "NAMESPACE: %s\n", namespace)
-	fmt.Fprintf(&b, "STATUS: %s\n", status)
-	fmt.Fprintf(&b, "REVISION: %s\n", revision)
-	return b.String()
+	return StatusOutput(ReleaseOutput{
+		Name:         name,
+		Namespace:    namespace,
+		Status:       status,
+		Revision:     revision,
+		LastDeployed: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.ANSIC),
+		Description:  "Install complete",
+	})
 }

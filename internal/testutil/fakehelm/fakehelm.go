@@ -76,10 +76,15 @@ type Rule struct {
 	Response Response
 }
 
+type ruleEntry struct {
+	rule Rule
+	used bool
+}
+
 // FakeRunner 是并发安全的进程内假 CLI。
 type FakeRunner struct {
 	mu       sync.Mutex
-	rules    []Rule
+	rules    []*ruleEntry
 	calls    []Command
 	fallback *Response
 	now      func() time.Time
@@ -106,7 +111,7 @@ func (f *FakeRunner) WithClock(now func() time.Time) *FakeRunner {
 func (f *FakeRunner) AddRule(rule Rule) *FakeRunner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.rules = append(f.rules, rule)
+	f.rules = append(f.rules, &ruleEntry{rule: rule})
 	return f
 }
 
@@ -158,6 +163,7 @@ func (f *FakeRunner) Reset() {
 }
 
 // Run 记录调用、匹配规则并模拟输出/退出码/延迟/超时/启动错误。
+// 用户 Rule.Match 谓词在锁外执行，允许安全回调 Runner 的 Calls/Reset 等方法。
 func (f *FakeRunner) Run(ctx context.Context, cmd Command) (Result, error) {
 	start := time.Now()
 	f.mu.Lock()
@@ -165,13 +171,47 @@ func (f *FakeRunner) Run(ctx context.Context, cmd Command) (Result, error) {
 		start = f.now()
 	}
 	f.calls = append(f.calls, cloneCommand(cmd))
-	resp, matched := f.matchLocked(cmd)
+	snapshot := make([]*ruleEntry, 0, len(f.rules))
+	for _, entry := range f.rules {
+		if entry.rule.Once && entry.used {
+			continue
+		}
+		snapshot = append(snapshot, entry)
+	}
 	var fallback *Response
 	if f.fallback != nil {
 		cp := *f.fallback
 		fallback = &cp
 	}
 	f.mu.Unlock()
+
+	var (
+		resp    Response
+		matched bool
+	)
+	for _, entry := range snapshot {
+		if !ruleMatches(entry.rule, cmd) {
+			continue
+		}
+		f.mu.Lock()
+		if entry.rule.Once {
+			if entry.used {
+				f.mu.Unlock()
+				continue
+			}
+			entry.used = true
+			for i, cur := range f.rules {
+				if cur == entry {
+					f.rules = slices.Delete(f.rules, i, i+1)
+					break
+				}
+			}
+		}
+		resp = entry.rule.Response
+		f.mu.Unlock()
+		matched = true
+		break
+	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return Result{Duration: f.since(start)}, ctxErr
@@ -222,20 +262,6 @@ func (f *FakeRunner) since(start time.Time) time.Duration {
 		return 0
 	}
 	return d
-}
-
-func (f *FakeRunner) matchLocked(cmd Command) (Response, bool) {
-	for i := range f.rules {
-		if !ruleMatches(f.rules[i], cmd) {
-			continue
-		}
-		resp := f.rules[i].Response
-		if f.rules[i].Once {
-			f.rules = slices.Delete(f.rules, i, i+1)
-		}
-		return resp, true
-	}
-	return Response{}, false
 }
 
 func ruleMatches(rule Rule, cmd Command) bool {

@@ -103,15 +103,21 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var untilC <-chan time.Time
+	var (
+		untilC    <-chan time.Time
+		untilTick <-chan time.Time
+	)
 	if untilSet {
-		d := time.Until(until)
-		if d <= 0 {
+		if d := until.Sub(s.now()); d <= 0 {
 			return
+		} else if d < 24*time.Hour {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			untilC = timer.C
 		}
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		untilC = timer.C
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		untilTick = ticker.C
 	}
 	for {
 		select {
@@ -127,6 +133,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-untilC:
 			return
+		case <-untilTick:
+			// 使用注入时钟判断 until（test 可推进 fake clock 立即结束流）。
+			if !s.now().Before(until) {
+				return
+			}
 		}
 	}
 }

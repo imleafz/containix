@@ -731,39 +731,31 @@ func TestWatchStreamFilterReplayBookmarkAndDisconnect(t *testing.T) {
 	_ = resp.Body.Close()
 	cancel()
 
-	// 历史回放：从 baseRV 之后重放 c1/c2 ADDED，并按 labelSelector 过滤。
+	// 历史回放：从 baseRV 之后按 labelSelector=app=demo 精确重放 c1/c2 的 ADDED。
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
-	replayURL := srv.URL + "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=" + url.QueryEscape(baseRV)
+	replayURL := srv.URL + "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=" + url.QueryEscape(baseRV) + "&labelSelector=" + url.QueryEscape("app=demo")
 	resp2, dec2 := openWatch(ctx2, replayURL)
 	if err := s.WaitWatchers(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
-	seen := map[string]string{}
-	for i := 0; i < 2; i++ {
+	for _, want := range []string{"c1", "c2"} {
 		ev, err := nextEvent(t, dec2)
 		if err != nil {
-			t.Fatalf("replay event %d: %v", i, err)
+			t.Fatalf("replay event for %s: %v", want, err)
 		}
-		if ev.Type != "ADDED" {
-			// 其他测试已在 baseRV 后创建过对象（按名称排序可能包含其他创建）；只收集 ConfigMap。
-			continue
+		if ev.Type != "ADDED" || metaString(ev.Object, "name") != want {
+			t.Fatalf("replay event = type %q name %q, want ADDED %q", ev.Type, metaString(ev.Object, "name"), want)
 		}
-		seen[metaString(ev.Object, "name")] = ev.Type
 	}
-	if seen["c1"] != "ADDED" || seen["c2"] != "ADDED" {
-		t.Fatalf("replay seen = %v", seen)
+	// 回放后活流继续：新建 c3（同 label）应作为紧随其后的唯一事件接收。
+	createCM("default", "c3", map[string]any{"app": "demo"})
+	ev, err = nextEvent(t, dec2)
+	if err != nil {
+		t.Fatalf("live after replay: %v", err)
 	}
-	// 回放后活流继续：新建 c3 应接收。
-	createCM("default", "c3", nil)
-	for {
-		ev, err := nextEvent(t, dec2)
-		if err != nil {
-			t.Fatalf("live after replay: %v", err)
-		}
-		if metaString(ev.Object, "name") == "c3" && ev.Type == "ADDED" {
-			break
-		}
+	if ev.Type != "ADDED" || metaString(ev.Object, "name") != "c3" {
+		t.Fatalf("live after replay event = type %q name %q, want ADDED c3", ev.Type, metaString(ev.Object, "name"))
 	}
 	// DisconnectWatches 断开所有活跃 watch。
 	s.DisconnectWatches()
@@ -797,12 +789,380 @@ func TestWatchStreamFilterReplayBookmarkAndDisconnect(t *testing.T) {
 	}
 	cancel4()
 
-	// 无效参数。
+	// 无效参数与未来 resourceVersion（真实 apiserver storage 语义：504 Timeout + Too large resource version）。
 	respBad, _ := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=abc", nil)
 	if respBad.StatusCode != 400 {
 		t.Fatalf("bad watch rv = %d", respBad.StatusCode)
 	}
+	respNeg, _ := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=-1", nil)
+	if respNeg.StatusCode != 400 {
+		t.Fatalf("negative watch rv = %d", respNeg.StatusCode)
+	}
+	futureRV := "999999"
+	respFuture, bodyFuture := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps?watch=true&resourceVersion="+futureRV, nil)
+	if respFuture.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("future watch rv status = %d body=%s", respFuture.StatusCode, bodyFuture)
+	}
+	if reason, msg, code := statusOf(t, bodyFuture); reason != "Timeout" || !strings.Contains(msg, "Too large resource version: 999999") || code != 504 {
+		t.Fatalf("future rv status = %q %q %v", reason, msg, code)
+	}
 	_ = cm
+}
+
+// TestWatchSelectorTransitionSynthesizesDeleted 验证带选择器的 live watch
+// 在对象仍存在但不再匹配选择器时收到合成 DELETED，重新匹配时收到 ADDED。
+func TestWatchSelectorTransitionSynthesizesDeleted(t *testing.T) {
+	s := New()
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+
+	create := func(name string, labels map[string]any) map[string]any {
+		t.Helper()
+		resp, body := req(t, client, http.MethodPost, srv.URL+"/api/v1/namespaces/default/configmaps", jsonBody(t, map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": name, "labels": labels},
+		}))
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", name, resp.StatusCode, body)
+		}
+		return decodeMap(t, body)
+	}
+	cm := create("transition", map[string]any{"app": "demo", "keep": "1"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	watchURL := srv.URL + "/api/v1/namespaces/default/configmaps?watch=true&labelSelector=" + url.QueryEscape("app=demo")
+	watchReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, watchURL, nil)
+	resp, err := client.Do(watchReq)
+	if err != nil {
+		t.Fatalf("open watch: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if err := s.WaitWatchers(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(resp.Body)
+	next := func() WatchEvent {
+		t.Helper()
+		type result struct {
+			ev  WatchEvent
+			err error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			var ev WatchEvent
+			err := dec.Decode(&ev)
+			ch <- result{ev, err}
+		}()
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Fatalf("decode event: %v", r.err)
+			}
+			return r.ev
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out reading watch event")
+			return WatchEvent{}
+		}
+	}
+
+	// 仍匹配的更新 -> MODIFIED。
+	cm["data"] = map[string]any{"v": "1"}
+	respPut, _ := req(t, client, http.MethodPut, srv.URL+"/api/v1/namespaces/default/configmaps/transition", jsonBody(t, cm))
+	if respPut.StatusCode != 200 {
+		t.Fatalf("update matching = %d", respPut.StatusCode)
+	}
+	if ev := next(); ev.Type != "MODIFIED" || metaString(ev.Object, "name") != "transition" {
+		t.Fatalf("matching update event = %s %s", ev.Type, metaString(ev.Object, "name"))
+	}
+
+	// 改为不匹配：对象仍存在，但应合成 DELETED（携带旧对象）。
+	obj := decodeMap(t, func() []byte {
+		_, b := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps/transition", nil)
+		return b
+	}())
+	obj["metadata"].(map[string]any)["labels"] = map[string]any{"app": "other", "keep": "1"}
+	respPut, bodyPut := req(t, client, http.MethodPut, srv.URL+"/api/v1/namespaces/default/configmaps/transition", jsonBody(t, obj))
+	if respPut.StatusCode != 200 {
+		t.Fatalf("update non-matching = %d %s", respPut.StatusCode, bodyPut)
+	}
+	ev := next()
+	if ev.Type != "DELETED" || metaString(ev.Object, "name") != "transition" {
+		t.Fatalf("selector-out event = %s %s", ev.Type, metaString(ev.Object, "name"))
+	}
+	if labels, _ := ev.Object["metadata"].(map[string]any)["labels"].(map[string]any); labels["app"] != "demo" {
+		t.Fatalf("synthesized DELETED should carry previous matching object, got labels=%v", labels)
+	}
+
+	// 再次匹配：合成 ADDED。
+	obj = decodeMap(t, func() []byte {
+		_, b := req(t, client, http.MethodGet, srv.URL+"/api/v1/namespaces/default/configmaps/transition", nil)
+		return b
+	}())
+	obj["metadata"].(map[string]any)["labels"] = map[string]any{"app": "demo", "keep": "2"}
+	respPut, bodyPut = req(t, client, http.MethodPut, srv.URL+"/api/v1/namespaces/default/configmaps/transition", jsonBody(t, obj))
+	if respPut.StatusCode != 200 {
+		t.Fatalf("update re-matching = %d %s", respPut.StatusCode, bodyPut)
+	}
+	if ev := next(); ev.Type != "ADDED" || metaString(ev.Object, "name") != "transition" {
+		t.Fatalf("selector-in event = %s %s", ev.Type, metaString(ev.Object, "name"))
+	}
+
+	// 匹配状态下删除 -> DELETED。
+	respDel, _ := req(t, client, http.MethodDelete, srv.URL+"/api/v1/namespaces/default/configmaps/transition", nil)
+	if respDel.StatusCode != 200 {
+		t.Fatalf("delete = %d", respDel.StatusCode)
+	}
+	if ev := next(); ev.Type != "DELETED" || metaString(ev.Object, "name") != "transition" {
+		t.Fatalf("delete event = %s %s", ev.Type, metaString(ev.Object, "name"))
+	}
+}
+
+// TestJSONPatchArrayAndRFC6902Semantics 覆盖 RFC 6902 数组 add 插入/追加、越界、replace/remove
+// 与父路径缺失拒绝。
+func TestJSONPatchArrayAndRFC6902Semantics(t *testing.T) {
+	s := New()
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+	container := func(name string) map[string]any {
+		return map[string]any{"name": name, "image": "busybox"}
+	}
+	deploy := map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": "patcharr"},
+		"spec": map[string]any{
+			"replicas": 1,
+			"template": map[string]any{
+				"spec": map[string]any{"containers": []any{container("a"), container("b")}},
+			},
+		},
+	}
+	resp, body := req(t, client, http.MethodPost, srv.URL+"/apis/apps/v1/namespaces/default/deployments", jsonBody(t, deploy))
+	if resp.StatusCode != 201 {
+		t.Fatalf("create deployment = %d %s", resp.StatusCode, body)
+	}
+	names := func(respBody []byte) []string {
+		doc := decodeMap(t, respBody)
+		containers := doc["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+		out := make([]string, len(containers))
+		for i, item := range containers {
+			out[i] = item.(map[string]any)["name"].(string)
+		}
+		return out
+	}
+	eq := func(got []string, want ...string) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+	patch := func(contentType, raw string) (*http.Response, []byte) {
+		t.Helper()
+		return req(t, client, http.MethodPatch, srv.URL+"/apis/apps/v1/namespaces/default/deployments/patcharr", []byte(raw), map[string]string{"Content-Type": contentType})
+	}
+
+	// add 指定索引：插入并后移。
+	resp, body = patch("application/json-patch+json", `[{"op":"add","path":"/spec/template/spec/containers/1","value":{"name":"mid","image":"busybox"}}]`)
+	if resp.StatusCode != 200 || !eq(names(body), "a", "mid", "b") {
+		t.Fatalf("add at index: %d %v %s", resp.StatusCode, names(body), body)
+	}
+	// add 索引 == len：追加。
+	resp, body = patch("application/json-patch+json", `[{"op":"add","path":"/spec/template/spec/containers/3","value":{"name":"end","image":"busybox"}}]`)
+	if resp.StatusCode != 200 || !eq(names(body), "a", "mid", "b", "end") {
+		t.Fatalf("add at len: %d %v", resp.StatusCode, names(body))
+	}
+	// add "-"：追加。
+	resp, body = patch("application/json-patch+json", `[{"op":"add","path":"/spec/template/spec/containers/-","value":{"name":"dash","image":"busybox"}}]`)
+	if resp.StatusCode != 200 || !eq(names(body), "a", "mid", "b", "end", "dash") {
+		t.Fatalf("add dash: %d %v", resp.StatusCode, names(body))
+	}
+	// add 越界（len+1）-> 422。
+	resp, body = patch("application/json-patch+json", `[{"op":"add","path":"/spec/template/spec/containers/6","value":{"name":"bad"}}]`)
+	if resp.StatusCode != 422 {
+		t.Fatalf("add out of range: %d %s", resp.StatusCode, body)
+	}
+	// replace 指定索引：替换不改变长度。
+	resp, body = patch("application/json-patch+json", `[{"op":"replace","path":"/spec/template/spec/containers/1","value":{"name":"MID","image":"busybox"}}]`)
+	if resp.StatusCode != 200 || !eq(names(body), "a", "MID", "b", "end", "dash") {
+		t.Fatalf("replace index: %d %v", resp.StatusCode, names(body))
+	}
+	// replace 越界、"-"、缺失父路径/键 -> 422。
+	for _, raw := range []string{
+		`[{"op":"replace","path":"/spec/template/spec/containers/9","value":{"name":"x"}}]`,
+		`[{"op":"replace","path":"/spec/template/spec/containers/-","value":{"name":"x"}}]`,
+		`[{"op":"replace","path":"/spec/nonexistent","value":1}]`,
+		`[{"op":"add","path":"/spec/missing/child","value":1}]`,
+	} {
+		resp, body = patch("application/json-patch+json", raw)
+		if resp.StatusCode != 422 {
+			t.Fatalf("invalid patch %s = %d %s", raw, resp.StatusCode, body)
+		}
+	}
+	// remove 指定索引：删除并前移。
+	resp, body = patch("application/json-patch+json", `[{"op":"remove","path":"/spec/template/spec/containers/2"}]`)
+	if resp.StatusCode != 200 || !eq(names(body), "a", "MID", "end", "dash") {
+		t.Fatalf("remove index: %d %v", resp.StatusCode, names(body))
+	}
+	for _, raw := range []string{
+		`[{"op":"remove","path":"/spec/template/spec/containers/9"}]`,
+		`[{"op":"remove","path":"/spec/template/spec/containers/-"}]`,
+	} {
+		resp, body = patch("application/json-patch+json", raw)
+		if resp.StatusCode != 422 {
+			t.Fatalf("invalid remove %s = %d %s", raw, resp.StatusCode, body)
+		}
+	}
+	// test 操作成功/失败。
+	resp, _ = patch("application/json-patch+json", `[{"op":"test","path":"/spec/template/spec/containers/0/name","value":"a"}]`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("test op success status = %d", resp.StatusCode)
+	}
+	resp, _ = patch("application/json-patch+json", `[{"op":"test","path":"/spec/template/spec/containers/0/name","value":"wrong"}]`)
+	if resp.StatusCode != 422 {
+		t.Fatalf("test op failure status = %d", resp.StatusCode)
+	}
+
+	// handlePutScale 使用同一 JSON Patch 实现：对象 add 生效。
+	resp, body = req(t, client, http.MethodPatch, srv.URL+"/apis/apps/v1/namespaces/default/deployments/patcharr/scale",
+		[]byte(`[{"op":"add","path":"/spec/replicas","value":7}]`), map[string]string{"Content-Type": "application/json-patch+json"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("scale json patch = %d %s", resp.StatusCode, body)
+	}
+	if scale := decodeMap(t, body); scale["spec"].(map[string]any)["replicas"].(float64) != 7 {
+		t.Fatalf("scale json patch replicas = %v", scale["spec"])
+	}
+	// 数组路径缺失父级同样拒绝。
+	resp, body = req(t, client, http.MethodPatch, srv.URL+"/apis/apps/v1/namespaces/default/deployments/patcharr/scale",
+		[]byte(`[{"op":"add","path":"/spec/missing/arr/0","value":1}]`), map[string]string{"Content-Type": "application/json-patch+json"})
+	if resp.StatusCode != 422 {
+		t.Fatalf("scale json patch missing parent = %d %s", resp.StatusCode, body)
+	}
+}
+
+// TestScaleDryRunAndResourceVersionConflict 覆盖 scale 子资源的 dryRun=All 与
+// 乐观并发 resourceVersion 409。
+func TestScaleDryRunAndResourceVersionConflict(t *testing.T) {
+	s := New()
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+	deploy := map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": "scaled"},
+		"spec":     map[string]any{"replicas": 2},
+	}
+	resp, body := req(t, client, http.MethodPost, srv.URL+"/apis/apps/v1/namespaces/default/deployments", jsonBody(t, deploy))
+	if resp.StatusCode != 201 {
+		t.Fatalf("create deployment = %d %s", resp.StatusCode, body)
+	}
+	scaleURL := srv.URL + "/apis/apps/v1/namespaces/default/deployments/scaled/scale"
+	deployURL := srv.URL + "/apis/apps/v1/namespaces/default/deployments/scaled"
+	listRV := func() string {
+		t.Helper()
+		_, b := req(t, client, http.MethodGet, srv.URL+"/apis/apps/v1/namespaces/default/deployments", nil)
+		return decodeMap(t, b)["metadata"].(map[string]any)["resourceVersion"].(string)
+	}
+	currentReplicas := func() (int64, string) {
+		t.Helper()
+		_, b := req(t, client, http.MethodGet, deployURL, nil)
+		doc := decodeMap(t, b)
+		return int64(doc["spec"].(map[string]any)["replicas"].(float64)), metaString(doc, "resourceVersion")
+	}
+
+	_, b := req(t, client, http.MethodGet, scaleURL, nil)
+	scale := decodeMap(t, b)
+	rv1 := metaString(scale, "resourceVersion")
+	listBefore := listRV()
+	scale["spec"].(map[string]any)["replicas"] = 3
+	resp, body = req(t, client, http.MethodPut, scaleURL, jsonBody(t, scale))
+	if resp.StatusCode != 200 {
+		t.Fatalf("scale put = %d %s", resp.StatusCode, body)
+	}
+	updatedScale := decodeMap(t, body)
+	rv2 := metaString(updatedScale, "resourceVersion")
+	if rv2 == rv1 || updatedScale["spec"].(map[string]any)["replicas"].(float64) != 3 {
+		t.Fatalf("scale after put = %v", updatedScale)
+	}
+	if listRV() == listBefore {
+		t.Fatal("scale put did not advance resourceVersion")
+	}
+	if replicas, _ := currentReplicas(); replicas != 3 {
+		t.Fatalf("deployment replicas after scale put = %d", replicas)
+	}
+
+	// 过期 resourceVersion 的 PUT -> 409，对象未变。
+	stale := decodeMap(t, jsonBody(t, updatedScale))
+	stale["metadata"].(map[string]any)["resourceVersion"] = rv1
+	stale["spec"].(map[string]any)["replicas"] = 9
+	rvBefore := listRV()
+	resp, body = req(t, client, http.MethodPut, scaleURL, jsonBody(t, stale))
+	if resp.StatusCode != 409 {
+		t.Fatalf("stale scale put = %d %s", resp.StatusCode, body)
+	}
+	if reason, _, _ := statusOf(t, body); reason != "Conflict" {
+		t.Fatalf("stale scale put reason = %q", reason)
+	}
+	if rvAfter := listRV(); rvAfter != rvBefore {
+		t.Fatalf("stale scale put advanced RV: %s -> %s", rvBefore, rvAfter)
+	}
+	if replicas, _ := currentReplicas(); replicas != 3 {
+		t.Fatalf("stale scale put mutated replicas: %d", replicas)
+	}
+
+	// PATCH 带过期 metadata.resourceVersion -> 409。
+	resp, body = req(t, client, http.MethodPatch, scaleURL,
+		jsonBody(t, map[string]any{"metadata": map[string]any{"resourceVersion": rv1}, "spec": map[string]any{"replicas": 8}}),
+		map[string]string{"Content-Type": "application/merge-patch+json"})
+	if resp.StatusCode != 409 {
+		t.Fatalf("stale scale patch = %d %s", resp.StatusCode, body)
+	}
+	if replicas, _ := currentReplicas(); replicas != 3 {
+		t.Fatalf("stale scale patch mutated replicas: %d", replicas)
+	}
+
+	// dryRun=All PUT/PATCH：返回预览，不写对象、不递增 RV、不发 watch。
+	_, b = req(t, client, http.MethodGet, scaleURL, nil)
+	scale = decodeMap(t, b)
+	scale["spec"].(map[string]any)["replicas"] = 7
+	rvDry := listRV()
+	s.mu.Lock()
+	historyBefore := len(s.history)
+	s.mu.Unlock()
+	resp, body = req(t, client, http.MethodPut, scaleURL+"?dryRun=All", jsonBody(t, scale))
+	if resp.StatusCode != 200 || decodeMap(t, body)["spec"].(map[string]any)["replicas"].(float64) != 7 {
+		t.Fatalf("dryRun scale put = %d %s", resp.StatusCode, body)
+	}
+	if listRV() != rvDry {
+		t.Fatal("dryRun scale put advanced RV")
+	}
+	resp, body = req(t, client, http.MethodPatch, scaleURL+"?dryRun=All",
+		[]byte(`{"spec":{"replicas":6}}`), map[string]string{"Content-Type": "application/merge-patch+json"})
+	if resp.StatusCode != 200 || decodeMap(t, body)["spec"].(map[string]any)["replicas"].(float64) != 6 {
+		t.Fatalf("dryRun scale patch = %d %s", resp.StatusCode, body)
+	}
+	s.mu.Lock()
+	historyAfter := len(s.history)
+	s.mu.Unlock()
+	if historyAfter != historyBefore {
+		t.Fatalf("dryRun scale emitted watch events: history %d -> %d", historyBefore, historyAfter)
+	}
+	if listRV() != rvDry || func() int64 { r, _ := currentReplicas(); return r }() != 3 {
+		t.Fatal("dryRun scale patch persisted state")
+	}
+
+	// 非 dryRun PATCH（省略 RV 保持宽松）成功落库。
+	resp, body = req(t, client, http.MethodPatch, scaleURL,
+		[]byte(`{"spec":{"replicas":4}}`), map[string]string{"Content-Type": "application/merge-patch+json"})
+	if resp.StatusCode != 200 || decodeMap(t, body)["spec"].(map[string]any)["replicas"].(float64) != 4 {
+		t.Fatalf("scale patch = %d %s", resp.StatusCode, body)
+	}
+	if replicas, _ := currentReplicas(); replicas != 4 {
+		t.Fatalf("scale patch replicas = %d", replicas)
+	}
 }
 
 func TestPodLogsTailFollowPreviousAndValidation(t *testing.T) {
@@ -1148,6 +1508,85 @@ func TestPodExecWebSocketEchoPingCloseAndErrors(t *testing.T) {
 	_ = gconn.Close()
 }
 
+func TestPodExecWebSocketFragmentsControlAndLimits(t *testing.T) {
+	s := New(WithExecMaxMessageBytes(16))
+	srv := s.ServeTCP(t)
+	client := srv.Client()
+	pod := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"name": "execpod"},
+		"spec":     map[string]any{"containers": []any{map[string]any{"name": "app", "image": "busybox"}}},
+	}
+	resp, body := req(t, client, http.MethodPost, srv.URL+"/api/v1/namespaces/default/pods", jsonBody(t, pod))
+	if resp.StatusCode != 201 {
+		t.Fatalf("create pod = %d %s", resp.StatusCode, body)
+	}
+	u, _ := url.Parse(srv.URL)
+	addr := u.Host
+	query := "command=sh&stdin=true&stdout=true&container=app"
+
+	// ping 穿插在分片之间：pong 之后 continuation 仍正确拼接并回显。
+	conn, br, head := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+	if !strings.Contains(head, " 101 ") {
+		t.Fatalf("handshake = %q", head)
+	}
+	writeClientWSFrame(t, conn, false, 0x2, append([]byte{0}, []byte("hel")...))
+	writeClientWSFrame(t, conn, true, 0x9, []byte("mid-ping"))
+	op, payload, err := readServerWSFrame(t, br)
+	if err != nil || op != 0xA || string(payload) != "mid-ping" {
+		t.Fatalf("interleaved ping reply = op=%d payload=%q err=%v", op, payload, err)
+	}
+	writeClientWSFrame(t, conn, true, 0x0, []byte("lo!"))
+	op, payload, err = readServerWSFrame(t, br)
+	if err != nil || op != 0x2 || len(payload) != 7 || payload[0] != 1 || string(payload[1:]) != "hello!" {
+		t.Fatalf("interleaved fragment echo = op=%d payload=%q err=%v", op, payload, err)
+	}
+	_ = conn.Close()
+
+	// 分片中途 close：服务器响应 close 并结束连接。
+	conn2, br2, head2 := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+	if !strings.Contains(head2, " 101 ") {
+		t.Fatalf("handshake2 = %q", head2)
+	}
+	writeClientWSFrame(t, conn2, false, 0x2, append([]byte{0}, []byte("half")...))
+	writeClientWSFrame(t, conn2, true, 0x8, []byte{0x03, 0xE8})
+	op, payload, err = readServerWSFrame(t, br2)
+	if err != nil || op != 0x8 {
+		t.Fatalf("close mid-fragment reply = op=%d payload=%v err=%v", op, payload, err)
+	}
+	if len(payload) >= 2 && binary.BigEndian.Uint16(payload[:2]) != 1000 {
+		t.Fatalf("close mid-fragment code = %d", binary.BigEndian.Uint16(payload[:2]))
+	}
+	_ = conn2.Close()
+
+	// 意外 continuation（无起始分片）-> 协议错误 1002。
+	conn3, br3, _ := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+	writeClientWSFrame(t, conn3, true, 0x0, []byte("orphan"))
+	op, payload, err = readServerWSFrame(t, br3)
+	if err != nil || op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1002 {
+		t.Fatalf("orphan continuation reply = op=%d payload=%v err=%v", op, payload, err)
+	}
+	_ = conn3.Close()
+
+	// 跨分片累计超过上限（16 字节）-> 1009；单帧超限同样 1009。
+	conn4, br4, _ := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+	writeClientWSFrame(t, conn4, false, 0x2, append([]byte{0}, []byte("123456789")...)) // 10 字节
+	writeClientWSFrame(t, conn4, true, 0x0, []byte("abcdefghij"))                       // 再 10 字节，总计 20
+	op, payload, err = readServerWSFrame(t, br4)
+	if err != nil || op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1009 {
+		t.Fatalf("fragment overflow reply = op=%d payload=%v err=%v", op, payload, err)
+	}
+	_ = conn4.Close()
+
+	conn5, br5, _ := openWSExec(t, addr, "default", "execpod", query, "v5.channel.k8s.io")
+	writeClientWSFrame(t, conn5, true, 0x2, append([]byte{0}, []byte(strings.Repeat("x", 20))...))
+	op, payload, err = readServerWSFrame(t, br5)
+	if err != nil || op != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != 1009 {
+		t.Fatalf("single frame overflow reply = op=%d payload=%v err=%v", op, payload, err)
+	}
+	_ = conn5.Close()
+}
+
 func TestKubeconfigHelpersAndTLS(t *testing.T) {
 	s := New(WithToken("kc-token"))
 	srv := s.ServeTCP(t)
@@ -1202,6 +1641,48 @@ func TestKubeconfigHelpersAndTLS(t *testing.T) {
 	preferCA := string(Kubeconfig(tlsSrv.URL, KubeconfigOptions{CA: ca, InsecureSkipTLSVerify: true}))
 	if strings.Contains(preferCA, "insecure-skip-tls-verify") || !strings.Contains(preferCA, "certificate-authority-data: ") {
 		t.Fatalf("CA must take precedence over insecure: %s", preferCA)
+	}
+}
+
+func TestRequestBodyLimitAndFaultMatchReentrant(t *testing.T) {
+	s := New()
+	srv := s.ServeTCP(t)
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	// Fault.Match 在锁外执行：回调内可安全调用 Server 方法（Requests/WatcherCount）。
+	s.Inject(Fault{
+		Match: func(r *http.Request) bool {
+			_ = s.Requests()
+			_ = s.WatcherCount()
+			return r.URL.Path == "/version"
+		},
+		Status: http.StatusTeapot,
+		Body:   `{"message":"teapot"}`,
+	})
+	resp, body := req(t, client, http.MethodGet, srv.URL+"/version", nil)
+	if resp.StatusCode != http.StatusTeapot || !strings.Contains(string(body), "teapot") {
+		t.Fatalf("reentrant match fault = %d %s", resp.StatusCode, body)
+	}
+	s.ClearFaults()
+
+	// 超过 maxRequestBodyBytes 的请求返回 413 标准 Status，审计体被截断且不无界保存。
+	oversized := bytes.Repeat([]byte("x"), maxRequestBodyBytes+1)
+	resp, body = req(t, client, http.MethodPost, srv.URL+"/api/v1/namespaces/default/configmaps", oversized, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d body=%s", resp.StatusCode, body)
+	}
+	if reason, _, code := statusOf(t, body); reason != "RequestEntityTooLarge" || code != 413 {
+		t.Fatalf("oversized status = %q %v", reason, code)
+	}
+	reqs := s.Requests()
+	last := reqs[len(reqs)-1]
+	if !last.BodyTruncated || len(last.Body) > maxAuditBody {
+		t.Fatalf("oversized audit record = truncated=%v len=%d", last.BodyTruncated, len(last.Body))
+	}
+	// 之后正常小请求仍可用。
+	resp, _ = req(t, client, http.MethodGet, srv.URL+"/version", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("version after oversized = %d", resp.StatusCode)
 	}
 }
 

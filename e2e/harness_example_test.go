@@ -3,12 +3,16 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/testutil/fakedocker"
 	"github.com/imleafz/containix/internal/testutil/fakehelm"
 	"github.com/imleafz/containix/internal/testutil/fakek8s"
@@ -24,7 +28,7 @@ func TestHarnessFakesAndSeedExample(t *testing.T) {
 		WithFakeDocker(fakedocker.WithImages(
 			fakedocker.Image{ID: "sha256:1111111111111111111111111111111111111111111111111111111111111111", RepoTags: []string{"nginx:latest"}},
 		)),
-		WithFakeK8s(fakek8s.WithToken("seed-token")),
+		WithFakeK8sAuth("seed-token"),
 		WithFakeHelm(),
 		WithFixtureSeed(func(ctx context.Context, f *Fixture) error {
 			// 通过假服务真实 API 写入种子对象（不依赖尚未存在的业务模型/表）。
@@ -67,6 +71,27 @@ func TestHarnessFakesAndSeedExample(t *testing.T) {
 	}
 	if f.DockerURL == "" || f.K8sURL == "" || len(f.Kubeconfig) == 0 {
 		t.Fatalf("fake endpoints/kubeconfig missing: docker=%q k8s=%q kubeconfig=%d", f.DockerURL, f.K8sURL, len(f.Kubeconfig))
+	}
+
+	// Fixture.Kubeconfig 必须与 WithFakeK8sAuth 的 token 一致且可直接访问假 apiserver。
+	kcServer, kcToken := kubeconfigServerToken(t, f.Kubeconfig)
+	if kcServer != f.K8sURL || kcToken != "seed-token" {
+		t.Fatalf("fixture kubeconfig mismatch: server=%q token=%q", kcServer, kcToken)
+	}
+	kcReq, _ := http.NewRequest(http.MethodGet, kcServer+"/version", nil)
+	kcReq.Header.Set("Authorization", "Bearer "+kcToken)
+	kcResp, err := http.DefaultClient.Do(kcReq)
+	if err != nil || kcResp.StatusCode != 200 {
+		t.Fatalf("kubeconfig access to fake k8s failed: status=%v err=%v", kcResp, err)
+	}
+	_ = kcResp.Body.Close()
+	unauthResp, err := http.Get(f.K8sURL + "/version")
+	if err != nil {
+		t.Fatalf("unauthenticated k8s request: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("fake k8s auth not enforced without kubeconfig token: %d", unauthResp.StatusCode)
 	}
 
 	// Store 注入后 /ready 应通过（真实 SQLite 临时库 + 存储写探测）。
@@ -124,3 +149,120 @@ func TestHarnessFakesAndSeedExample(t *testing.T) {
 type seedError struct{ msg string }
 
 func (e *seedError) Error() string { return e.msg }
+
+// kubeconfigServerToken 从测试生成的 kubeconfig 中提取 server 与 token（最小解析，
+// 避免为测试引入 YAML 依赖）。
+func kubeconfigServerToken(t testing.TB, data []byte) (string, string) {
+	t.Helper()
+	var server, token string
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "server: ") {
+			server = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "server: ")), `"`)
+		}
+		if strings.HasPrefix(trimmed, "token: ") {
+			token = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "token: ")), `"`)
+		}
+	}
+	if server == "" || token == "" {
+		t.Fatalf("kubeconfig missing server/token:\n%s", data)
+	}
+	return server, token
+}
+
+// TestFixtureKubeconfigAndRoutes 在无 Chrome 下验证夹具的 Kubeconfig/token 同步、
+// WithFixtureRoutes 注册自定义路由、WithFixtureSeed 钩子（含超时）与 WithFixtureStore。
+func TestFixtureKubeconfigAndRoutes(t *testing.T) {
+	seeded := false
+	f := NewAppFixture(t,
+		WithSyntheticAssets(),
+		WithFixtureStore(),
+		WithFakeK8sAuth("fixture-token"),
+		WithFixtureSeedTimeout(5*time.Second),
+		WithFixtureRoutes(func(f *Fixture, reg *httpx.Registry) error {
+			meta := httpx.RouteMeta{
+				ID:          "api.test.fixture",
+				OperationID: "getFixtureTest",
+				Method:      http.MethodGet,
+				Path:        "/api/v1/test-fixture",
+				Surface:     httpx.MetaSurfaceAPI,
+				Auth:        httpx.MetaAuthPublic,
+				Module:      "",
+				Permission:  "",
+				Scope:       httpx.MetaScopeNone,
+				CSRF:        httpx.MetaCSRFNone,
+				Elevation:   httpx.MetaElevationNone,
+				Audit:       []string{httpx.AuditTokenNone},
+				RateLimit:   httpx.MetaRateLimitAPIDefault,
+				Concurrency: httpx.MetaConcurrencyNone,
+				Idempotency: httpx.MetaIdempotencyNone,
+			}
+			return reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Fixture-K8s", fmt.Sprintf("%t", f.K8s != nil))
+				_, _ = io.WriteString(w, `{"fixture":true}`)
+			}))
+		}),
+		WithFixtureSeed(func(ctx context.Context, f *Fixture) error {
+			if f.K8s == nil || f.Store == nil {
+				return &seedError{msg: "fixture dependencies not ready in seed"}
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > 6*time.Second {
+				return &seedError{msg: "seed context missing WithFixtureSeedTimeout deadline"}
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			seeded = true
+			return nil
+		}),
+	)
+	if !seeded {
+		t.Fatal("seed hook was not executed")
+	}
+	server, token := kubeconfigServerToken(t, f.Kubeconfig)
+	if server != f.K8sURL || token != "fixture-token" {
+		t.Fatalf("kubeconfig = %q token=%q, k8sURL=%q", server, token, f.K8sURL)
+	}
+	// 用 kubeconfig 中的 token 访问假 apiserver，应 200；不带 token 401。
+	reqK, _ := http.NewRequest(http.MethodGet, server+"/api/v1/namespaces", nil)
+	reqK.Header.Set("Authorization", "Bearer "+token)
+	respK, err := http.DefaultClient.Do(reqK)
+	if err != nil || respK.StatusCode != 200 {
+		t.Fatalf("kubeconfig-authenticated request failed: resp=%v err=%v", respK, err)
+	}
+	_ = respK.Body.Close()
+	// WithFixtureRoutes 注册的自定义路由可通过 fixture.Client 访问并观察到假服务。
+	respRoute, err := f.Client.Get(f.URL + "/api/v1/test-fixture")
+	if err != nil {
+		t.Fatalf("GET custom route: %v", err)
+	}
+	routeBody, _ := io.ReadAll(respRoute.Body)
+	_ = respRoute.Body.Close()
+	if respRoute.StatusCode != 200 || respRoute.Header.Get("X-Fixture-K8s") != "true" || !strings.Contains(string(routeBody), `"fixture":true`) {
+		t.Fatalf("custom route response = %d header=%q body=%s", respRoute.StatusCode, respRoute.Header.Get("X-Fixture-K8s"), routeBody)
+	}
+	// WithFixtureKubeconfig 覆盖 kubeconfig 选项（namespace/CA 等）且保持 token 可用。
+	f2 := NewAppFixture(t,
+		WithSyntheticAssets(),
+		WithFakeK8sAuth("second-token"),
+		WithFixtureKubeconfig(fakek8s.KubeconfigOptions{Token: "second-token", Namespace: "team-b", CA: []byte("fake-ca-pem")}),
+	)
+	server2, token2 := kubeconfigServerToken(t, f2.Kubeconfig)
+	if server2 != f2.K8sURL || token2 != "second-token" || !strings.Contains(string(f2.Kubeconfig), `namespace: "team-b"`) {
+		t.Fatalf("custom fixture kubeconfig mismatch: server=%q token=%q\n%s", server2, token2, f2.Kubeconfig)
+	}
+	wantCA := base64.StdEncoding.EncodeToString([]byte("fake-ca-pem"))
+	if !strings.Contains(string(f2.Kubeconfig), `certificate-authority-data: "`+wantCA+`"`) {
+		t.Fatalf("custom fixture kubeconfig CA not passed through:\n%s", f2.Kubeconfig)
+	}
+	// Store 注入后 /ready 可用。
+	readyResp, err := f.Client.Get(f.URL + "/ready")
+	if err != nil || readyResp.StatusCode != 200 {
+		t.Fatalf("/ready with store = %v err=%v", readyResp, err)
+	}
+	_ = readyResp.Body.Close()
+}

@@ -117,20 +117,22 @@ type Fixture struct {
 }
 
 type fixtureConfig struct {
-	cfg        config.Config
-	cfgTouched bool
-	assets     ui.Assets
-	assetsMode string // "", "real", "synthetic"
-	srvOpts    []server.Option
-	routes     []func(*Fixture, *httpx.Registry) error
-	seeds      []SeedFunc
-	withStore  bool
-	dockerOpts []fakedocker.Option
-	withDocker bool
-	k8sOpts    []fakek8s.Option
-	withK8s    bool
-	withHelm   bool
-	logger     *slog.Logger
+	cfg         config.Config
+	cfgTouched  bool
+	assets      ui.Assets
+	assetsMode  string // "", "real", "synthetic"
+	srvOpts     []server.Option
+	routes      []func(*Fixture, *httpx.Registry) error
+	seeds       []SeedFunc
+	seedTimeout time.Duration
+	withStore   bool
+	dockerOpts  []fakedocker.Option
+	withDocker  bool
+	k8sOpts     []fakek8s.Option
+	kubeconfig  fakek8s.KubeconfigOptions
+	withK8s     bool
+	withHelm    bool
+	logger      *slog.Logger
 }
 
 // FixtureOption 配置 NewAppFixture。
@@ -172,9 +174,19 @@ func WithFixtureRoutes(fn func(*Fixture, *httpx.Registry) error) FixtureOption {
 	return func(c *fixtureConfig) { c.routes = append(c.routes, fn) }
 }
 
-// WithFixtureSeed 追加夹具启动后的种子钩子（按注册顺序执行）。
+// WithFixtureSeed 追加夹具启动后的种子钩子（按注册顺序执行，每次调用受
+// WithFixtureSeedTimeout 限制，默认 30s）。
 func WithFixtureSeed(fn SeedFunc) FixtureOption {
 	return func(c *fixtureConfig) { c.seeds = append(c.seeds, fn) }
+}
+
+// WithFixtureSeedTimeout 设置每个 SeedFunc 的执行超时（默认 30s）。
+func WithFixtureSeedTimeout(d time.Duration) FixtureOption {
+	return func(c *fixtureConfig) {
+		if d > 0 {
+			c.seedTimeout = d
+		}
+	}
 }
 
 // WithFixtureStore 启动 SQLite 临时文件库 Store 并注入 server.WithDB（/ready 可用）。
@@ -191,10 +203,31 @@ func WithFakeDocker(opts ...fakedocker.Option) FixtureOption {
 }
 
 // WithFakeK8s 启动假 Kubernetes API server（TCP 监听，Fixture.K8sURL/Kubeconfig 可用）。
+// Kubeconfig 默认使用 fake-k8s-token（假 server 未开启鉴权时仍可读取）；若通过
+// fakek8s.WithToken 开启鉴权，请同时用 WithFixtureKubeconfig 同步 token，
+// 或直接使用便捷选项 WithFakeK8sAuth。
 func WithFakeK8s(opts ...fakek8s.Option) FixtureOption {
 	return func(c *fixtureConfig) {
 		c.withK8s = true
 		c.k8sOpts = append(c.k8sOpts, opts...)
+	}
+}
+
+// WithFakeK8sAuth 启动假 Kubernetes API server，启用 Bearer token 鉴权，并把
+// 相同 token 写入 Fixture.Kubeconfig（无需再单独调用 WithFakeK8s/WithFixtureKubeconfig）。
+func WithFakeK8sAuth(token string) FixtureOption {
+	return func(c *fixtureConfig) {
+		c.withK8s = true
+		c.k8sOpts = append(c.k8sOpts, fakek8s.WithToken(token))
+		c.kubeconfig.Token = token
+	}
+}
+
+// WithFixtureKubeconfig 覆盖 Fixture.Kubeconfig 的生成选项（token/CA/namespace 等）；
+// 与 WithFakeK8s 配合时应保持 token 与 fakek8s.WithToken 一致。
+func WithFixtureKubeconfig(opts fakek8s.KubeconfigOptions) FixtureOption {
+	return func(c *fixtureConfig) {
+		c.kubeconfig = opts
 	}
 }
 
@@ -212,7 +245,8 @@ func WithFixtureLogger(l *slog.Logger) FixtureOption {
 func NewAppFixture(t testing.TB, opts ...FixtureOption) *Fixture {
 	t.Helper()
 	cfg := fixtureConfig{
-		cfg: config.Config{Role: config.RoleAll},
+		cfg:         config.Config{Role: config.RoleAll},
+		seedTimeout: 30 * time.Second,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -235,7 +269,7 @@ func NewAppFixture(t testing.TB, opts ...FixtureOption) *Fixture {
 		f.K8s = fakek8s.New(cfg.k8sOpts...)
 		k8sSrv := f.K8s.ServeTCP(t)
 		f.K8sURL = k8sSrv.URL
-		f.Kubeconfig = fakek8s.Kubeconfig(k8sSrv.URL, fakek8s.KubeconfigOptions{})
+		f.Kubeconfig = fakek8s.Kubeconfig(k8sSrv.URL, cfg.kubeconfig)
 	}
 	if cfg.withHelm {
 		f.Helm = fakehelm.NewFakeRunner()
@@ -300,9 +334,11 @@ func NewAppFixture(t testing.TB, opts ...FixtureOption) *Fixture {
 	}
 	f.Client = &http.Client{Jar: jar}
 
-	ctx := context.Background()
 	for i, seed := range cfg.seeds {
-		if err := seed(ctx, f); err != nil {
+		seedCtx, cancel := context.WithTimeout(context.Background(), cfg.seedTimeout)
+		err := seed(seedCtx, f)
+		cancel()
+		if err != nil {
 			t.Fatalf("fixture: seed %d failed: %v", i, err)
 		}
 	}
@@ -341,9 +377,11 @@ func WithBrowserArtifactDir(dir string) BrowserOption {
 	return func(c *browserConfig) { c.artifactDir = dir }
 }
 
-// WithBrowserAllowProblem 允许匹配子串的浏览器问题（例如负向测试预期的控制台错误）。
-func WithBrowserAllowProblem(substr string) BrowserOption {
-	return func(c *browserConfig) { c.allow = append(c.allow, substr) }
+// WithBrowserAllowProblem 允许一个预期的浏览器问题：默认精确匹配完整问题文本；
+// 包含 `*` 时按锚定通配符匹配（如 `console.error:*expected*`）。不再默认做子串匹配，
+// 避免过宽规则掩盖无关错误。可在用例运行中调用 Browser.AllowProblem 追加。
+func WithBrowserAllowProblem(pattern string) BrowserOption {
+	return func(c *browserConfig) { c.allow = append(c.allow, pattern) }
 }
 
 // WithBrowserExecAllocatorOptions 追加 chromedp allocator 选项（在默认/管道开关之后）。
@@ -416,19 +454,30 @@ func NewBrowser(t testing.TB, opts ...BrowserOption) *Browser {
 	t.Cleanup(b.Close)
 	t.Cleanup(b.finalize)
 
-	// 首次 Run 启动浏览器且不设超时；启用 Log/Network 域并注入页面级探针。
-	if err := chromedp.Do(b.ctx, chromedp.Func(func(ctx context.Context, target *chromedp.Target) error {
-		if _, err := cdp.Call(ctx, target, log.Enable, cdp.Empty{}); err != nil {
+	// 首次 Run 启动浏览器且不设 chromedp 上下文超时（避免超时杀死整个浏览器），
+	// 但外层用 WithBrowserTimeout（默认 30s）看门狗防止错误 Chrome 路径/挂起。
+	setupDone := make(chan error, 1)
+	go func() {
+		setupDone <- chromedp.Do(b.ctx, chromedp.Func(func(ctx context.Context, target *chromedp.Target) error {
+			if _, err := cdp.Call(ctx, target, log.Enable, cdp.Empty{}); err != nil {
+				return err
+			}
+			if _, err := cdp.Call(ctx, target, network.Enable, network.EnableParams{}); err != nil {
+				return err
+			}
+			_, err := cdp.Call(ctx, target, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: harnessPageScript})
 			return err
+		}))
+	}()
+	select {
+	case err := <-setupDone:
+		if err != nil {
+			b.Close()
+			t.Fatalf("browser init failed: %v (check Chrome install / CONTAINIX_E2E_CHROME_PATH)", err)
 		}
-		if _, err := cdp.Call(ctx, target, network.Enable, network.EnableParams{}); err != nil {
-			return err
-		}
-		_, err := cdp.Call(ctx, target, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: harnessPageScript})
-		return err
-	})); err != nil {
+	case <-time.After(cfg.timeout):
 		b.Close()
-		t.Fatalf("browser init failed: %v", err)
+		t.Fatalf("browser startup timed out after %s (check Chrome install / CONTAINIX_E2E_CHROME_PATH)", cfg.timeout)
 	}
 	return b
 }
@@ -611,13 +660,14 @@ func (b *Browser) Screenshot(name string) string {
 	return path
 }
 
-// AllowProblem 允许包含指定子串的问题（可在任何时刻调用，例如负向用例预期控制台错误）。
-func (b *Browser) AllowProblem(substr string) {
-	if substr == "" {
+// AllowProblem 允许一个预期的浏览器问题：默认精确匹配完整问题文本；包含 `*`
+// 时按锚定通配符匹配（`*` 匹配任意字符序列）。可在任何时刻调用。
+func (b *Browser) AllowProblem(pattern string) {
+	if pattern == "" {
 		return
 	}
 	b.mu.Lock()
-	b.allow = append(b.allow, substr)
+	b.allow = append(b.allow, pattern)
 	b.mu.Unlock()
 }
 
@@ -640,8 +690,8 @@ func filterProblems(problems, allow []string) []string {
 		}
 		seen[p] = true
 		allowed := false
-		for _, a := range allow {
-			if a != "" && strings.Contains(p, a) {
+		for _, pattern := range allow {
+			if problemAllowed(p, pattern) {
 				allowed = true
 				break
 			}
@@ -651,6 +701,31 @@ func filterProblems(problems, allow []string) []string {
 		}
 	}
 	return out
+}
+
+func problemAllowed(problem, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	if !strings.Contains(pattern, "*") {
+		return problem == pattern
+	}
+	parts := strings.Split(pattern, "*")
+	if !strings.HasPrefix(problem, parts[0]) {
+		return false
+	}
+	rest := problem[len(parts[0]):]
+	for i, part := range parts[1:] {
+		if i == len(parts)-2 {
+			return strings.HasSuffix(rest, part)
+		}
+		idx := strings.Index(rest, part)
+		if idx < 0 {
+			return false
+		}
+		rest = rest[idx+len(part):]
+	}
+	return true
 }
 
 // AssertNoProblems 断言无未允许的 CSP/控制台/异常/网络问题；失败时停止当前测试。

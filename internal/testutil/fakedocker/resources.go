@@ -335,39 +335,115 @@ func (s *Server) handleImageExport(w http.ResponseWriter, r *http.Request, ref s
 	_, _ = w.Write(tarBytes)
 }
 
+func (s *Server) findImageTagLocked(ref string) (*Image, string) {
+	candidates := []string{ref}
+	if !imageRefHasTag(ref) && !strings.Contains(ref, "@") {
+		candidates = append(candidates, ref+":latest")
+	}
+	for _, img := range s.images {
+		for _, tag := range img.RepoTags {
+			for _, candidate := range candidates {
+				if tag == candidate {
+					return img, tag
+				}
+			}
+		}
+	}
+	return nil, ""
+}
+
+func (s *Server) resolveImageByIDLocked(ref string) *Image {
+	if img, ok := s.images[ref]; ok {
+		return img
+	}
+	if !strings.HasPrefix(ref, "sha256:") {
+		if img, ok := s.images["sha256:"+ref]; ok {
+			return img
+		}
+	}
+	if len(ref) < 4 {
+		return nil
+	}
+	var found *Image
+	matches := 0
+	for id, img := range s.images {
+		if strings.HasPrefix(id, ref) || strings.HasPrefix(strings.TrimPrefix(id, "sha256:"), ref) {
+			found = img
+			matches++
+		}
+	}
+	if matches == 1 {
+		return found
+	}
+	return nil
+}
+
+func (s *Server) firstContainerUsingImageLocked(imageID string) *Container {
+	for _, c := range s.containers {
+		if c.ImageID == imageID {
+			return c
+		}
+	}
+	return nil
+}
+
+// handleImageDelete 遵循 Docker 语义：
+//   - 按 tag 删除：仅移除该 tag；仍有其它 tag 时保留镜像且只返回该 Untagged；
+//     最后一个 tag 被移除时才删除镜像并返回 Untagged + Deleted（被容器占用且未 force 时 409 且不改动）；
+//   - 按镜像 ID（或唯一前缀）删除：移除全部 tag 并删除镜像（返回各 Untagged + Deleted）；
+//     被容器占用且未 force 时 409；force 时允许删除镜像。
 func (s *Server) handleImageDelete(w http.ResponseWriter, r *http.Request, ref string) {
 	force := queryBool(r, "force", false)
+	type imageDeleteItem struct {
+		Untagged string `json:"Untagged,omitempty"`
+		Deleted  string `json:"Deleted,omitempty"`
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	img := s.resolveImageLocked(ref)
-	if img == nil {
-		writeError(w, http.StatusNotFound, "No such image: "+ref)
-		return
-	}
-	if !force {
-		for _, c := range s.containers {
-			if c.ImageID == img.ID {
+
+	if img, tag := s.findImageTagLocked(ref); img != nil {
+		remaining := make([]string, 0, len(img.RepoTags))
+		for _, existing := range img.RepoTags {
+			if existing != tag {
+				remaining = append(remaining, existing)
+			}
+		}
+		if len(remaining) == 0 {
+			if c := s.firstContainerUsingImageLocked(img.ID); c != nil && !force {
 				writeError(w, http.StatusConflict, fmt.Sprintf("conflict: unable to delete %s (must be forced) - image is being used by container %s", compactID(img.ID), compactID(c.ID)))
 				return
 			}
 		}
+		items := []imageDeleteItem{{Untagged: tag}}
+		if len(remaining) > 0 {
+			img.RepoTags = remaining
+			s.emitLocked(Event{Type: "image", Action: "untag", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": tag}}})
+			writeJSON(w, http.StatusOK, items)
+			return
+		}
+		img.RepoTags = nil
+		delete(s.images, img.ID)
+		items = append(items, imageDeleteItem{Deleted: img.ID})
+		s.emitLocked(Event{Type: "image", Action: "delete", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": tag}}})
+		writeJSON(w, http.StatusOK, items)
+		return
 	}
-	type imageDeleteItem struct {
-		Untagged string `json:"Untagged,omitempty"`
-		Deleted  string `json:"Deleted,omitempty"`
+
+	img := s.resolveImageByIDLocked(ref)
+	if img == nil {
+		writeError(w, http.StatusNotFound, "No such image: "+ref)
+		return
+	}
+	if c := s.firstContainerUsingImageLocked(img.ID); c != nil && !force {
+		writeError(w, http.StatusConflict, fmt.Sprintf("conflict: unable to delete %s (must be forced) - image is being used by container %s", compactID(img.ID), compactID(c.ID)))
+		return
 	}
 	items := make([]imageDeleteItem, 0, len(img.RepoTags)+1)
 	for _, tag := range img.RepoTags {
 		items = append(items, imageDeleteItem{Untagged: tag})
 	}
-	if len(img.RepoTags) == 0 || force {
-		items = append(items, imageDeleteItem{Deleted: img.ID})
-		delete(s.images, img.ID)
-	} else {
-		// 仅删除该 tag 指向；若无剩余 tag 则删除镜像。
-		img.RepoTags = nil
-		delete(s.images, img.ID)
-	}
+	items = append(items, imageDeleteItem{Deleted: img.ID})
+	delete(s.images, img.ID)
 	s.emitLocked(Event{Type: "image", Action: "delete", Actor: Actor{ID: img.ID, Attributes: map[string]string{"name": ref}}})
 	writeJSON(w, http.StatusOK, items)
 }
@@ -380,12 +456,18 @@ func (s *Server) handleImagePrune(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	inUse := map[string]bool{}
+	for _, c := range s.containers {
+		if c.ImageID != "" {
+			inUse[c.ImageID] = true
+		}
+	}
 	type deletedItem struct {
 		Deleted string `json:"Deleted,omitempty"`
 	}
 	deleted := []deletedItem{}
 	for id, img := range s.images {
-		if len(img.RepoTags) != 0 {
+		if len(img.RepoTags) != 0 || inUse[id] {
 			continue
 		}
 		if !matchFilters(filters, func(key, value string) bool {

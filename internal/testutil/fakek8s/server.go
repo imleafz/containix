@@ -20,7 +20,10 @@ import (
 	"time"
 )
 
-const maxAuditBody = 1 << 20
+const (
+	maxAuditBody        = 1 << 20
+	maxRequestBodyBytes = 4 << 20
+)
 
 type resourceDef struct {
 	Group      string
@@ -140,9 +143,12 @@ type watcher struct {
 	fieldSelector string
 	label         func(map[string]any) bool
 	field         func(map[string]any) bool
-	ch            chan watchRecord
-	done          chan struct{}
-	once          sync.Once
+	// matched 跟踪带选择器 watcher 当前已匹配对象（受 Server.mu 保护），
+	// 用于对象变为不匹配时合成 DELETED 事件。
+	matched map[objectRef]map[string]any
+	ch      chan watchRecord
+	done    chan struct{}
+	once    sync.Once
 }
 
 func (w *watcher) stop() {
@@ -160,13 +166,14 @@ type podLogState struct {
 }
 
 type config struct {
-	version      string
-	now          func() time.Time
-	token        string
-	objects      []map[string]any
-	execEcho     bool
-	execGreeting []byte
-	noDefaultNS  bool
+	version        string
+	now            func() time.Time
+	token          string
+	objects        []map[string]any
+	execEcho       bool
+	execGreeting   []byte
+	execMaxMessage int
+	noDefaultNS    bool
 }
 
 // Option 配置假 Kubernetes API server。
@@ -211,16 +218,27 @@ func WithExecGreeting(s string) Option {
 	return func(c *config) { c.execGreeting = []byte(s) }
 }
 
+// WithExecMaxMessageBytes 设置 exec WebSocket 单条完整消息（含跨分片重组）
+// 最大字节数（默认 4 MiB）；超过时发送 1009 关闭帧并断开。
+func WithExecMaxMessageBytes(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.execMaxMessage = n
+		}
+	}
+}
+
 // Server 是线程安全的假 Kubernetes API server。
 type Server struct {
-	defs         *catalog
-	version      string
-	major        string
-	minor        string
-	now          func() time.Time
-	token        string
-	execEcho     bool
-	execGreeting []byte
+	defs           *catalog
+	version        string
+	major          string
+	minor          string
+	now            func() time.Time
+	token          string
+	execEcho       bool
+	execGreeting   []byte
+	execMaxMessage int
 
 	mu           sync.Mutex
 	objects      map[objectRef]map[string]any
@@ -242,9 +260,10 @@ type Server struct {
 // New 构造假 Kubernetes API server。
 func New(opts ...Option) *Server {
 	cfg := config{
-		version:  "v1.35.0",
-		now:      time.Now,
-		execEcho: true,
+		version:        "v1.35.0",
+		now:            time.Now,
+		execEcho:       true,
+		execMaxMessage: 4 << 20,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -256,20 +275,21 @@ func New(opts ...Option) *Server {
 	}
 	major, minor := parseKubeVersion(cfg.version)
 	s := &Server{
-		defs:         defaultCatalog,
-		version:      cfg.version,
-		major:        major,
-		minor:        minor,
-		now:          cfg.now,
-		token:        cfg.token,
-		execEcho:     cfg.execEcho,
-		execGreeting: cfg.execGreeting,
-		objects:      map[objectRef]map[string]any{},
-		watchers:     map[*watcher]struct{}{},
-		logs:         map[string]*podLogState{},
-		logWaiters:   map[string]chan struct{}{},
-		hijacked:     map[net.Conn]struct{}{},
-		closeCh:      make(chan struct{}),
+		defs:           defaultCatalog,
+		version:        cfg.version,
+		major:          major,
+		minor:          minor,
+		now:            cfg.now,
+		token:          cfg.token,
+		execEcho:       cfg.execEcho,
+		execGreeting:   cfg.execGreeting,
+		execMaxMessage: cfg.execMaxMessage,
+		objects:        map[objectRef]map[string]any{},
+		watchers:       map[*watcher]struct{}{},
+		logs:           map[string]*podLogState{},
+		logWaiters:     map[string]chan struct{}{},
+		hijacked:       map[net.Conn]struct{}{},
+		closeCh:        make(chan struct{}),
 	}
 	if !cfg.noDefaultNS {
 		for _, ns := range []string{"default", "kube-system"} {
@@ -440,14 +460,10 @@ func (s *Server) HandleFunc(pattern string, h http.HandlerFunc) {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	var body []byte
-	if r.Body != nil {
-		body, _ = io.ReadAll(r.Body)
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-	}
+	body, tooLarge, readErr := readBoundedBody(r.Body, maxRequestBodyBytes)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	auditBody := body
-	truncated := false
+	truncated := tooLarge
 	if len(auditBody) > maxAuditBody {
 		auditBody = auditBody[:maxAuditBody]
 		truncated = true
@@ -473,7 +489,32 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeStatusError(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
 		return
 	}
+	if readErr != nil {
+		writeStatusError(w, http.StatusBadRequest, "BadRequest", "failed to read request body")
+		return
+	}
+	if tooLarge {
+		writeStatusError(w, http.StatusRequestEntityTooLarge, "RequestEntityTooLarge", "request body too large")
+		return
+	}
 	s.dispatch(w, r)
+}
+
+// readBoundedBody 读取至多 limit+1 字节并丢弃超出部分，避免无界请求体占用内存；
+// 返回的数据最多为 limit 字节，tooLarge 表示实际请求体超过上限。
+func readBoundedBody(rc io.ReadCloser, limit int) (data []byte, tooLarge bool, err error) {
+	if rc == nil {
+		return nil, false, nil
+	}
+	defer func() { _ = rc.Close() }()
+	data, err = io.ReadAll(io.LimitReader(rc, int64(limit)+1))
+	if err != nil {
+		return data, false, err
+	}
+	if len(data) > limit {
+		return data[:limit], true, nil
+	}
+	return data, false, nil
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -487,22 +528,36 @@ func (s *Server) authorized(r *http.Request) bool {
 }
 
 func (s *Server) applyFault(w http.ResponseWriter, r *http.Request) bool {
+	// Match 回调在锁外执行，避免用户谓词回调 Server 方法时重入死锁。
 	s.mu.Lock()
+	snap := append([]*faultState(nil), s.faults...)
+	s.mu.Unlock()
 	var chosen *faultState
-	for i, f := range s.faults {
-		if !faultMatches(f.fault, r) {
+	for _, candidate := range snap {
+		if !faultMatches(candidate.fault, r) {
 			continue
 		}
-		chosen = f
-		if f.remaining > 0 {
-			f.remaining--
-			if f.remaining == 0 {
-				s.faults = append(s.faults[:i], s.faults[i+1:]...)
+		s.mu.Lock()
+		if candidate.gone {
+			s.mu.Unlock()
+			continue
+		}
+		if candidate.remaining > 0 {
+			candidate.remaining--
+			if candidate.remaining == 0 {
+				candidate.gone = true
+				for i, cur := range s.faults {
+					if cur == candidate {
+						s.faults = append(s.faults[:i], s.faults[i+1:]...)
+						break
+					}
+				}
 			}
 		}
+		chosen = candidate
+		s.mu.Unlock()
 		break
 	}
-	s.mu.Unlock()
 	if chosen == nil {
 		return false
 	}
@@ -590,8 +645,11 @@ func (s *Server) DropNext(method, pathPrefix string, n int) {
 // ClearFaults 清空故障规则。
 func (s *Server) ClearFaults() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	for _, f := range s.faults {
+		f.gone = true
+	}
 	s.faults = nil
+	s.mu.Unlock()
 }
 
 // Requests 返回请求审计副本。

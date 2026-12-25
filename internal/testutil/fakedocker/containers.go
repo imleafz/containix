@@ -371,6 +371,7 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 		User:       req.User,
 		WorkingDir: req.WorkingDir,
 		HostConfig: cloneAnyMap(req.HostConfig),
+		Mounts:     mountsFromHostConfig(req.HostConfig),
 	}
 	if len(c.Cmd) == 0 {
 		c.Command = ""
@@ -379,6 +380,59 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	s.containerNames[name] = id
 	s.emitContainerLocked("create", id, c.Image, name, nil)
 	writeJSON(w, http.StatusCreated, map[string]any{"Id": id, "Warnings": []string{}})
+}
+
+func mountsFromHostConfig(hc map[string]any) []Mount {
+	if hc == nil {
+		return nil
+	}
+	var out []Mount
+	if raw, ok := hc["Binds"].([]any); ok {
+		for _, item := range raw {
+			spec, _ := item.(string)
+			if spec == "" {
+				continue
+			}
+			parts := strings.Split(spec, ":")
+			if len(parts) < 2 {
+				continue
+			}
+			m := Mount{Type: "bind", Source: parts[0], Destination: parts[1], Name: parts[0]}
+			if !strings.HasPrefix(parts[0], "/") {
+				m.Type = "volume"
+			}
+			if len(parts) >= 3 {
+				m.Mode = parts[2]
+			}
+			out = append(out, m)
+		}
+	}
+	if raw, ok := hc["Mounts"].([]any); ok {
+		for _, item := range raw {
+			obj, _ := item.(map[string]any)
+			if obj == nil {
+				continue
+			}
+			typ, _ := obj["Type"].(string)
+			src, _ := obj["Source"].(string)
+			dst, _ := obj["Target"].(string)
+			if dst == "" {
+				dst, _ = obj["Destination"].(string)
+			}
+			m := Mount{Type: typ, Source: src, Destination: dst}
+			if name, ok := obj["Name"].(string); ok {
+				m.Name = name
+			}
+			if m.Name == "" && typ == "volume" {
+				m.Name = src
+			}
+			if m.Type == "" {
+				m.Type = "volume"
+			}
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleContainerInspect(w http.ResponseWriter, r *http.Request, ref string) {
@@ -617,7 +671,7 @@ func (s *Server) handleContainerDelete(w http.ResponseWriter, r *http.Request, r
 	}
 	delete(s.containers, c.ID)
 	delete(s.containerNames, c.Name)
-	s.notifyLogLocked(c.ID)
+	s.dropLogWaiterLocked(c.ID)
 	for _, ex := range s.execs {
 		if ex.containerID == c.ID {
 			delete(s.execs, ex.id)
@@ -654,7 +708,7 @@ func (s *Server) handleContainerPrune(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.containers, id)
 		delete(s.containerNames, c.Name)
-		s.notifyLogLocked(id)
+		s.dropLogWaiterLocked(id)
 		s.emitContainerLocked("destroy", id, c.Image, c.Name, map[string]string{"prune": "true"})
 		deleted = append(deleted, id)
 	}

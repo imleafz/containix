@@ -19,7 +19,10 @@ import (
 	"time"
 )
 
-const maxAuditBody = 1 << 20 // 审计体中最多保留 1 MiB
+const (
+	maxAuditBody        = 1 << 20 // 审计体中最多保留 1 MiB
+	maxRequestBodyBytes = 4 << 20 // 请求体读取上限（超出返回 413）
+)
 
 type config struct {
 	apiVersion    string
@@ -403,16 +406,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	var body []byte
-	if r.Body != nil {
-		body, _ = io.ReadAll(r.Body)
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-	}
+	body, tooLarge, readErr := readBoundedBody(r.Body, maxRequestBodyBytes)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	rawPath := r.URL.Path
 	version, normalized, versionErr := s.parseAPIPath(rawPath)
 	auditBody := body
-	truncated := false
+	truncated := tooLarge
 	if len(auditBody) > maxAuditBody {
 		auditBody = auditBody[:maxAuditBody]
 		truncated = true
@@ -452,7 +451,31 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.applyFault(w, r) {
 		return
 	}
+	if readErr != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if tooLarge {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
 	s.dispatch(w, r)
+}
+
+// readBoundedBody 读取至多 limit+1 字节并丢弃超出部分，避免无界请求体占用内存。
+func readBoundedBody(rc io.ReadCloser, limit int) (data []byte, tooLarge bool, err error) {
+	if rc == nil {
+		return nil, false, nil
+	}
+	defer func() { _ = rc.Close() }()
+	data, err = io.ReadAll(io.LimitReader(rc, int64(limit)+1))
+	if err != nil {
+		return data, false, err
+	}
+	if len(data) > limit {
+		return data[:limit], true, nil
+	}
+	return data, false, nil
 }
 
 func (s *Server) parseAPIPath(raw string) (version, normalized string, err error) {
@@ -523,22 +546,36 @@ func parseVersionString(v string) (major, minor int, ok bool) {
 }
 
 func (s *Server) applyFault(w http.ResponseWriter, r *http.Request) bool {
+	// Match 回调在锁外执行，避免用户谓词回调 Server 方法时重入死锁。
 	s.mu.Lock()
+	snap := append([]*faultState(nil), s.faults...)
+	s.mu.Unlock()
 	var chosen *faultState
-	for i, f := range s.faults {
-		if !faultMatches(f.fault, r) {
+	for _, candidate := range snap {
+		if !faultMatches(candidate.fault, r) {
 			continue
 		}
-		chosen = f
-		if f.remaining > 0 {
-			f.remaining--
-			if f.remaining == 0 {
-				s.faults = append(s.faults[:i], s.faults[i+1:]...)
+		s.mu.Lock()
+		if candidate.gone {
+			s.mu.Unlock()
+			continue
+		}
+		if candidate.remaining > 0 {
+			candidate.remaining--
+			if candidate.remaining == 0 {
+				candidate.gone = true
+				for i, cur := range s.faults {
+					if cur == candidate {
+						s.faults = append(s.faults[:i], s.faults[i+1:]...)
+						break
+					}
+				}
 			}
 		}
+		chosen = candidate
+		s.mu.Unlock()
 		break
 	}
-	s.mu.Unlock()
 	if chosen == nil {
 		return false
 	}
@@ -622,8 +659,11 @@ func (s *Server) DropNext(method, pathPrefix string, n int) {
 // ClearFaults 清空全部待生效故障规则。
 func (s *Server) ClearFaults() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	for _, f := range s.faults {
+		f.gone = true
+	}
 	s.faults = nil
+	s.mu.Unlock()
 }
 
 // Requests 返回请求审计副本（按到达顺序）。
@@ -714,6 +754,9 @@ func (s *Server) emitContainerLocked(action, id, image, name string, extra map[s
 func (s *Server) AppendLog(ref string, stream int, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("server closed")
+	}
 	c := s.resolveContainerLocked(ref)
 	if c == nil {
 		return fmt.Errorf("no such container: %s", ref)
@@ -728,6 +771,14 @@ func (s *Server) notifyLogLocked(id string) {
 		close(ch)
 	}
 	s.logWaiters[id] = make(chan struct{})
+}
+
+// dropLogWaiterLocked 在容器删除时关闭并移除等待通道，避免 logWaiters 泄漏。
+func (s *Server) dropLogWaiterLocked(id string) {
+	if ch, ok := s.logWaiters[id]; ok {
+		close(ch)
+		delete(s.logWaiters, id)
+	}
 }
 
 func (s *Server) logWaitLocked(id string) <-chan struct{} {
@@ -747,6 +798,10 @@ func (s *Server) Close() {
 		close(s.closeCh)
 		for sub := range s.eventSubs {
 			sub.stop()
+		}
+		for id, ch := range s.logWaiters {
+			close(ch)
+			delete(s.logWaiters, id)
 		}
 		for conn := range s.hijacked {
 			_ = conn.Close()

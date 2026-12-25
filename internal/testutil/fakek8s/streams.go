@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -365,6 +366,7 @@ func (s *Server) handlePodExec(w http.ResponseWriter, r *http.Request, namespace
 	}
 	echo := s.execEcho
 	greeting := append([]byte(nil), s.execGreeting...)
+	maxMessage := s.execMaxMessage
 	s.mu.Unlock()
 
 	if !headerHasToken(r.Header.Values("Connection"), "upgrade") || !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
@@ -437,14 +439,21 @@ func (s *Server) handlePodExec(w http.ResponseWriter, r *http.Request, namespace
 			return
 		}
 	}
+	ws := &wsReader{r: brw.Reader, maxMessage: maxMessage}
 	for {
-		frames, err := readWSMessage(brw.Reader)
+		msg, err := ws.ReadMessage()
 		if err != nil {
+			switch {
+			case errors.Is(err, errWSMessageTooLarge):
+				_ = writeWSClose(brw.Writer, 1009, "message too big")
+			case errors.Is(err, errWSProtocol):
+				_ = writeWSClose(brw.Writer, 1002, "protocol error")
+			}
 			return
 		}
-		opcode, payload := frames.opcode, frames.payload
+		opcode, payload := msg.opcode, msg.payload
 		if opcode == 0x8 {
-			_ = writeWSFrame(brw.Writer, 0x8, nil)
+			_ = writeWSClose(brw.Writer, 1000, "")
 			return
 		}
 		if opcode == 0x9 {
@@ -475,6 +484,18 @@ type wsMessage struct {
 	payload []byte
 }
 
+var (
+	errWSMessageTooLarge = errors.New("websocket message too large")
+	errWSProtocol        = errors.New("websocket protocol error")
+)
+
+func writeWSClose(w *bufio.Writer, code uint16, reason string) error {
+	payload := make([]byte, 2+len(reason))
+	binary.BigEndian.PutUint16(payload[:2], code)
+	copy(payload[2:], reason)
+	return writeWSFrame(w, 0x8, payload)
+}
+
 func writeWSFrame(w *bufio.Writer, opcode byte, payload []byte) error {
 	header := []byte{0x80 | opcode}
 	n := len(payload)
@@ -498,19 +519,28 @@ func writeWSFrame(w *bufio.Writer, opcode byte, payload []byte) error {
 	return w.Flush()
 }
 
-// readWSMessage 读取并组装一条完整 WebSocket 消息（处理分片；客户端帧允许掩码）。
-func readWSMessage(r *bufio.Reader) (wsMessage, error) {
-	var (
-		msgOpcode byte
-		payload   []byte
-		started   bool
-	)
+// wsReader 跨帧读取 WebSocket 消息：保存未完成分片状态，允许 ping/pong/close 等
+// 控制帧在分片之间穿插（控制帧单独返回给调用方，不影响分片缓冲），
+// 并对完整消息总长度（含跨分片重组）施加上限。
+type wsReader struct {
+	r           *bufio.Reader
+	maxMessage  int
+	fragOpcode  byte
+	fragPayload []byte
+}
+
+// ReadMessage 返回下一条完整数据消息或一条控制帧（ping/pong/close）。
+func (wr *wsReader) ReadMessage() (wsMessage, error) {
+	limit := wr.maxMessage
+	if limit <= 0 {
+		limit = 4 << 20
+	}
 	for {
-		first, err := r.ReadByte()
+		first, err := wr.r.ReadByte()
 		if err != nil {
 			return wsMessage{}, err
 		}
-		second, err := r.ReadByte()
+		second, err := wr.r.ReadByte()
 		if err != nil {
 			return wsMessage{}, err
 		}
@@ -521,28 +551,28 @@ func readWSMessage(r *bufio.Reader) (wsMessage, error) {
 		switch length {
 		case 126:
 			var ext [2]byte
-			if _, err := io.ReadFull(r, ext[:]); err != nil {
+			if _, err := io.ReadFull(wr.r, ext[:]); err != nil {
 				return wsMessage{}, err
 			}
 			length = int64(binary.BigEndian.Uint16(ext[:]))
 		case 127:
 			var ext [8]byte
-			if _, err := io.ReadFull(r, ext[:]); err != nil {
+			if _, err := io.ReadFull(wr.r, ext[:]); err != nil {
 				return wsMessage{}, err
 			}
 			length = int64(binary.BigEndian.Uint64(ext[:]))
 		}
-		if length < 0 || length > 8<<20 {
-			return wsMessage{}, fmt.Errorf("websocket frame too large")
+		if length < 0 || length > int64(limit) {
+			return wsMessage{}, errWSMessageTooLarge
 		}
 		var mask [4]byte
 		if masked {
-			if _, err := io.ReadFull(r, mask[:]); err != nil {
+			if _, err := io.ReadFull(wr.r, mask[:]); err != nil {
 				return wsMessage{}, err
 			}
 		}
 		chunk := make([]byte, length)
-		if _, err := io.ReadFull(r, chunk); err != nil {
+		if _, err := io.ReadFull(wr.r, chunk); err != nil {
 			return wsMessage{}, err
 		}
 		if masked {
@@ -551,19 +581,35 @@ func readWSMessage(r *bufio.Reader) (wsMessage, error) {
 			}
 		}
 		if opcode >= 0x8 {
-			// 控制帧可穿插在分片消息之间，直接返回。
+			// 控制帧可穿插在分片消息之间：保留 fragOpcode/fragPayload，仅返回控制帧。
 			return wsMessage{opcode: opcode, payload: chunk}, nil
 		}
-		if !started {
-			if opcode == 0x0 {
-				return wsMessage{}, fmt.Errorf("unexpected continuation frame")
+		switch opcode {
+		case 0x0:
+			if wr.fragOpcode == 0 {
+				return wsMessage{}, fmt.Errorf("%w: unexpected continuation frame", errWSProtocol)
 			}
-			msgOpcode = opcode
-			started = true
-		}
-		payload = append(payload, chunk...)
-		if fin {
-			return wsMessage{opcode: msgOpcode, payload: payload}, nil
+			if len(wr.fragPayload)+len(chunk) > limit {
+				return wsMessage{}, errWSMessageTooLarge
+			}
+			wr.fragPayload = append(wr.fragPayload, chunk...)
+			if fin {
+				msg := wsMessage{opcode: wr.fragOpcode, payload: wr.fragPayload}
+				wr.fragOpcode = 0
+				wr.fragPayload = nil
+				return msg, nil
+			}
+		case 0x1, 0x2:
+			if wr.fragOpcode != 0 {
+				return wsMessage{}, fmt.Errorf("%w: new data frame during fragmented message", errWSProtocol)
+			}
+			if fin {
+				return wsMessage{opcode: opcode, payload: chunk}, nil
+			}
+			wr.fragOpcode = opcode
+			wr.fragPayload = append([]byte(nil), chunk...)
+		default:
+			return wsMessage{}, fmt.Errorf("%w: unsupported opcode %d", errWSProtocol, opcode)
 		}
 	}
 }

@@ -19,13 +19,14 @@ func TestParsePostgresDSN(t *testing.T) {
 	for _, raw := range []string{
 		"postgres://containix:containix@127.0.0.1:55432/containix_test?sslmode=disable",
 		"postgresql://user@localhost/db",
+		"postgres://user@localhost?dbname=containix_test&sslmode=disable",
 	} {
 		u, err := parsePostgresDSN(raw)
 		if err != nil || u.Host == "" {
 			t.Fatalf("parsePostgresDSN(%q) = %v, %v", raw, u, err)
 		}
 	}
-	for _, raw := range []string{"", "mysql://localhost/db", "postgres:///db", "::bad"} {
+	for _, raw := range []string{"", "mysql://localhost/db", "postgres:///db", "postgres://localhost", "postgres://localhost/", "::bad"} {
 		if _, err := parsePostgresDSN(raw); err == nil {
 			t.Fatalf("parsePostgresDSN(%q) succeeded, want error", raw)
 		}

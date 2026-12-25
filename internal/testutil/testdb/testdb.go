@@ -97,24 +97,29 @@ func Postgres(t testing.TB) *DB {
 		defer cancel()
 		c, err := pgx.Connect(ctx, base)
 		if err != nil {
-			t.Logf("cleanup connect PostgreSQL: %v", err)
+			t.Errorf("cleanup connect PostgreSQL: %v", err)
 			return
 		}
 		defer func() { _ = c.Close(ctx) }()
 		if _, err := c.Exec(ctx, "DROP SCHEMA IF EXISTS "+pgx.Identifier{schema}.Sanitize()+" CASCADE"); err != nil {
-			t.Logf("cleanup drop schema %s: %v", schema, err)
+			t.Errorf("cleanup drop schema %s: %v", schema, err)
 		}
 	})
 	return db
 }
 
 func parsePostgresDSN(base string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(base))
+	raw := strings.TrimSpace(base)
+	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
 		if err != nil {
 			return nil, err
 		}
-		return nil, &url.Error{Op: "parse", URL: "", Err: errInvalidPostgresDSN}
+		return nil, &url.Error{Op: "parse", URL: raw, Err: errInvalidPostgresDSN}
+	}
+	// 测试隔离依赖独立 schema；必须显式指定非空数据库名（路径段），避免连到默认库。
+	if strings.Trim(u.Path, "/") == "" && strings.TrimSpace(u.Query().Get("dbname")) == "" {
+		return nil, &url.Error{Op: "parse", URL: raw, Err: errInvalidPostgresDSN}
 	}
 	return u, nil
 }

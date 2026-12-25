@@ -1087,7 +1087,7 @@ func applyJSONPatchOp(doc any, op jsonPatchOp) (any, error) {
 	}
 	switch op.Op {
 	case "add", "replace":
-		next, err := setAtPath(doc, tokens, cloneValue(op.Value), op.Op == "add")
+		next, err := setAtPath(doc, tokens, cloneValue(op.Value), op.Op)
 		if err != nil {
 			return nil, err
 		}
@@ -1151,34 +1151,48 @@ func getAtPath(doc any, tokens []string) (any, bool) {
 	return cur, true
 }
 
-func setAtPath(doc any, tokens []string, value any, allowAdd bool) (any, error) {
+// setAtPath 实现 RFC 6902 add/replace 的目标写入：
+//   - 对象：add 可新增或覆盖键；replace 要求键已存在；
+//   - 数组：add 在 [0,len] 位置插入并后移（"-" 追加）；replace 只替换 [0,len-1] 已有元素；
+//   - 非叶路径的父容器必须已存在（遵循 RFC 6902 父位置必须存在的约束）。
+func setAtPath(doc any, tokens []string, value any, mode string) (any, error) {
 	if len(tokens) == 1 {
+		tok := tokens[0]
 		switch node := doc.(type) {
 		case map[string]any:
-			_, exists := node[tokens[0]]
-			if !exists && !allowAdd {
-				return nil, fmt.Errorf("replace path %q missing", tokens[0])
+			if mode == "replace" {
+				if _, exists := node[tok]; !exists {
+					return nil, fmt.Errorf("replace path %q missing", tok)
+				}
 			}
-			node[tokens[0]] = value
+			node[tok] = value
 			return node, nil
 		case []any:
-			if tokens[0] == "-" {
-				if !allowAdd {
-					return nil, fmt.Errorf("replace with - invalid")
+			if mode == "add" {
+				if tok == "-" {
+					out := make([]any, 0, len(node)+1)
+					out = append(out, node...)
+					out = append(out, value)
+					return out, nil
 				}
-				return append(node, value), nil
+				idx, err := strconv.Atoi(tok)
+				if err != nil || idx < 0 || idx > len(node) {
+					return nil, fmt.Errorf("array index %q out of range", tok)
+				}
+				out := make([]any, 0, len(node)+1)
+				out = append(out, node[:idx]...)
+				out = append(out, value)
+				out = append(out, node[idx:]...)
+				return out, nil
 			}
-			idx, err := strconv.Atoi(tokens[0])
-			if err != nil || idx < 0 || idx > len(node) || (!allowAdd && idx >= len(node)) {
-				return nil, fmt.Errorf("array index %q out of range", tokens[0])
-			}
-			if idx == len(node) {
-				return append(node, value), nil
+			idx, err := strconv.Atoi(tok)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil, fmt.Errorf("array index %q out of range", tok)
 			}
 			node[idx] = value
 			return node, nil
 		default:
-			return nil, fmt.Errorf("cannot set path %q", tokens[0])
+			return nil, fmt.Errorf("cannot set path %q", tok)
 		}
 	}
 	head := tokens[0]
@@ -1187,12 +1201,9 @@ func setAtPath(doc any, tokens []string, value any, allowAdd bool) (any, error) 
 	case map[string]any:
 		child, ok := node[head]
 		if !ok {
-			if !allowAdd {
-				return nil, fmt.Errorf("path %q missing", head)
-			}
-			child = map[string]any{}
+			return nil, fmt.Errorf("path %q missing", head)
 		}
-		updated, err := setAtPath(child, rest, value, allowAdd)
+		updated, err := setAtPath(child, rest, value, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -1203,7 +1214,7 @@ func setAtPath(doc any, tokens []string, value any, allowAdd bool) (any, error) 
 		if err != nil || idx < 0 || idx >= len(node) {
 			return nil, fmt.Errorf("array index %q out of range", head)
 		}
-		updated, err := setAtPath(node[idx], rest, value, allowAdd)
+		updated, err := setAtPath(node[idx], rest, value, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -1315,8 +1326,15 @@ func (s *Server) handleGetScale(w http.ResponseWriter, r *http.Request, rr resol
 	writeJSON(w, http.StatusOK, scale)
 }
 
+func scaleResourceVersion(scale map[string]any) string {
+	meta, _ := scale["metadata"].(map[string]any)
+	rv, _ := meta["resourceVersion"].(string)
+	return rv
+}
+
 func (s *Server) handlePutScale(w http.ResponseWriter, r *http.Request, rr resolvedResource, isPatch bool) {
 	body := readRequestBody(r)
+	dryRun := queryDryRun(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ref := objectRef{def: rr.def, namespace: rr.namespace, name: rr.name}
@@ -1326,7 +1344,10 @@ func (s *Server) handlePutScale(w http.ResponseWriter, r *http.Request, rr resol
 		return
 	}
 	currentScale := scaleObject(existing)
-	var updatedScale map[string]any
+	var (
+		updatedScale map[string]any
+		requestedRV  string
+	)
 	if isPatch {
 		mediaType := mediaTypeOnly(r)
 		switch mediaType {
@@ -1345,7 +1366,9 @@ func (s *Server) handlePutScale(w http.ResponseWriter, r *http.Request, rr resol
 				}
 				cur = next
 			}
-			updatedScale, _ = cur.(map[string]any)
+			if obj, ok := cur.(map[string]any); ok {
+				updatedScale = obj
+			}
 		default:
 			patch, err := decodeJSONObject(body)
 			if err != nil {
@@ -1354,11 +1377,17 @@ func (s *Server) handlePutScale(w http.ResponseWriter, r *http.Request, rr resol
 			}
 			updatedScale = mergePatchObject(currentScale, patch)
 		}
+		if updatedScale != nil {
+			requestedRV = scaleResourceVersion(updatedScale)
+		}
 	} else {
 		parsed, err := decodeJSONObject(body)
 		if err != nil {
 			writeStatusError(w, http.StatusBadRequest, "BadRequest", "invalid Scale body")
 			return
+		}
+		if meta, ok := parsed["metadata"].(map[string]any); ok {
+			requestedRV, _ = meta["resourceVersion"].(string)
 		}
 		updatedScale = currentScale
 		if spec, ok := parsed["spec"].(map[string]any); ok {
@@ -1371,15 +1400,29 @@ func (s *Server) handlePutScale(w http.ResponseWriter, r *http.Request, rr resol
 		writeStatusError(w, http.StatusUnprocessableEntity, "Invalid", "invalid Scale object")
 		return
 	}
-	var replicas = scaleReplicas(existing)
+	if requestedRV != "" && requestedRV != objectResourceVersion(existing) {
+		conflictError(w, rr.def, rr.name)
+		return
+	}
+	replicas := scaleReplicas(existing)
 	if spec, ok := updatedScale["spec"].(map[string]any); ok {
-		if n, ok := numberValue(spec["replicas"]); ok {
+		if raw, exists := spec["replicas"]; exists {
+			n, ok := numberValue(raw)
+			if !ok {
+				writeStatusError(w, http.StatusUnprocessableEntity, "Invalid", "spec.replicas must be an integer")
+				return
+			}
 			replicas = n
 		}
 	}
 	updated := cloneMap(existing)
 	spec := ensureMap(updated, "spec")
 	spec["replicas"] = replicas
+	if dryRun {
+		// dryRun=All：只返回预览，不写对象、不递增 resourceVersion、不发 watch 事件。
+		writeJSON(w, http.StatusOK, scaleObject(updated))
+		return
+	}
 	meta := ensureMap(updated, "metadata")
 	existingMeta, _ := existing["metadata"].(map[string]any)
 	updateGeneration(meta, existingMeta, scaleReplicas(existing) != replicas)
@@ -1416,6 +1459,13 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 			writeStatusError(w, http.StatusBadRequest, "BadRequest", fmt.Sprintf("invalid resourceVersion %q", rawRV))
 			return
 		}
+		if parsed > currentRV {
+			s.mu.Unlock()
+			// 与真实 apiserver storage.NewTooLargeResourceVersionError 一致：
+			// HTTP 504 + Reason=Timeout + "Too large resource version" 可重试超时。
+			writeStatusError(w, http.StatusGatewayTimeout, "Timeout", fmt.Sprintf("Too large resource version: %d, current: %d", parsed, currentRV))
+			return
+		}
 		startRV = parsed
 	}
 	timeout := 300 * time.Second
@@ -1447,6 +1497,22 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request, rr resolved
 		field:         ss.field,
 		ch:            make(chan watchRecord, 256),
 		done:          make(chan struct{}),
+	}
+	if ss.label != nil || ss.field != nil {
+		// 记录当前匹配选择器的对象，供 live watch 在选择器不再匹配时合成 DELETED 事件。
+		w0.matched = map[objectRef]map[string]any{}
+		for ref, obj := range s.objects {
+			if ref.def != rr.def {
+				continue
+			}
+			if rr.def.Namespaced && rr.namespace != "" && ref.namespace != rr.namespace {
+				continue
+			}
+			if !ss.matches(obj) {
+				continue
+			}
+			w0.matched[ref] = cloneMap(obj)
+		}
 	}
 	s.watchers[w0] = struct{}{}
 	var replay []watchRecord
@@ -1555,10 +1621,25 @@ func (w *watcher) matches(rec watchRecord) bool {
 	if w.def.Namespaced && w.namespace != "" && rec.ref.namespace != w.namespace {
 		return false
 	}
-	if w.label != nil && !w.label(rec.object) {
+	return w.selectorMatches(rec.object)
+}
+
+func (w *watcher) inNamespace(ref objectRef) bool {
+	if !w.def.Namespaced {
+		return true
+	}
+	return w.namespace == "" || ref.namespace == w.namespace
+}
+
+func (w *watcher) hasSelectors() bool {
+	return w.label != nil || w.field != nil
+}
+
+func (w *watcher) selectorMatches(obj map[string]any) bool {
+	if w.label != nil && !w.label(obj) {
 		return false
 	}
-	if w.field != nil && !w.field(rec.object) {
+	if w.field != nil && !w.field(obj) {
 		return false
 	}
 	return true
@@ -1570,17 +1651,55 @@ func (s *Server) currentRV() int64 {
 	return s.rv
 }
 
+func sendToWatcher(w *watcher, rec watchRecord) {
+	select {
+	case w.ch <- rec:
+	default:
+		// 缓冲满时丢弃：调用方可按 resourceVersion 重连补拉历史。
+	}
+}
+
 func (s *Server) emitWatchLocked(typ string, ref objectRef, obj map[string]any, rv int64) {
 	rec := watchRecord{rv: rv, ref: ref, typ: typ, object: cloneMap(obj)}
 	s.history = append(s.history, rec)
 	for w := range s.watchers {
-		if !w.matches(rec) {
+		if w.def != ref.def || !w.inNamespace(ref) {
 			continue
 		}
-		select {
-		case w.ch <- rec:
+		if !w.hasSelectors() {
+			sendToWatcher(w, rec)
+			continue
+		}
+		if w.matched == nil {
+			w.matched = map[objectRef]map[string]any{}
+		}
+		switch typ {
+		case "ADDED", "MODIFIED":
+			if w.selectorMatches(rec.object) {
+				_, wasMatched := w.matched[ref]
+				w.matched[ref] = cloneMap(rec.object)
+				if !wasMatched {
+					// 新匹配（含此前不匹配的对象重新匹配）按 K8s watch 语义发 ADDED。
+					sendToWatcher(w, watchRecord{rv: rv, ref: ref, typ: "ADDED", object: cloneValue(rec.object).(map[string]any)})
+				} else {
+					sendToWatcher(w, rec)
+				}
+			} else if prev, ok := w.matched[ref]; ok {
+				// 对象仍存在但不再匹配 label/fieldSelector：合成 DELETED（K8s watch 语义）。
+				delete(w.matched, ref)
+				sendToWatcher(w, watchRecord{rv: rv, ref: ref, typ: "DELETED", object: cloneMap(prev)})
+			}
+		case "DELETED":
+			if _, ok := w.matched[ref]; ok {
+				delete(w.matched, ref)
+				sendToWatcher(w, rec)
+			} else if w.selectorMatches(rec.object) {
+				sendToWatcher(w, rec)
+			}
 		default:
-			// 缓冲满时丢弃：调用方可按 resourceVersion 重连补拉历史。
+			if w.selectorMatches(rec.object) {
+				sendToWatcher(w, rec)
+			}
 		}
 	}
 }
