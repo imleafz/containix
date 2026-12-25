@@ -70,8 +70,21 @@ func NewHandler(cfg config.Config, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET "+opsbaseline.PathReady, func(w http.ResponseWriter, _ *http.Request) {
 		writePlain(w, http.StatusServiceUnavailable, "not ready\n")
 	})
-	mux.HandleFunc("GET "+opsbaseline.PathMetrics, metricsHandler(cfg))
-	mux.HandleFunc("GET "+opsbaseline.PathPprofPrefix, pprofHandler(cfg))
+	// 禁用/未配置令牌时不注册有效处理方法，统一以与未注册路由一致的 404 兜底；
+	// 同时显式注册无尾斜杠的 /debug/pprof，抑制 ServeMux 对前缀子树的 301/307 重定向。
+	pprofNoSlash := strings.TrimSuffix(opsbaseline.PathPprofPrefix, "/")
+	if cfg.MetricsEnabled && cfg.MetricsToken.Value() != "" {
+		mux.HandleFunc(opsbaseline.PathMetrics, metricsHandler(cfg))
+	} else {
+		mux.HandleFunc(opsbaseline.PathMetrics, notFound)
+	}
+	if cfg.PprofEnabled && cfg.PprofToken.Value() != "" {
+		mux.HandleFunc(pprofNoSlash, notFound)
+		mux.HandleFunc(opsbaseline.PathPprofPrefix, pprofHandler(cfg))
+	} else {
+		mux.HandleFunc(pprofNoSlash, notFound)
+		mux.HandleFunc(opsbaseline.PathPprofPrefix, notFound)
+	}
 
 	if cfg.Role.ServesUsers() {
 		staticFS, err := fs.Sub(ui.Static, "static")
@@ -80,9 +93,13 @@ func NewHandler(cfg config.Config, log *slog.Logger) (http.Handler, error) {
 		}
 		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 		api.Register(mux)
-		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/" {
-				http.NotFound(w, r)
+				notFound(w, r)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				methodNotAllowed(w)
 				return
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -166,15 +183,30 @@ func writePlain(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(body))
 }
 
+func notFound(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.NotFound(w, r)
+}
+
+func methodNotAllowed(w http.ResponseWriter) {
+	w.Header().Set("Allow", http.MethodGet)
+	writePlain(w, http.StatusMethodNotAllowed, "method not allowed\n")
+}
+
 func requireOpsToken(w http.ResponseWriter, r *http.Request, token config.Secret) bool {
 	const prefix = "Bearer "
+	// 空令牌一律拒绝，避免直接调用 NewHandler/pprofHandler 绕过配置时 "Bearer " 通过。
+	if token.Value() == "" {
+		unauthorized(w)
+		return false
+	}
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, prefix) {
 		unauthorized(w)
 		return false
 	}
 	got := strings.TrimPrefix(header, prefix)
-	if subtle.ConstantTimeCompare([]byte(got), []byte(token.Value())) != 1 {
+	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token.Value())) != 1 {
 		unauthorized(w)
 		return false
 	}
@@ -189,7 +221,11 @@ func unauthorized(w http.ResponseWriter) {
 func metricsHandler(cfg config.Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !cfg.MetricsEnabled || cfg.MetricsToken.Value() == "" {
-			http.NotFound(w, r)
+			notFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
 			return
 		}
 		if !requireOpsToken(w, r, cfg.MetricsToken) {
@@ -211,16 +247,15 @@ func pprofHandler(cfg config.Config) http.HandlerFunc {
 		allowed[name] = true
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !cfg.PprofEnabled {
-			http.NotFound(w, r)
-			return
-		}
-		if !requireOpsToken(w, r, cfg.PprofToken) {
+		if !cfg.PprofEnabled || cfg.PprofToken.Value() == "" {
+			notFound(w, r)
 			return
 		}
 		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			methodNotAllowed(w)
+			return
+		}
+		if !requireOpsToken(w, r, cfg.PprofToken) {
 			return
 		}
 		name := strings.TrimPrefix(r.URL.Path, opsbaseline.PathPprofPrefix)
@@ -238,7 +273,7 @@ func pprofHandler(cfg config.Config) http.HandlerFunc {
 			pprof.Trace(w, r)
 		default:
 			if !allowed[name] {
-				http.NotFound(w, r)
+				notFound(w, r)
 				return
 			}
 			pprof.Handler(name).ServeHTTP(w, r)

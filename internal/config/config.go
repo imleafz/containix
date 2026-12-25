@@ -6,6 +6,8 @@ package config
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -131,9 +133,27 @@ func (c Config) TLSConfig() (*tls.Config, error) {
 	if !c.TLSEnabled {
 		return nil, nil
 	}
-	cert, err := tls.LoadX509KeyPair(c.TLSCertFile, c.TLSKeyFile)
+	certPEM, err := os.ReadFile(c.TLSCertFile)
 	if err != nil {
-		return nil, invalid(opsbaseline.EnvTLSCertFile, "certificate and private key must be readable PEM and match")
+		return nil, invalid(opsbaseline.EnvTLSCertFile, "certificate must be a readable PEM chain")
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, invalid(opsbaseline.EnvTLSCertFile, "certificate must be a readable PEM chain")
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		return nil, invalid(opsbaseline.EnvTLSCertFile, "certificate must be a valid PEM chain")
+	}
+	keyPEM, err := os.ReadFile(c.TLSKeyFile)
+	if err != nil {
+		return nil, invalid(opsbaseline.EnvTLSKeyFile, "private key must be a readable PEM")
+	}
+	if keyBlock, _ := pem.Decode(keyPEM); keyBlock == nil {
+		return nil, invalid(opsbaseline.EnvTLSKeyFile, "private key must be a readable PEM")
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, invalid(opsbaseline.EnvTLSKeyFile, "private key must be a valid PEM matching the certificate")
 	}
 	if len(cert.Certificate) == 0 {
 		return nil, invalid(opsbaseline.EnvTLSCertFile, "certificate chain must contain a leaf")
@@ -551,13 +571,26 @@ func parseUnitInterval(env, raw string) (float64, error) {
 }
 
 func parseOrigin(env, raw string) (string, error) {
+	// 拒绝原始字符串中的裸 '?' / '#'（ForceQuery、空查询、空片段等）。
+	if strings.ContainsAny(raw, "?#") {
+		return "", invalid(env, "must be an http(s)://host[:port] origin without query or fragment")
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", invalid(env, "must be an http(s)://host[:port] origin")
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
-		u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
+		u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return "", invalid(env, "must be an http(s)://host[:port] origin without userinfo, path, query or fragment")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", invalid(env, "explicit port must be within 1..65535")
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", invalid(env, "explicit port must be within 1..65535")
+		}
 	}
 	return strings.TrimSuffix(raw, "/"), nil
 }

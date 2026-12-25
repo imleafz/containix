@@ -298,10 +298,14 @@ func TestGracefulShutdownAndLogs(t *testing.T) {
 		t.Fatalf("graceful shutdown: %v", err)
 	}
 	logs := buf.String()
-	for _, want := range []string{`"service":"containix"`, `"role":"worker"`, `"event":"worker.start"`, `"event":"server.shutdown_complete"`} {
+	for _, want := range []string{`"service":"containix"`, `"role":"worker"`, `"event":"worker.start"`, `"event":"server.shutdown_complete"`, `"time":"2026-`} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("missing %q in logs: %s", want, logs)
 		}
+	}
+	firstLine := strings.SplitN(logs, "\n", 2)[0]
+	if !strings.Contains(firstLine, `"time":"`) || !strings.Contains(strings.SplitN(firstLine, `"`, 6)[3], "Z") {
+		t.Fatalf("expected UTC RFC3339 timestamp in log: %s", firstLine)
 	}
 	if strings.Contains(logs, token32) {
 		t.Fatal("secret token leaked in logs")
@@ -340,6 +344,64 @@ func TestBuiltInTLS(t *testing.T) {
 		if plainResp.StatusCode < 400 {
 			t.Fatalf("expected plain HTTP to be rejected, got %d", plainResp.StatusCode)
 		}
+	}
+	// 服务端最低 TLS 1.3，TLS 1.2 客户端必须被拒绝。
+	tls12 := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			MaxVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, // 测试自签证书
+		}},
+	}
+	if resp12, err := tls12.Get("https://" + a.Addr() + "/health"); err == nil {
+		_ = resp12.Body.Close()
+		t.Fatalf("expected TLS 1.2 client to be rejected, got %d", resp12.StatusCode)
+	}
+}
+
+func TestStartWaitReleasesConfigLockWithoutFDLeak(t *testing.T) {
+	vars := []string{
+		opsbaseline.EnvDataDir + "=" + t.TempDir(),
+		opsbaseline.EnvAddr + "=127.0.0.1:0",
+		opsbaseline.EnvWorkerAddr + "=127.0.0.1:0",
+	}
+	openFDs := func() int {
+		entries, err := os.ReadDir("/dev/fd")
+		if err != nil {
+			t.Skipf("cannot inspect /dev/fd: %v", err)
+		}
+		return len(entries)
+	}
+	before := openFDs()
+	for i := 0; i < 5; i++ {
+		cfg, err := config.LoadFromEnviron(vars)
+		if err != nil {
+			t.Fatalf("cycle %d load: %v", i, err)
+		}
+		a, err := app.New(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role))
+		if err != nil {
+			t.Fatalf("cycle %d new: %v", i, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := a.Start(); err != nil {
+			cancel()
+			t.Fatalf("cycle %d start: %v", i, err)
+		}
+		cancel()
+		if err := a.Wait(ctx); err != nil {
+			t.Fatalf("cycle %d wait: %v", i, err)
+		}
+		// 不手动调用 cfg.Close()：Start/Wait 路径自身必须释放 SQLite 锁与文件描述符。
+		probe, err := config.LoadFromEnviron(vars)
+		if err != nil {
+			t.Fatalf("cycle %d lock not released after Wait: %v", i, err)
+		}
+		if err := probe.Close(); err != nil {
+			t.Fatalf("cycle %d close probe: %v", i, err)
+		}
+	}
+	if after := openFDs(); after > before+2 {
+		t.Fatalf("fd leak across Start/Wait cycles: before=%d after=%d", before, after)
 	}
 }
 

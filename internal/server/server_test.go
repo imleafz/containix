@@ -9,16 +9,35 @@ import (
 	"testing"
 
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/server"
 )
 
 var uuidv7 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-func TestRequestIDOverridesClientHeader(t *testing.T) {
-	h, err := server.NewHandler(config.Config{Role: config.RoleAll}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+const token32 = "0123456789abcdef0123456789abcdef"
+
+func newTestHandler(t *testing.T, cfg config.Config) http.Handler {
+	t.Helper()
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return h
+}
+
+func do(h http.Handler, method, path string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRequestIDOverridesClientHeader(t *testing.T) {
+	h := newTestHandler(t, config.Config{Role: config.RoleAll})
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	req.Header.Set("X-Request-Id", "client-supplied-value")
 	rec := httptest.NewRecorder()
@@ -36,15 +55,72 @@ func TestRequestIDOverridesClientHeader(t *testing.T) {
 }
 
 func TestWorkerHandlerOnlyExposesOpsRoutes(t *testing.T) {
-	h, err := server.NewHandler(config.Config{Role: config.RoleWorker}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newTestHandler(t, config.Config{Role: config.RoleWorker})
 	for _, path := range []string{"/api/v1/version", "/", "/static/placeholder.txt", "/internal/tunnel/x/stream"} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		if rec.Code != 404 {
+		if rec := do(h, http.MethodGet, path, nil); rec.Code != 404 {
 			t.Fatalf("worker path %s: expected 404, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestDisabledOpsEndpointsReturnConsistent404(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.Config
+	}{
+		{"pprof off and no metrics token", config.Config{Role: config.RoleAll, MetricsEnabled: true}},
+		{"metrics disabled and pprof off", config.Config{Role: config.RoleAll, MetricsEnabled: false, MetricsToken: config.Secret(token32)}},
+		{"direct handler with enabled pprof but empty token", config.Config{Role: config.RoleAll, MetricsEnabled: true, PprofEnabled: true}},
+	}
+	methods := []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut}
+	paths := []string{
+		"/metrics",
+		"/debug/pprof",
+		opsbaseline.PathPprofPrefix,
+		"/debug/pprof/heap",
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t, tc.cfg)
+			for _, method := range methods {
+				for _, path := range paths {
+					rec := do(h, method, path, map[string]string{"Authorization": "Bearer "})
+					if rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
+						t.Fatalf("%s %s: expected 404 without redirect, got %d Location=%q", method, path, rec.Code, rec.Header().Get("Location"))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestEnabledOpsEndpointsMethodHandling(t *testing.T) {
+	h := newTestHandler(t, config.Config{
+		Role:           config.RoleAll,
+		MetricsEnabled: true,
+		MetricsToken:   config.Secret(token32),
+		PprofEnabled:   true,
+		PprofToken:     config.Secret(token32),
+	})
+	auth := map[string]string{"Authorization": "Bearer " + token32}
+	for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodPut} {
+		for _, path := range []string{"/metrics", opsbaseline.PathPprofPrefix, "/debug/pprof/heap"} {
+			rec := do(h, method, path, auth)
+			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+				t.Fatalf("%s %s: expected 405 Allow GET, got %d Allow=%q", method, path, rec.Code, rec.Header().Get("Allow"))
+			}
+		}
+	}
+	// 启用后精确 /debug/pprof（无尾斜杠）也不应被重定向。
+	rec := do(h, http.MethodGet, "/debug/pprof", auth)
+	if rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
+		t.Fatalf("GET /debug/pprof: expected 404 without redirect, got %d Location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	// 空 Bearer 值必须 401，不得通过常量时间比较。
+	for _, path := range []string{"/metrics", opsbaseline.PathPprofPrefix} {
+		rec := do(h, http.MethodGet, path, map[string]string{"Authorization": "Bearer "})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("empty bearer on %s: expected 401, got %d", path, rec.Code)
 		}
 	}
 }

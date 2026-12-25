@@ -143,6 +143,14 @@ func TestParseInvalidValues(t *testing.T) {
 		{"trusted proxy empty entry", map[string]string{opsbaseline.EnvTrustedProxies: "127.0.0.1/32,"}, opsbaseline.EnvTrustedProxies},
 		{"bad public origin", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com/path"}, opsbaseline.EnvPublicOrigin},
 		{"public origin userinfo", map[string]string{opsbaseline.EnvPublicOrigin: "https://u@example.com"}, opsbaseline.EnvPublicOrigin},
+		{"public origin force query", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com?"}, opsbaseline.EnvPublicOrigin},
+		{"public origin bare fragment", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com#"}, opsbaseline.EnvPublicOrigin},
+		{"public origin query", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com?a=1"}, opsbaseline.EnvPublicOrigin},
+		{"public origin port overflow", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com:99999"}, opsbaseline.EnvPublicOrigin},
+		{"public origin port zero", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com:0"}, opsbaseline.EnvPublicOrigin},
+		{"public origin empty port", map[string]string{opsbaseline.EnvPublicOrigin: "https://example.com:"}, opsbaseline.EnvPublicOrigin},
+		{"internal url force query", map[string]string{opsbaseline.EnvInternalURL: "http://10.0.0.1:8090?"}, opsbaseline.EnvInternalURL},
+		{"internal url port overflow", map[string]string{opsbaseline.EnvInternalURL: "http://10.0.0.1:65536"}, opsbaseline.EnvInternalURL},
 		{"bad internal url", map[string]string{opsbaseline.EnvInternalURL: "ftp://10.0.0.1"}, opsbaseline.EnvInternalURL},
 		{"internal url path", map[string]string{opsbaseline.EnvInternalURL: "http://10.0.0.1:8090/api"}, opsbaseline.EnvInternalURL},
 		{"internal token too short", map[string]string{opsbaseline.EnvInternalToken: "short"}, opsbaseline.EnvInternalToken},
@@ -445,12 +453,69 @@ func TestTLSConfig(t *testing.T) {
 	if tlsCfg.MinVersion != tls.VersionTLS13 || len(tlsCfg.Certificates) != 1 {
 		t.Fatalf("unexpected tls config: %+v", tlsCfg)
 	}
-	env[opsbaseline.EnvTLSKeyFile] = writeFile(t, t.TempDir(), "other.key", "")
+	// 分别归因 CERT / KEY 变量名，错误不回显路径或文件内容。
+	for _, tc := range []struct {
+		name      string
+		cert, key string
+		wantVar   string
+	}{
+		{"invalid cert", writeFile(t, t.TempDir(), "bad.pem", "not-a-cert"), keyFile, opsbaseline.EnvTLSCertFile},
+		{"missing key", certFile, filepath.Join(t.TempDir(), "missing.key"), opsbaseline.EnvTLSKeyFile},
+		{"invalid key", certFile, writeFile(t, t.TempDir(), "bad.key", "not-a-key"), opsbaseline.EnvTLSKeyFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := baseEnv(t)
+			e[opsbaseline.EnvTLSEnabled] = "true"
+			e[opsbaseline.EnvTLSCertFile] = tc.cert
+			e[opsbaseline.EnvTLSKeyFile] = tc.key
+			_, err := Parse(e)
+			if err == nil || !strings.Contains(err.Error(), tc.wantVar) {
+				t.Fatalf("expected %s error, got %v", tc.wantVar, err)
+			}
+			assertNoSecret(t, err, "not-a-cert", "not-a-key")
+		})
+	}
+	_, otherKey := generateSelfSigned(t)
+	e := baseEnv(t)
+	e[opsbaseline.EnvTLSEnabled] = "true"
+	e[opsbaseline.EnvTLSCertFile] = certFile
+	e[opsbaseline.EnvTLSKeyFile] = otherKey
+	_, err = Parse(e)
+	if err == nil || !strings.Contains(err.Error(), opsbaseline.EnvTLSKeyFile) {
+		t.Fatalf("expected mismatched key error attributed to TLS_KEY_FILE, got %v", err)
+	}
+}
 
-	// 错误 PEM 仅输出变量名与规则，不回显文件内容。
-	_, err = Parse(env)
-	if err == nil || !strings.Contains(err.Error(), opsbaseline.EnvTLSCertFile) {
-		t.Fatalf("expected TLS pair error, got %v", err)
+func TestOriginIPv6WithoutPort(t *testing.T) {
+	env := pgEnv(t)
+	env[opsbaseline.EnvPublicOrigin] = "https://[::1]/"
+	env[opsbaseline.EnvInternalURL] = "http://[::1]:8090/"
+	env[opsbaseline.EnvInternalToken] = testToken
+	env[opsbaseline.EnvStorageDir] = filepath.Join(t.TempDir(), "shared")
+	env[opsbaseline.EnvKeyringFile] = writeValidKeyring(t, t.TempDir(), true)
+	cfg, err := Parse(env)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.PublicOrigin != "https://[::1]" || cfg.InternalURL != "http://[::1]:8090" {
+		t.Fatalf("unexpected IPv6 origins: public=%q internal=%q", cfg.PublicOrigin, cfg.InternalURL)
+	}
+}
+
+func TestSecretFileMode0644(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte(testToken), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Parse(map[string]string{opsbaseline.EnvMetricsTokenFile: path})
+	if err != nil {
+		t.Fatalf("0644 secret file should be readable: %v", err)
+	}
+	if cfg.MetricsToken.Value() != testToken {
+		t.Fatal("unexpected token value")
 	}
 }
 

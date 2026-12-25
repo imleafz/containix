@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"sync"
 
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/server"
@@ -12,9 +13,10 @@ import (
 
 // App 持有组合根装配的依赖与生命周期。
 type App struct {
-	cfg config.Config
-	log *slog.Logger
-	srv *server.Server
+	cfg       config.Config
+	log       *slog.Logger
+	srv       *server.Server
+	closeOnce sync.Once
 }
 
 // New 构造组合根；不产生任何 IO 副作用或监听。
@@ -52,8 +54,9 @@ func (a *App) Start() error {
 // Addr 返回实际绑定的监听地址。
 func (a *App) Addr() string { return a.srv.Addr() }
 
-// Wait 等待服务异常退出或 ctx 取消后按 SHUTDOWN_TIMEOUT 优雅停机。
+// Wait 等待服务异常退出或 ctx 取消后按 SHUTDOWN_TIMEOUT 优雅停机，并释放配置锁。
 func (a *App) Wait(ctx context.Context) error {
+	defer a.closeConfig()
 	select {
 	case err := <-a.srv.Done():
 		return err
@@ -74,13 +77,17 @@ func (a *App) Wait(ctx context.Context) error {
 	}
 }
 
-// Run 启动角色生命周期直到 ctx 取消或异常退出，并释放配置持有的锁资源。
-func (a *App) Run(ctx context.Context) error {
-	defer func() {
+func (a *App) closeConfig() {
+	a.closeOnce.Do(func() {
 		if err := a.cfg.Close(); err != nil {
 			a.log.Warn("release config resources failed", "event", "config.close_error", "error", err)
 		}
-	}()
+	})
+}
+
+// Run 启动角色生命周期直到 ctx 取消或异常退出，并释放配置持有的锁资源。
+func (a *App) Run(ctx context.Context) error {
+	defer a.closeConfig()
 	if err := a.Start(); err != nil {
 		return err
 	}

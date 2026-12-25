@@ -67,6 +67,7 @@ func validateKeyringFile(path string) (bool, error) {
 	}
 
 	seenIDs := make(map[string]bool, len(kr.Keys))
+	entriesByPurpose := make(map[string]int)
 	primaryByPurpose := make(map[string]int)
 	for _, k := range kr.Keys {
 		if !keyIDPattern.MatchString(k.ID) || seenIDs[k.ID] {
@@ -93,22 +94,28 @@ func validateKeyringFile(path string) (bool, error) {
 			return false, invalid(env, "unsupported algorithm for key purpose")
 		}
 
-		if _, err := parseRFC3339UTC(k.CreatedAt); err != nil {
+		created, err := parseRFC3339UTC(k.CreatedAt)
+		if err != nil {
 			return false, invalid(env, "created_at must be an RFC3339 UTC timestamp")
 		}
 		if k.NotAfter != "" {
-			if _, err := parseRFC3339UTC(k.NotAfter); err != nil {
+			notAfter, err := parseRFC3339UTC(k.NotAfter)
+			if err != nil {
 				return false, invalid(env, "not_after must be an RFC3339 UTC timestamp")
+			}
+			if !notAfter.After(created) {
+				return false, invalid(env, "not_after must be later than created_at")
 			}
 		}
 
-		hasMaterial := k.Material != nil && *k.Material != ""
+		entriesByPurpose[k.Purpose]++
 		if k.State == crypto.KeyStateRetired {
-			if hasMaterial {
+			// 显式 "material":"" 也属于携带字段，必须拒绝（retired 禁止出现 material 字段）。
+			if k.Material != nil {
 				return false, invalid(env, "retired keys must not carry material")
 			}
 		} else {
-			if !hasMaterial {
+			if k.Material == nil || *k.Material == "" {
 				return false, invalid(env, "primary and secondary keys must carry material")
 			}
 			raw, err := base64.RawURLEncoding.DecodeString(*k.Material)
@@ -121,8 +128,8 @@ func validateKeyringFile(path string) (bool, error) {
 		}
 	}
 	for _, purpose := range []string{crypto.PurposeEnvelope, crypto.PurposeAuditAnchor, crypto.PurposeCursor} {
-		if primaryByPurpose[purpose] > 1 {
-			return false, invalid(env, "each key purpose must have at most one primary key")
+		if entriesByPurpose[purpose] > 0 && primaryByPurpose[purpose] != 1 {
+			return false, invalid(env, "each key purpose with entries must have exactly one primary key")
 		}
 	}
 	return primaryByPurpose[crypto.PurposeCursor] == 1, nil
