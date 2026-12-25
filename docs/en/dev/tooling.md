@@ -19,6 +19,12 @@ Before changing a dependency, framework API, configuration or action, consult th
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | see pinned versions below |
 | govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.1.4 |
+| Helm CLI (bundled in server image) | https://helm.sh/docs/helm/helm/ · https://github.com/helm/helm/releases/tag/v4.3.3 | 4.3.3 |
+| Trivy CLI (bundled in server image) | https://github.com/aquasecurity/trivy/releases/tag/v0.77.0 · https://github.com/aquasecurity/trivy/tree/v0.77.0/docs/guide | 0.77.0 |
+| PostgreSQL (CI/dev/recovery baseline) | https://www.postgresql.org/docs/18/ | 18.x (`postgres:18-alpine`) |
+| Kubernetes probe semantics | https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/ | checked 2026-12-25 |
+| Prometheus exposition/naming | https://prometheus.io/docs/instrumenting/exposition_formats/ · https://prometheus.io/docs/practices/naming/ | text 0.0.4; checked 2026-12-25 |
+| SQLite online backup/WAL | https://www.sqlite.org/backup.html · https://www.sqlite.org/wal.html | checked 2026-12-25 |
 
 ## Pinned GitHub Actions versions
 

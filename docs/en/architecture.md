@@ -6,10 +6,10 @@
 
 One Go module produces two binaries:
 
-- `containix`: server with roles `api`, `worker`, `all`; serves Web pages, JSON API, SSE and WebSockets on one port.
-- `containix-agent`: outbound-only node agent; tunnels data-plane traffic back to the local daemon or apiserver.
+- `containix`: server with roles `api`, `worker`, `all`; `api`/`all` serve Web pages, JSON API, SSE, WebSockets, Agent tunnel, internal forwarding and probes/ops endpoints on the single port `CONTAINIX_ADDR` (default `:8090`); `worker` serves no user ingress and exposes only `/health`, `/ready`, `/metrics` and pprof on `CONTAINIX_WORKER_ADDR` (default `:8091`).
+- `containix-agent`: outbound-only node agent; tunnels data-plane traffic back to the local daemon or apiserver and listens on no port.
 
-The runtime image contains the static Go binaries and required external tools (Helm, scanner hooks). It does not contain Node, Next.js or nginx.
+The runtime image is multi-stage built with static binaries on distroless/static as non-root (`65532:65532`), a read-only root filesystem and a minimal writable whitelist, and bundles pinned external tools (Helm `4.3.3`, Trivy `0.77.0`); it contains no Node, Next.js, nginx or shell. The complete topology/configuration/logging/metrics/TLS/trusted-proxy/external-tool/backup/image baseline is in the [Deployment, Observability and External Tooling Baseline](./specs/deployment-observability-baseline.md) and [ADR 0023/0024](./adr/README.md) (draft, pending review; a baseline rather than implemented until #153/#154 etc. land).
 
 ## Request chain
 
@@ -27,7 +27,7 @@ The Agent is outbound-only and connects via the server's single port at `GET /ap
 
 Multi-replica behavior is decided in the [Non-Functional Capability Decision Table](./specs/non-functional-decisions.md) and ADR 0006–0015:
 
-- The default is single-process SQLite `ROLE=all`; SQLite fails closed at startup on any HA/multi-process signal (ADR 0006/0008). Multi-replica uses PostgreSQL, a shared `STORAGE_DIR` and an internal forwarding token; `api` replicas need no sticky sessions.
+- The default is single-process SQLite `ROLE=all`; SQLite fails closed at startup on any HA/multi-process signal (ADR 0006/0008). Multi-replica uses PostgreSQL, a shared `STORAGE_DIR` and an internal forwarding token; `api` replicas need no sticky sessions. Configuration variables, ports/probe responsibilities, TLS/trusted proxies, log/metric protection and backup/recovery baselines are in the [Deployment, Observability and External Tooling Baseline](./specs/deployment-observability-baseline.md) (ADR 0023/0024, draft pending review).
 - PostgreSQL leader election uses a database lease table with a monotonic fence (ADR 0007); Agent tunnels are pinned to their owner replica by node ownership leases, other replicas forward via `/internal/*`, and drain releases leases (ADR 0011); background tasks are distributed via a database task table and leases (ADR 0015).
 - Domain state and outbox rows commit in one transaction; PostgreSQL `LISTEN/NOTIFY` is only a wake-up hint with polling fallback, while SQLite uses in-process broadcast (ADR 0009). The SSE event stream resumes by monotonic cursor and sends `reset` first on truncation (ADR 0010).
 - Persistent files live in shared `STORAGE_DIR`; multi-replica requires an explicit non-default path and relies on the shared volume and `/ready` write probe (ADR 0014); rate limiting is a per-replica local token bucket (ADR 0012); audit uses per-replica hash chains + HMAC-SHA256 anchors (ADR 0013).

@@ -6,10 +6,10 @@
 
 一个 Go 模块产出两个二进制：
 
-- `containix`：服务端，角色为 `api`、`worker`、`all`；单端口提供页面、JSON API、SSE 与 WebSocket。
-- `containix-agent`：仅出站的节点 Agent，把数据面流量反向代理到本地 daemon 或 apiserver。
+- `containix`：服务端，角色为 `api`、`worker`、`all`；`api`/`all` 在单端口 `CONTAINIX_ADDR`（默认 `:8090`）提供页面、JSON API、SSE、WebSocket、Agent 隧道、内部转发与探针/运维端点；`worker` 不提供用户入口，仅在 `CONTAINIX_WORKER_ADDR`（默认 `:8091`）提供 `/health`、`/ready`、`/metrics`、pprof。
+- `containix-agent`：仅出站的节点 Agent，把数据面流量反向代理到本地 daemon 或 apiserver，不监听端口。
 
-运行镜像包含 Go 静态二进制与必要的外部工具（Helm、扫描器入口），不含 Node、Next.js 与 nginx。
+运行镜像以多阶段构建，运行阶段使用静态二进制、distroless/静态非 root（`65532:65532`）、只读根文件系统与最小可写白名单，并包含锁定版本的外部工具（Helm `4.3.3`、Trivy `0.77.0`）；不含 Node、Next.js、nginx 或 shell。完整拓扑/配置/日志/指标/TLS/可信代理/外挂工具/备份/镜像基线见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)与 [ADR 0023/0024](./adr/README.md)（草案，待评审；#153/#154 等落地前为基线而非已实现）。
 
 ## 请求链
 
@@ -27,7 +27,7 @@ Agent 仅出站并经服务端单端口的 `GET /api/v1/agent/tunnel`（WebSocke
 
 多副本行为按[非功能能力决策表](./specs/non-functional-decisions.md)与 ADR 0006–0015 决定：
 
-- 默认 SQLite 单进程 `ROLE=all`；存在 HA/多进程信号时 SQLite 启动 fail-closed（ADR 0006/0008）。多副本使用 PostgreSQL、共享 `STORAGE_DIR` 与内部转发令牌；`api` 副本无粘性会话。
+- 默认 SQLite 单进程 `ROLE=all`；存在 HA/多进程信号时 SQLite 启动 fail-closed（ADR 0006/0008）。多副本使用 PostgreSQL、共享 `STORAGE_DIR` 与内部转发令牌；`api` 副本无粘性会话。配置变量、端口/探针职责、TLS/可信代理、日志/指标保护与备份恢复基线见[部署、可观测性与外挂工具基线](./specs/deployment-observability-baseline.md)（ADR 0023/0024，草案待评审）。
 - PostgreSQL 选主使用数据库租约表与递增围栏（ADR 0007）；Agent 隧道按节点归属租约固定在持有副本，其他副本经 `/internal/*` 转发，排空释放租约（ADR 0011）；后台任务经数据库任务表与租约分配（ADR 0015）。
 - 领域状态与 outbox 行同事务提交；PostgreSQL `LISTEN/NOTIFY` 仅作唤醒提示并有轮询兜底，SQLite 使用进程内广播（ADR 0009）。SSE 事件流以单调游标续传，截断先发 `reset`（ADR 0010）。
 - 持久文件放共享 `STORAGE_DIR`，多副本必须显式非默认路径并依赖共享卷与 `/ready` 写探测（ADR 0014）；限流为按副本本地令牌桶（ADR 0012）；审计采用按副本哈希链 + HMAC-SHA256 锚点（ADR 0013）。

@@ -19,6 +19,12 @@
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | 见下文锁定版本 |
 | govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.1.4 |
+| Helm CLI（服务端镜像内置） | https://helm.sh/docs/helm/helm/ · https://github.com/helm/helm/releases/tag/v4.3.3 | 4.3.3 |
+| Trivy CLI（服务端镜像内置） | https://github.com/aquasecurity/trivy/releases/tag/v0.77.0 · https://github.com/aquasecurity/trivy/tree/v0.77.0/docs/guide | 0.77.0 |
+| PostgreSQL（CI/开发/恢复基线） | https://www.postgresql.org/docs/18/ | 18.x（`postgres:18-alpine`） |
+| Kubernetes 探针语义 | https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/ | 2026-12-25 查阅 |
+| Prometheus 暴露格式/命名 | https://prometheus.io/docs/instrumenting/exposition_formats/ · https://prometheus.io/docs/practices/naming/ | text 0.0.4；2026-12-25 查阅 |
+| SQLite 在线备份/WAL | https://www.sqlite.org/backup.html · https://www.sqlite.org/wal.html | 2026-12-25 查阅 |
 
 ## GitHub Actions 锁定版本
 

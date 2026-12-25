@@ -32,7 +32,7 @@ The `changes` job emits `go`, `web`, `docs`, `actions` and `e2e`; jobs whose pat
 
 ## PostgreSQL and Chrome
 
-The `go` job in CI and the `test` job in nightly start a `postgres:18-alpine` service with the health check `pg_isready -U containix -d containix_test` and expose `CONTAINIX_TEST_POSTGRES_DSN=postgres://containix:containix@localhost:55432/containix_test?sslmode=disable` to tests; tests that do not use PostgreSQL yet ignore the variable.
+The `go` job in CI and the `test` job in nightly start a `postgres:18-alpine` service with the health check `pg_isready -U containix -d containix_test` and expose `CONTAINIX_TEST_POSTGRES_DSN=postgres://containix:containix@localhost:55432/containix_test?sslmode=disable` to tests; tests that do not use PostgreSQL yet ignore the variable. This image and server version are the verification baseline for the [PostgreSQL backup/recovery baseline](../specs/deployment-observability-baseline.md); CI does not install Helm/Trivy CLIs, external tool adapter tests use fake binaries, and image build/release verification is wired into CI/release by #153/#156.
 
 `e2e` (CI and nightly) checks for `google-chrome`/`google-chrome-stable`/`chromium`/`chromium-browser` and prints its version before running `mise run test-e2e`; `ubuntu-latest` ships Chrome preinstalled, and a missing browser fails the job explicitly instead of silently skipping tests. AppArmor restrictions on Ubuntu 24.04+ require disabling the test browser sandbox, so CI sets `CONTAINIX_E2E_NO_SANDBOX=1` and the test appends `--no-sandbox` to chromedp accordingly.
 
