@@ -120,6 +120,37 @@ func TestWriteErrorHTMLFragmentRequiresHXRequestAndPartialType(t *testing.T) {
 	}
 }
 
+func TestWriteErrorHTMLRendersSharedFieldErrorsEscaped(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	h := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		appErr := core.ValidationError(
+			core.FieldError{Field: "email", Code: core.FieldRequired, Message: "required <script>"},
+			core.FieldError{Field: "query<bad>", Code: core.FieldUnknownParameter, Message: "unknown"},
+		)
+		WriteError(w, r, appErr, RequestID(r.Context()))
+	}))
+	for _, fragment := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "http://example.test/form", nil)
+		if fragment {
+			req.Header.Set("HX-Request", "true")
+			req.Header.Set("HX-Request-Type", "partial")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("fragment=%v status=%d", fragment, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `data-error-fields`) || !strings.Contains(body, `data-field="email"`) ||
+			!strings.Contains(body, `data-code="required"`) || !strings.Contains(body, `data-field="query&lt;bad&gt;"`) {
+			t.Fatalf("fragment=%v missing rendered fields: %q", fragment, body)
+		}
+		if strings.Contains(body, "<script>") || !strings.Contains(body, "required &lt;script&gt;") {
+			t.Fatalf("fragment=%v field/error not escaped: %q", fragment, body)
+		}
+	}
+}
+
 func TestWriteErrorHTMLErrorContractHeaders(t *testing.T) {
 	logger, _ := newTestLogger(t)
 	h := New(Options{Logger: logger, LogSampleRate: 0}).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

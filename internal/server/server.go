@@ -1,7 +1,8 @@
-// Package server 组装按角色划分的 HTTP 监听、可观测性中间件与运维端点。
+// Package server 组装按角色划分的 HTTP 监听、可观测性中间件、运维端点与业务路由。
 //
 // 本包负责组合根阶段的启动、探针/指标/pprof 保护、安全中间件装配与优雅排空；
-// 业务路由与 RouteMeta 注册表由 #43 接入，本包仅保留固定探针路由处理。
+// 路由元数据注册表、访问面与固定网关顺序由 internal/httpx 提供（#43），
+// 本包把固定探针、首页、静态资源与 API 路由挂到同一注册表/请求链。
 package server
 
 import (
@@ -28,14 +29,13 @@ import (
 
 	"github.com/imleafz/containix/internal/api"
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/ui"
 	"github.com/imleafz/containix/internal/version"
 )
-
-const securityRealm = `Bearer realm="containix"`
 
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -47,6 +47,8 @@ type serverOptions struct {
 	storageProbe StorageProbeFunc
 	now          func() time.Time
 	baseline     *metrics.Baseline
+	gates        httpx.GateServices
+	routeSetup   func(*httpx.Registry) error
 }
 
 // Option 配置 Server/Handler 构造。
@@ -72,22 +74,35 @@ func WithMetrics(b *metrics.Baseline) Option {
 	return func(o *serverOptions) { o.baseline = b }
 }
 
+// WithGateServices 注入路由网关的认证/授权/模块门控/限流/CSRF/审计服务；
+// 未注入的认证、授权与模块门控按 fail-closed 处理。
+func WithGateServices(gs httpx.GateServices) Option {
+	return func(o *serverOptions) { o.gates = gs }
+}
+
+// WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
+func WithRouteSetup(fn func(*httpx.Registry) error) Option {
+	return func(o *serverOptions) { o.routeSetup = fn }
+}
+
 type runtimeDeps struct {
-	cfg     config.Config
-	log     *slog.Logger
-	handler http.Handler
-	ready   *readinessChecker
-	metrics *metrics.Baseline
+	cfg      config.Config
+	log      *slog.Logger
+	handler  http.Handler
+	ready    *readinessChecker
+	metrics  *metrics.Baseline
+	registry *httpx.Registry
 }
 
 // Server 是按角色绑定的单一 HTTP 监听器：api/all 绑定主监听，worker 仅绑定运维监听。
 type Server struct {
-	cfg     config.Config
-	log     *slog.Logger
-	http    *http.Server
-	errCh   chan error
-	ready   *readinessChecker
-	metrics *metrics.Baseline
+	cfg      config.Config
+	log      *slog.Logger
+	http     *http.Server
+	errCh    chan error
+	ready    *readinessChecker
+	metrics  *metrics.Baseline
+	registry *httpx.Registry
 
 	mu        sync.Mutex
 	ln        net.Listener
@@ -118,6 +133,7 @@ func New(cfg config.Config, log *slog.Logger, opts ...Option) (*Server, error) {
 		errCh:     make(chan error, 1),
 		ready:     rt.ready,
 		metrics:   rt.metrics,
+		registry:  rt.registry,
 		serveDone: make(chan struct{}),
 	}, nil
 }
@@ -137,6 +153,14 @@ func (s *Server) Metrics() *metrics.Baseline {
 		return nil
 	}
 	return s.metrics
+}
+
+// Registry 返回服务端路由注册表（只读元数据快照；供测试/文档/后续组件读取）。
+func (s *Server) Registry() *httpx.Registry {
+	if s == nil {
+		return nil
+	}
+	return s.registry
 }
 
 func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDeps, error) {
@@ -166,34 +190,69 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		timeout:      opsbaseline.DefaultReadyProbeTimeout,
 		cacheTTL:     opsbaseline.DefaultReadyCacheTTL,
 	})
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+opsbaseline.PathHealth, healthHandler())
-	mux.HandleFunc("GET "+opsbaseline.PathReady, readyHandler(ready))
 
-	// 禁用/未配置令牌时不注册有效处理方法，统一以与未注册路由一致的 404 兜底；
-	// 同时显式注册无尾斜杠的 /debug/pprof，抑制 ServeMux 对前缀子树的 301/307 重定向。
-	pprofNoSlash := strings.TrimSuffix(opsbaseline.PathPprofPrefix, "/")
-	if cfg.MetricsEnabled && cfg.MetricsToken.Value() != "" {
-		mux.HandleFunc(opsbaseline.PathMetrics, metricsHandler(cfg, baseline))
-	} else {
-		mux.HandleFunc(opsbaseline.PathMetrics, notFound)
-	}
-	if cfg.PprofEnabled && cfg.PprofToken.Value() != "" {
-		mux.HandleFunc(pprofNoSlash, notFound)
-		mux.HandleFunc(opsbaseline.PathPprofPrefix, pprofHandler(cfg))
-	} else {
-		mux.HandleFunc(pprofNoSlash, notFound)
-		mux.HandleFunc(opsbaseline.PathPprofPrefix, notFound)
+	gateServices := so.gates
+	// RateLimiter 未注入是 #54 落地前的临时占位（不计数）；#54 上线后生产组合根必须在
+	// 启动时强制校验 gateServices.RateLimiter != nil（未配置则 fail-closed）并注入真实限流器。
+	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator}
+	reg := httpx.NewRegistry(httpx.RegistryOptions{
+		Logger:       log,
+		PublicOrigin: cfg.PublicOrigin,
+		Services:     gateServices,
+	})
+	for _, ep := range opsbaseline.OpsEndpoints {
+		meta := probeRouteMeta(ep)
+		var regErr error
+		switch ep.ID {
+		case "probe.health.get":
+			regErr = reg.Register(meta, healthHandler())
+		case "probe.ready.get":
+			regErr = reg.Register(meta, readyHandler(ready))
+		case "probe.metrics.get":
+			enabled := func(*http.Request) bool {
+				return cfg.MetricsEnabled && cfg.MetricsToken.Value() != ""
+			}
+			regErr = reg.RegisterEnabled(meta, enabled, metricsHandler(cfg, baseline))
+		case "probe.pprof.index.get":
+			enabled := func(*http.Request) bool {
+				return cfg.PprofEnabled && cfg.PprofToken.Value() != ""
+			}
+			regErr = reg.RegisterEnabled(meta, enabled, pprofHandler(cfg))
+		default:
+			return nil, fmt.Errorf("server: unknown ops baseline endpoint %q", ep.ID)
+		}
+		if regErr != nil {
+			return nil, regErr
+		}
 	}
 
+	var routes http.Handler = reg
 	if cfg.Role.ServesUsers() {
+		if err := api.Register(reg); err != nil {
+			return nil, err
+		}
+		if err := reg.Register(homeRouteMeta, homeHandler(log)); err != nil {
+			return nil, err
+		}
 		staticFS, err := fs.Sub(ui.Static, "static")
 		if err != nil {
 			return nil, err
 		}
-		mux.Handle("GET /static/", staticHandler(staticFS))
-		api.Register(mux)
-		mux.HandleFunc("/", homeHandler(log))
+		static := staticHandler(staticFS)
+		routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// 静态资源显式豁免 RouteMeta（surface 枚举无 static、固定前缀不入库）；
+			// 仍经过基础中间件获得安全头/缓存/ETag/HEAD，并保持未注册路径统一 404。
+			if r.URL.Path == "/static" || strings.HasPrefix(r.URL.Path, "/static/") {
+				static.ServeHTTP(w, r)
+				return
+			}
+			reg.ServeHTTP(w, r)
+		})
+	}
+	if so.routeSetup != nil {
+		if err := so.routeSetup(reg); err != nil {
+			return nil, err
+		}
 	}
 
 	stack := httpx.New(httpx.Options{
@@ -207,11 +266,12 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		MaxBodyBytes:         opsbaseline.DefaultMaxBodyBytes,
 	})
 	return &runtimeDeps{
-		cfg:     cfg,
-		log:     log,
-		handler: stack.Wrap(mux),
-		ready:   ready,
-		metrics: baseline,
+		cfg:      cfg,
+		log:      log,
+		handler:  stack.Wrap(routes),
+		ready:    ready,
+		metrics:  baseline,
+		registry: reg,
 	}, nil
 }
 
@@ -251,7 +311,7 @@ func metricsHandler(cfg config.Config, baseline *metrics.Baseline) http.HandlerF
 			return
 		}
 		if r.Method != http.MethodGet {
-			methodNotAllowed(w)
+			methodNotAllowed(w, r)
 			return
 		}
 		if !requireOpsToken(w, r, cfg.MetricsToken) {
@@ -277,7 +337,7 @@ func pprofHandler(cfg config.Config) http.HandlerFunc {
 			return
 		}
 		if r.Method != http.MethodGet {
-			methodNotAllowed(w)
+			methodNotAllowed(w, r)
 			return
 		}
 		if !requireOpsToken(w, r, cfg.PprofToken) {
@@ -313,7 +373,7 @@ func homeHandler(log *slog.Logger) http.HandlerFunc {
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w)
+			methodNotAllowed(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -327,7 +387,7 @@ func homeHandler(log *slog.Logger) http.HandlerFunc {
 func staticHandler(staticFS fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w)
+			methodNotAllowed(w, r)
 			return
 		}
 		name := strings.TrimPrefix(r.URL.Path, "/static/")
@@ -480,38 +540,117 @@ func writePlain(w http.ResponseWriter, status int, body string) {
 }
 
 func notFound(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	http.NotFound(w, r)
+	httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(r.Context()))
 }
 
-func methodNotAllowed(w http.ResponseWriter) {
-	w.Header().Set("Allow", http.MethodGet)
-	writePlain(w, http.StatusMethodNotAllowed, "method not allowed\n")
+func methodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	appErr := core.New(core.CodeMethodNotAllowed, core.WithAllow(http.MethodGet))
+	httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
 }
 
 func requireOpsToken(w http.ResponseWriter, r *http.Request, token config.Secret) bool {
-	const prefix = "Bearer "
 	// 空令牌一律拒绝，避免直接调用 NewHandler/pprofHandler 绕过配置时 "Bearer " 通过。
 	if token.Value() == "" {
-		unauthorized(w)
+		unauthorized(w, r)
 		return false
 	}
-	values := r.Header.Values("Authorization")
-	if len(values) != 1 || !strings.HasPrefix(values[0], prefix) {
-		unauthorized(w)
-		return false
-	}
-	got := strings.TrimPrefix(values[0], prefix)
-	if !httpx.BearerTokenEqual(got, token.Value()) {
-		unauthorized(w)
+	got, ok := httpx.ParseBearerToken(r)
+	if !ok || !httpx.BearerTokenEqual(got, token.Value()) {
+		unauthorized(w, r)
 		return false
 	}
 	return true
 }
 
-func unauthorized(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", securityRealm)
-	writePlain(w, http.StatusUnauthorized, "unauthorized\n")
+func unauthorized(w http.ResponseWriter, r *http.Request) {
+	appErr := core.New(core.CodeUnauthenticated, core.WithBearerChallenge())
+	httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
+}
+
+// serverAuthenticator 在内置探针/内部令牌认证之上委托下游认证实现（#49/#57/#63）。
+type serverAuthenticator struct {
+	cfg  config.Config
+	next httpx.Authenticator
+}
+
+func (a serverAuthenticator) Authenticate(ctx context.Context, r *http.Request, meta httpx.RouteMeta, mode httpx.AuthMethod) (httpx.Principal, error) {
+	switch mode {
+	case httpx.AuthMethodOpsToken:
+		var token string
+		switch meta.ID {
+		case "probe.metrics.get":
+			token = a.cfg.MetricsToken.Value()
+		case "probe.pprof.index.get":
+			token = a.cfg.PprofToken.Value()
+		default:
+			return httpx.Principal{}, httpx.ErrUnauthenticated
+		}
+		if token == "" || !bearerMatches(r, token) {
+			return httpx.Principal{}, httpx.ErrUnauthenticated
+		}
+		return httpx.Principal{Method: httpx.AuthMethodOpsToken, ActorType: "ops", ActorID: "ops"}, nil
+	case httpx.AuthMethodInternalToken:
+		token := a.cfg.InternalToken.Value()
+		if token == "" {
+			return httpx.Principal{}, httpx.ErrUnauthenticated
+		}
+		values := r.Header.Values("X-Containix-Internal-Token")
+		if len(values) != 1 || !httpx.BearerTokenEqual(values[0], token) {
+			return httpx.Principal{}, httpx.ErrUnauthenticated
+		}
+		return httpx.Principal{Method: httpx.AuthMethodInternalToken, ActorType: "internal", ActorID: "internal"}, nil
+	default:
+		if a.next == nil {
+			return httpx.Principal{}, httpx.ErrUnauthenticated
+		}
+		return a.next.Authenticate(ctx, r, meta, mode)
+	}
+}
+
+func bearerMatches(r *http.Request, token string) bool {
+	if token == "" || r == nil {
+		return false
+	}
+	got, ok := httpx.ParseBearerToken(r)
+	return ok && httpx.BearerTokenEqual(got, token)
+}
+
+func probeRouteMeta(ep opsbaseline.Endpoint) httpx.RouteMeta {
+	return httpx.RouteMeta{
+		ID:          ep.ID,
+		OperationID: ep.OperationID,
+		Method:      ep.Method,
+		Path:        ep.Path,
+		Surface:     httpx.MetaSurface(ep.Surface),
+		Auth:        httpx.MetaAuth(ep.Auth),
+		Module:      "",
+		Permission:  "",
+		Scope:       httpx.MetaScopeNone,
+		CSRF:        httpx.MetaCSRFNone,
+		Elevation:   httpx.MetaElevationNone,
+		Audit:       []string{httpx.AuditTokenNone},
+		RateLimit:   httpx.MetaRateLimitExempt,
+		Concurrency: httpx.MetaConcurrencyNone,
+		Idempotency: httpx.MetaIdempotencyNone,
+	}
+}
+
+var homeRouteMeta = httpx.RouteMeta{
+	ID:          "page.home",
+	OperationID: "",
+	Method:      http.MethodGet,
+	Path:        "/",
+	Surface:     httpx.MetaSurfacePage,
+	Auth:        httpx.MetaAuthPublic,
+	Module:      "",
+	Permission:  "",
+	Scope:       httpx.MetaScopeNone,
+	CSRF:        httpx.MetaCSRFNone,
+	Elevation:   httpx.MetaElevationNone,
+	Audit:       []string{httpx.AuditTokenNone},
+	RateLimit:   httpx.MetaRateLimitExempt,
+	Concurrency: httpx.MetaConcurrencyNone,
+	Idempotency: httpx.MetaIdempotencyNone,
 }
 
 func runtimeVersion() string { return strings.TrimPrefix(runtime.Version(), "go") }

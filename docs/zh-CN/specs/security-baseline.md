@@ -65,7 +65,7 @@
 - CSRF token 校验：读取表单字段 `_csrf` 或请求头 `X-CSRF-Token`（由服务端渲染的 `hx-headers:inherited`/页面 meta 与表单隐藏字段提供，不依赖 JS 运行时补写；前端接入细则见 [Web UI 工程规范](./web-ui-conventions.md) §3.2/§5.3 与 #45），必须与 `__Host-containix_csrf` Cookie 值及服务端期望值一致（常量时间比较）。已认证会话的期望值由当前会话明文令牌推导（`HMAC-SHA256(session_token, "containix-csrf-v1")`，服务端从 HttpOnly 会话 Cookie 计算）；预认证阶段使用随机 double-submit token。校验失败返回 `403 CSRF_FAILED`（HTML/JSON 映射见 [API 契约规格](./api-contract.md)第 3/6 节），不执行业务逻辑。
 - Origin/Referer 校验：期望源由可信配置的外部公开源（scheme + host + port）确定；若未配置，则仅在请求来自可信代理或直连 `Host` 时推导（`X-Forwarded-Proto`/`X-Forwarded-Host` 仅来自可信代理时接受）。`Origin` 存在时必须与期望源严格相等（拒绝 `null`、前后缀匹配）；`Origin` 缺失时校验 `Referer` 的源；两者均缺失时仅当 CSRF token 校验成功才接受。
 - 以 Go 1.25+ 标准库 `net/http.CrossOriginProtection`（Go 1.27.5 已验证 API）作为 Fetch Metadata（`Sec-Fetch-Site`）与 Origin 的附加层，设置 `DenyHandler` 返回统一 403；不得添加 `AddInsecureBypassPattern`，`AddTrustedOrigin` 仅可加入配置的外部公开源。跨站请求即使携带 Cookie 也会被拒绝。
-- **混合凭据拒绝**：同一请求同时携带会话 Cookie 与 `Authorization: Bearer`（或其他凭据载体）时一律拒绝为 `401`（不设优先级），CSRF/Origin 只在 Cookie 为生效认证方式时需要；不得出现“按 Authorization 通过认证却按 Cookie 推导 CSRF”或反之的混用。路由元数据声明允许的凭据种类，实际生效认证方式唯一确定。
+- **混合凭据拒绝**：同一请求同时携带会话 Cookie 与 `Authorization: Bearer`（或其他凭据载体，如 `X-Containix-Internal-Token`）时一律拒绝为 `401`（不设优先级；包括探针与 `auth=none` 路由，探针返回纯文本 `401` + `WWW-Authenticate`），CSRF/Origin 只在 Cookie 为生效认证方式时需要；不得出现“按 Authorization 通过认证却按 Cookie 推导 CSRF”或反之的混用。路由元数据声明允许的凭据种类，实际生效认证方式唯一确定。
 - Bearer API Key 请求不使用 Cookie、不做 CSRF token 校验，但必须通过 `Authorization` 头携带；若路由元数据允许 Cookie 会话访问 JSON API 的非安全方法，同样执行本节 CSRF/Origin 校验。`/api/v1/auth/*` 中的公开非安全方法（登录、注册、MFA 校验、登出）同样受 CSRF/Origin 与认证档限流保护。
 - `return_to`（登录跳转、OIDC/SAML 事务保存的 `return_to`）统一校验：URL 解码一次后必须是单前导 `/` 的同源相对路径，拒绝 `//host`、`/\`、反斜杠、任意 scheme/绝对 URI、`\x00`–`\x1f` 控制字符与 `\r\n`；校验失败丢弃并回退 `/`。同一校验函数同时用于 `oidc_auth_states.return_to` 与 `saml_auth_requests.return_to` 的写入与消费。
 - **用户/浏览器 WebSocket**（如 exec 终端）握手必须校验同源 `Origin`（缺失或非期望源拒绝）并使用 Cookie 会话；不接受 URL 查询参数或子协议传递 API Key。用户终端 WS 帧协议、关闭序列与统一关闭码以 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节为准（`containix.exec.binary.v1` 可选协商、旧文本兼容）。**机器端点例外**：`GET /api/v1/agent/tunnel`（Agent 隧道 WebSocket）使用 `Authorization: Bearer cnxn_...` 节点凭据认证，**不要求 `Origin`**，若出现 `Origin` 也不参与认证（不得据此绕过凭据校验）；同时携带 Cookie 与 `Authorization` 按混合凭据返回 `401 UNAUTHENTICATED`；子协议固定 `containix.tunnel.v1`，不接受 URL 查询参数或 Cookie 作为凭据。SSE 仅同源 Cookie 会话；不发送任何 CORS 允许头。
@@ -124,9 +124,10 @@
 6. 认证（按路由声明的 `auth` 类型；混合凭据按 2.3 直接 401；失败 401 或 HTML GET 303 到登录页）。
 7. CSRF/Origin 校验（第 2.3 节；仅 Cookie 或公开表单非安全方法需要；失败 403）。
 8. **主体限流（阶段二）**：认证成功后、授权之前，对非认证/凭据类的 `/api/v1` 非豁免路由按已认证主体（会话 ID/API Key ID）检查 API 默认档或工具端点档；认证/凭据类端点只使用阶段一认证 IP/账号档，不再叠加 API 默认档；未认证 API 请求已在阶段一按 IP 计入，不再有主体档；经认证请求同时受阶段一 IP 兜底与阶段二主体档约束。超限 429。
-9. 授权（逐请求按数据库事实构建 `AuthzContext` 并求值；见 5.2–5.6）。
-10. handler/service（薄 handler，业务与对象级校验/事务在 service；禁止在 handler 复制授权规则）。
-11. 审计（成功/拒绝/强制审计按路由元数据与 #66 契约；审计与业务变更同事务或独立安全事件同步写入，失败 fail-closed）与响应。
+9. 授权（逐请求按数据库事实构建 `AuthzContext` 并求值；见 5.2–5.6）；`elevation=required` 路由也进入授权，由授权引擎验证 `platform_admin` 资格（未注入授权器 fail-closed 403）。
+10. **elevation**（仅 `elevation=required` 且授权通过后）：校验 break-glass 原因/秒数头与有效用户会话（API Key/机器凭据返回 `403 ELEVATION_REQUIRED`；不跳过认证/CSRF/授权）。
+11. handler/service（薄 handler，业务与对象级校验/事务在 service；禁止在 handler 复制授权规则）。
+12. 审计（成功/拒绝/强制审计按路由元数据与 #66 契约；审计与业务变更同事务或独立安全事件同步写入，失败 fail-closed）与响应。
 
 ### 5.2 数据库事实源（逐请求）
 
@@ -206,7 +207,8 @@
 ### 5.6 访问面元数据与拒绝语义
 
 - 每条路由（页面、htmx 片段、JSON API、SSE、WS、机器端点、内部端点、探针）必须在路由注册表声明完整 `RouteMeta`（字段、取值与组合约束以 [API 契约规格](./api-contract.md)第 8 节与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md) 为准）：`id`、`operation_id`（API/SSE/WS/机器/探针必填）、`method`、`path`、`surface`（`page`/`fragment`/`api`/`sse`/`ws`/`machine`/`internal`/`probe`）、`auth`（`public`/`session`/`api_key`/`session_or_api_key`/`machine_token`/`internal_token`/`ops_token`/`none`；`ops_token` 仅用于固定探针运维端点 `/metrics` 与 `/debug/pprof/*`，语义与纯文本 401 例外见 [API 契约规格](./api-contract.md) §3.7/§8.1）、`module`（空或 `modules.*` 键）、`permission`（目录表达式或空=仅需认证）、`scope`（`platform`/`team`/`environment`/`object`/`self`/`none`）、`csrf`（`required`/`none`）、`elevation`（`required`/`none`）、`audit`（`["none"]` 或 `success`/`denial`/`auth` 的非空 token 数组）、`rate_limit`（`api_default`/`auth`/`tool`/`exempt`）、`concurrency`（`none`/`etag_optional`/`etag_required`/`version_required`）、`idempotency`（`none`/`idempotency_key`）。未声明元数据/零值/非法/重复的路由不得注册（注册时 fail-closed，测试强制）；探针固定 id/operation_id 为 `probe.health.get`/`getHealth`、`probe.ready.get`/`getReady`、`probe.metrics.get`/`getMetrics` 与单一 `/debug/pprof/` 固定前缀 `probe.pprof.index.get`/`getPprofIndex`；`RouteMeta.Validate()` 仅放行该固定前缀模板并拒绝其他末尾 `/` 或 catch-all 路由模板，pprof 固定子路径与命名 profile 白名单由 handler 分发/校验（未知 profile 返回 404），见 API 契约 §8.1。
-- `GET /api/v1/access-surface` 从同一路由注册表、模块门控与当前 `AuthzContext` 生成：返回当前作用域（平台/团队/环境）的 `allowed` 与有效权限列表及可访问页面/菜单项；不返回其他租户信息、不返回未消费条目；Web 侧边栏/按钮显隐、路由守卫与后端 403/404 使用同一 service/元数据。无前端消费方的访问面条目不得登记；机器/内部路由不出现在 UI 访问面。**当前作用域确定方式**：API 调用者通过互斥查询参数 `team_id=<id>` 或 `env_id=<id>` 显式选择团队/环境作用域；未带参数时返回平台作用域（调用者无平台角色且未提供选择器时返回 `422 VALIDATION_ERROR`，字段 `team_id`，`code=required`；同时提供两者返回 `422 VALIDATION_ERROR`，字段 `team_id`，`code=conflict`；不猜测默认租户）。服务端必须基于 `AuthzContext` 校验调用者对所选团队/环境的访问权（不可访问 403），严禁仅凭参数扩展权限；Web 服务端渲染直接传入当前路由/会话的活动上下文（如 `user_preferences.active_environment_id` 与 `envId`/`teamId` 路径参数调用同一 service）。
+- 认证失败审计仅在携带格式合法且到达凭据校验的凭据时写逐次失败事件（区分 `invalid_api_key`/`invalid_session`/`invalid_machine_token`/`invalid_internal_token`/`mixed_credentials`）；缺失凭据或畸形格式（含非法 Bearer、重复 Authorization）不写逐次审计，仅结构化日志/指标与统一 401（§4）。
+- `GET /api/v1/access-surface` 从同一路由注册表、模块门控与当前 `AuthzContext` 生成：返回当前作用域（平台/团队/环境）的 `allowed` 与有效权限列表及可访问页面/菜单项；不返回其他租户信息、不返回未消费条目；Web 侧边栏/按钮显隐、路由守卫与后端 403/404 使用同一 service/元数据。无前端消费方的访问面条目不得登记；机器/内部路由不出现在 UI 访问面。**当前作用域确定方式**：API 调用者通过互斥查询参数 `team_id=<id>` 或 `env_id=<id>` 显式选择团队/环境作用域；未带参数时返回平台作用域（调用者无平台角色且未提供选择器时返回 `422 VALIDATION_ERROR`，字段 `team_id`，`code=required`；同时提供两者返回 `422 VALIDATION_ERROR`，字段 `team_id`，`code=conflict`；不猜测默认租户）。服务端必须基于 `AuthzContext` 校验调用者对所选团队/环境的访问权（不可访问 403），严禁仅凭参数扩展权限；Web 服务端渲染直接传入当前路由/会话的活动上下文（如 `user_preferences.active_environment_id` 与 `envId`/`teamId` 路径参数调用同一 service）。`GET /api/v1/access-surface` 同时执行同源校验：请求携带 `Origin`/`Referer` 时必须与期望源严格匹配，携带 `Sec-Fetch-Site` 时仅允许 `same-origin`/`none`，否则返回 `403 CSRF_FAILED`；精确响应字段与过滤规则见 API 契约 §8.5。
 - `return_to` 校验（见 2.3）用于登录重定向、OIDC/SAML 事务的 `oidc_auth_states.return_to` 与 `saml_auth_requests.return_to` 保存/消费，拒绝 `//host`、反斜杠、控制字符与绝对 URI。
 - 拒绝映射（与 [API 契约规格](./api-contract.md)第 3.5 节错误外壳对接）：
 
@@ -313,7 +315,7 @@
 | 工具端点档 | `10/min`，突发 `10` | 阶段一 IP 兜底；阶段二认证后按已认证主体 | `POST /api/v1/utils/git-test` 固定档（未认证仅 IP；已认证同时受 IP 兜底与主体档） |
 | 豁免 | 不计入 | — | `/health`、`/ready`、`/metrics`、`/internal/*`、SSE/WS 与日志流（建连/升级与消息均不计）；Web 只读页面与静态资源不由应用层限流器计数 |
 
-- **两阶段执行**（与 5.1 中间件顺序一致）：
+- **两阶段执行**（与 5.1 中间件顺序一致；阶段二主体档仅作用于 `/api/v1` 路由，Web 写页面/片段仅受阶段一 IP 档约束；限流器未注入为 #54 落地前占位，生产组合根在 #54 上线后必须启动时强制注入并 fail-closed）：
   1. **阶段一（预认证）**：在读取完整请求体与凭证校验前先检查客户端 IP 兜底桶（认证端点用认证 IP 档、API 路由用 API 默认档、工具端点用工具档）；公开认证端点先以固定上限（认证端点请求体上限 64 KiB）有界读取与解析，仅当能提取出通过 UTF-8、长度与格式校验的目标标识（归一化邮箱 ≤254 字节或已有用户 ID）时才检查账号档；缺省、超长、非 UTF-8、非法格式标识不创建账号桶（避免内存放大与畸形键），由输入校验返回 400/413/422，且此前已消耗 IP 桶；合法格式但未知的账号照常消耗账号桶（不枚举）。需要数据库查表的标识（如预认证 challenge）在有界提取/查找后、凭证或 TOTP 校验前检查账号档；查找失败仅受 IP 档约束。**有会话的凭据端点**（如已认证用户改密、TOTP 启停）可在会话认证后、口令/TOTP 校验前补查账号档（账号键取会话用户 ID 哈希），仍属阶段一，不改变阶段二主体档。
   2. **阶段二（认证后、授权前）**：认证成功后按已认证主体（会话 ID 或 API Key ID）检查 API 默认档/工具端点档；主体档是每主体配额的权威限制，阶段一 IP 兜底限制单 IP/NAT 洪泛与未认证请求。未认证 API 请求只经过阶段一 IP 桶；不存在“认证成功但跳过阶段二”或“未认证却按主体计数”的路径。
 - 超限返回 `429`、稳定错误码 `RATE_LIMIT_EXCEEDED`、整数秒 `Retry-After`（≥1）；限流拒绝不写审计、仅结构化日志/指标；限流器内部错误 fail-open（记录 warning/指标）并继续认证/授权（认证/授权仍 fail-closed）；超限请求本身按 429 拒绝。认证失败仍按 AUD-01 写审计。多副本下两阶段均为按副本本地令牌桶（ADR 0012）。

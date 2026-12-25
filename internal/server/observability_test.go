@@ -352,7 +352,7 @@ func TestMetricsEndpointProtectionExpositionAndNoDBQuery(t *testing.T) {
 		t.Fatal("metrics token leaked into exposition or logs")
 	}
 
-	// 普通 API 请求计数（当前骨架路由未登记 RouteMeta，route 回退 unmatched）。
+	// 普通 API 请求计数：命中注册路由 id，记录 route 模板而非原始路径。
 	rec = serverRequest(t, h, http.MethodGet, "http://example.test/api/v1/version?token=query-secret", nil, map[string]string{"User-Agent": "test user@example.com"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/api/v1/version = %d", rec.Code)
@@ -362,10 +362,10 @@ func TestMetricsEndpointProtectionExpositionAndNoDBQuery(t *testing.T) {
 		t.Fatalf("metrics scrape = %d", rec.Code)
 	}
 	body = rec.Body.String()
-	if !strings.Contains(body, `containix_http_requests_total{method="GET",route="unmatched",status="200"} 1`) {
+	if !strings.Contains(body, `containix_http_requests_total{method="GET",route="api.version.get",status="200"} 1`) {
 		t.Fatalf("HTTP request counter missing:\n%s", body)
 	}
-	if !strings.Contains(body, `containix_http_request_duration_seconds_count{method="GET",route="unmatched"} 1`) {
+	if !strings.Contains(body, `containix_http_request_duration_seconds_count{method="GET",route="api.version.get"} 1`) {
 		t.Fatalf("HTTP duration histogram missing:\n%s", body)
 	}
 	for _, forbidden := range []string{"/api/v1/version", "query-secret", "test user", "client_ip", `request_id="`} {
@@ -538,8 +538,11 @@ func TestServerObservabilityMiddlewareIntegration(t *testing.T) {
 	}
 
 	logs := buf.String()
-	if strings.Contains(logs, "leak-me") || strings.Contains(logs, "/api/v1/version") || strings.Contains(logs, "s3cr3t-body") {
-		t.Fatalf("access logs leaked raw path/query/body: %s", logs)
+	if strings.Contains(logs, "leak-me") || strings.Contains(logs, "s3cr3t-body") {
+		t.Fatalf("access logs leaked raw query/body: %s", logs)
+	}
+	if !strings.Contains(logs, `"route_id":"api.version.get"`) {
+		t.Fatalf("registered route id missing from access log: %s", logs)
 	}
 	lines := map[string]map[string]any{}
 	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
