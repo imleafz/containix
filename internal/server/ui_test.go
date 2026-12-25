@@ -4,8 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -83,7 +81,8 @@ func TestUIRootPageDualRepresentationAndNonce(t *testing.T) {
 	}
 	for _, want := range []string{
 		"<!doctype html>", `<html lang="en" data-theme="system">`,
-		`<script src="/static/app.js" defer nonce="` + nonce + `"></script>`,
+		`<script type="module" src="/static/generated/app-0123456789abcdef.js" nonce="` + nonce + `"></script>`,
+		`<link rel="stylesheet" href="/static/generated/app-abcdef012345.css">`,
 		`hx-headers:inherited="{&#34;X-CSRF-Token&#34;:`,
 		`<a class="cx-skip-link" href="#main">`,
 		`<main id="main" tabindex="-1"`,
@@ -252,16 +251,10 @@ func TestUIErrorPagesAndExistingEndpoints(t *testing.T) {
 			t.Fatalf("regression on %s: %d", path, rec.Code)
 		}
 	}
-	// 过渡期 app.js/app.css 为未入库的构建产物：存在时才断言可服务，
-	// 保证干净检出下单元测试不依赖前端构建。
-	for _, name := range []string{"app.css", "app.js"} {
-		rec := do(h, http.MethodGet, "/static/"+name, nil)
-		_, statErr := os.Stat(filepath.Join("..", "ui", "static", name))
-		if statErr == nil && rec.Code != 200 {
-			t.Fatalf("built asset %s unavailable: %d", name, rec.Code)
-		}
-		if statErr != nil && rec.Code != 404 {
-			t.Fatalf("absent untracked asset %s should 404, got %d", name, rec.Code)
+	// 旧固定资源名不再提供（无固定 app.js/app.css 回退），清单本身也不作为公开静态文件暴露。
+	for _, name := range []string{"/static/app.js", "/static/app.css", "/static/generated/manifest.json"} {
+		if rec := do(h, http.MethodGet, name, nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("legacy/unlisted static %s = %d, want 404", name, rec.Code)
 		}
 	}
 	// 未注入 Store 时 /ready 按既有基线返回 503（README/#42）。

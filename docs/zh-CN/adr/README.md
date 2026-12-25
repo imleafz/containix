@@ -29,5 +29,6 @@
 - [0025 CryptoSuite 契约、私有装配与密钥轮换](./0025-crypto-suite-private-assembly-and-key-rotation.md)（草案，待评审）
 - [0026 Store 双方言驱动与单初始 schema 结构指纹](./0026-store-dual-dialect-drivers-and-schema-fingerprint.md)（草案，待评审）
 - [0027 Outbox、事件总线与 worker 运行时实现约定](./0027-outbox-events-and-worker-runtime.md)（草案，待评审）
+- [0028 嵌入资源清单、JS 岛运行时与 xterm 严格 CSP 延期](./0028-embedded-web-assets-island-runtime-and-xterm-deferral.md)（草案，待评审）
 
 新记录使用 [template.md](./template.md)。ADR 只有在登记到本索引后才生效。状态使用“草案（待评审）”或“已采纳（待负责人确认）”；未评审通过的记录不得标注为已采纳。

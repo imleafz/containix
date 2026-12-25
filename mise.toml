@@ -30,13 +30,18 @@ description = "Generate templ Go code"
 run = "templ generate"
 
 [tasks.assets]
-description = "Build embedded web assets"
+description = "Build embedded web assets (hashed manifest + chunks)"
 run = "pnpm -C web run assets"
 
+[tasks.assets-verify]
+description = "Verify deterministic asset builds (requires web dependencies)"
+run = "pnpm -C web run assets:verify"
+
 [tasks.build]
-description = "Build both binaries into dist/ and verify no SM/private implementation"
+description = "Build both binaries into dist/ and verify no SM/private implementation (run `mise run assets` first)"
 run = [
   "mise run generate",
+  "sh -c 'test -f internal/ui/static/generated/manifest.json || { echo \"missing generated assets; run mise run assets first\" >&2; exit 1; }'",
   "mkdir -p dist",
   "go build -trimpath -o dist/containix ./cmd/containix",
   "go build -trimpath -o dist/containix-agent ./cmd/containix-agent",
@@ -121,4 +126,4 @@ run = "docker build -t containix:dev ."
 
 [tasks.clean]
 description = "Remove generated outputs and temp files"
-run = "rm -rf dist .tmp/playwright .tmp/artifacts"
+run = "rm -rf dist internal/ui/static/generated .tmp/playwright .tmp/artifacts"

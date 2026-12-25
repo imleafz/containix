@@ -32,7 +32,7 @@ func serverTestConfig(role config.Role) config.Config {
 }
 
 func TestRegisteredRouteMetadataCoverage(t *testing.T) {
-	srv, err := server.New(serverTestConfig(config.RoleAll), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv, err := server.New(serverTestConfig(config.RoleAll), slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 	}
 
 	// Worker 角色只登记固定探针，不暴露用户路由。
-	worker, err := server.New(serverTestConfig(config.RoleWorker), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker, err := server.New(serverTestConfig(config.RoleWorker), slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestServerRegistrationFailClosed(t *testing.T) {
 	// 重复注册 -> 启动失败。
 	if _, err := server.NewHandler(cfg, logger, server.WithRouteSetup(func(reg *httpx.Registry) error {
 		return reg.Register(api.VersionRouteMeta, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	})); !errors.Is(err, httpx.ErrDuplicateRouteMeta) {
+	}), server.WithAssets(testUIAssets())); !errors.Is(err, httpx.ErrDuplicateRouteMeta) {
 		t.Fatalf("duplicate route setup err = %v, want ErrDuplicateRouteMeta", err)
 	}
 	// 非法元数据 -> 启动失败。
@@ -160,14 +160,14 @@ func TestServerRegistrationFailClosed(t *testing.T) {
 		bad.ID = "api.bad"
 		bad.Method = http.MethodOptions
 		return reg.Register(bad, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	})); !errors.Is(err, httpx.ErrInvalidRouteMeta) {
+	}), server.WithAssets(testUIAssets())); !errors.Is(err, httpx.ErrInvalidRouteMeta) {
 		t.Fatalf("invalid route setup err = %v, want ErrInvalidRouteMeta", err)
 	}
 }
 
 func TestServerVersionEnvelopeAccessSurfaceDefaultsAndStaticExemption(t *testing.T) {
 	cfg := serverTestConfig(config.RoleAll)
-	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestServerVersionEnvelopeAccessSurfaceDefaultsAndStaticExemption(t *testing
 		t.Fatalf("default access-surface envelope = %+v", env)
 	}
 	// 静态资源不在路由注册表/访问面，但保持 ETag/缓存/安全头。
-	srv, err := server.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv, err := server.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestServerVersionEnvelopeAccessSurfaceDefaultsAndStaticExemption(t *testing
 		t.Fatalf("static response = %d headers=%v", rec.Code, rec.Header())
 	}
 	rec = do(h, http.MethodPost, "/static/placeholder.txt", nil)
-	if rec.Code != 405 || rec.Header().Get("Allow") != "GET" {
+	if rec.Code != 405 || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("static POST = %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
 	rec = do(h, http.MethodGet, "/static/missing.txt", nil)
@@ -299,7 +299,7 @@ func TestServerAccessSurfaceIntegrationWithInjectedGateServices(t *testing.T) {
 			return httpx.Principal{}, httpx.ErrUnauthenticated
 		}),
 		Authorizer: testAuthorizer{},
-	}))
+	}), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestServerAccessSurfaceIntegrationWithInjectedGateServices(t *testing.T) {
 
 func TestProbeMixedCredentialsAlwaysRejected(t *testing.T) {
 	cfg := serverTestConfig(config.RoleAll)
-	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +426,7 @@ func TestProbeMixedCredentialsAlwaysRejected(t *testing.T) {
 
 func TestProbeBearerSchemeCaseInsensitiveAndSpacing(t *testing.T) {
 	cfg := serverTestConfig(config.RoleAll)
-	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}

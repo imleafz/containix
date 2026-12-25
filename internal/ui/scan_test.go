@@ -40,6 +40,9 @@ func TestUITemplatesStaticSafety(t *testing.T) {
 		"window.confirm":          regexp.MustCompile(`\bwindow\.confirm\b`),
 		"innerHTML":               regexp.MustCompile(`\binnerHTML\b`),
 		"setAttribute(style)":     regexp.MustCompile(`setAttribute\(\s*["']style["']`),
+		"eval":                    regexp.MustCompile(`\beval\s*\(`),
+		"new Function":            regexp.MustCompile(`\bnew\s+Function\b`),
+		"document.write":          regexp.MustCompile(`\bdocument\.write\s*\(`),
 	}
 	// 禁止内联 <script>/<style>（外部脚本必须带 src 与 nonce；
 	// 品牌 nonce <style> 仅由 layout/brand.go 严格生成，不在 .templ 中）。
@@ -83,18 +86,50 @@ func TestUITemplatesStaticSafety(t *testing.T) {
 	}
 }
 
-func TestDefaultAssetsAndManifestValidation(t *testing.T) {
-	a := DefaultAssets()
-	if err := a.Validate(); err != nil {
-		t.Fatalf("default assets invalid: %v", err)
-	}
-	if _, err := ManifestAssets(); err != nil {
-		// 过渡期清单尚未由 #46 生成，允许缺失；但非法路径必须被拒绝。
-		t.Logf("manifest not present (transition period): %v", err)
-	}
-	for _, bad := range []Assets{{JS: "https://cdn.example/app.js", CSS: "/static/app.css"}, {JS: "/static/app.js"}} {
+func TestAssetsValidationRejectsUnsafeURLs(t *testing.T) {
+	for _, bad := range []Assets{
+		{},
+		{JS: "https://cdn.example/app.js", CSS: "/static/generated/app-abcdef012345.css"},
+		{JS: "/static/app.js", CSS: "/static/generated/app-abcdef012345.css"},
+		{JS: "/static/generated/app.js", CSS: "/static/generated/app-abcdef012345.css"},
+		{JS: "/static/generated/app-01234567.js", CSS: "/static/app.css"},
+		{JS: "/static/generated/app-01234567.js", CSS: "/static/generated/app-abcdef012345.css", Islands: map[string]string{"bad/name": "/static/generated/chunk-01234567.js"}},
+		{JS: "/static/generated/app-01234567.js", CSS: "/static/generated/app-abcdef012345.css", Islands: map[string]string{"chart": "https://cdn.example/chunk.js"}},
+		{JS: "/static/generated/../app-01234567.js", CSS: "/static/generated/app-abcdef012345.css"},
+	} {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("unsafe assets accepted: %+v", bad)
+		}
+	}
+}
+
+func TestNoLegacyFixedAssetReferences(t *testing.T) {
+	root := repoRoot(t)
+	for _, dir := range []string{"internal/ui", "web/src"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(p, ".templ") && !strings.HasSuffix(p, ".ts") && !strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, ".css") {
+				return nil
+			}
+			if strings.HasSuffix(p, "_test.go") {
+				return nil
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			content := string(data)
+			for _, legacy := range []string{`/static/app.js`, `"/static/app.js"`, `"/static/app.css"`} {
+				if strings.Contains(content, legacy) {
+					t.Fatalf("%s: legacy fixed asset reference %q", p, legacy)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 }

@@ -21,7 +21,7 @@ func testLogger() *slog.Logger {
 
 func TestShutdownWaitsForInFlightRequest(t *testing.T) {
 	cfg := config.Config{Role: config.RoleAll, Addr: "127.0.0.1:0", ShutdownTimeout: 2 * time.Second}
-	s, err := New(cfg, testLogger())
+	s, err := New(cfg, testLogger(), WithAssets(internalTestAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestShutdownWaitsForInFlightRequest(t *testing.T) {
 func TestImmediateShutdownClosesListener(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		cfg := config.Config{Role: config.RoleAll, Addr: "127.0.0.1:0", ShutdownTimeout: time.Second}
-		s, err := New(cfg, testLogger())
+		s, err := New(cfg, testLogger(), WithAssets(internalTestAssets()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,7 +116,7 @@ func TestConcurrentImmediateShutdownDifferentPorts(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < iterations; i++ {
 				cfg := config.Config{Role: config.RoleAll, Addr: "127.0.0.1:0", ShutdownTimeout: time.Second}
-				s, err := New(cfg, testLogger())
+				s, err := New(cfg, testLogger(), WithAssets(internalTestAssets()))
 				if err != nil {
 					errCh <- err
 					return
@@ -155,7 +155,7 @@ func TestConcurrentImmediateShutdownDifferentPorts(t *testing.T) {
 
 func TestShutdownTimeoutExceeded(t *testing.T) {
 	cfg := config.Config{Role: config.RoleAll, Addr: "127.0.0.1:0", ShutdownTimeout: 100 * time.Millisecond}
-	s, err := New(cfg, testLogger())
+	s, err := New(cfg, testLogger(), WithAssets(internalTestAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}

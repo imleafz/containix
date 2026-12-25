@@ -52,6 +52,34 @@ templ systemContent(vm SystemViewModel) {
 			@primitive.Skeleton(primitive.SkeletonProps{Rows: 2})
 			@primitive.EmptyState(primitive.EmptyStateProps{Title: i18n.T(ctx, "state.empty_title"), Description: i18n.T(ctx, "state.empty_description")})
 		</section>
+		<section class="cx-panel" aria-labelledby="islands-title">
+			<h2 id="islands-title">{ i18n.T(ctx, "island.title") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "island.intro") }</p>
+			<div class="cx-island-grid">
+				<div id="sample-chart" class="cx-island" data-island="chart" data-island-props={ chartIslandProps(ctx) } hx-morph-skip>
+					<h3 class="cx-island-title">{ i18n.T(ctx, "island.chart_title") }</h3>
+					<p class="cx-muted">{ i18n.T(ctx, "island.chart_desc") }</p>
+					<p class="cx-island-fallback">{ i18n.T(ctx, "island.chart_fallback") }</p>
+					<ul class="cx-island-fallback" data-chart-fallback>
+						for _, value := range []int{3, 5, 2, 8} {
+							<li>{ value }</li>
+						}
+					</ul>
+				</div>
+				<div id="sample-yaml-editor" class="cx-island cx-island-editor" data-island="yaml-editor" hx-morph-skip>
+					<h3 class="cx-island-title">{ i18n.T(ctx, "island.editor_title") }</h3>
+					<p class="cx-muted">{ i18n.T(ctx, "island.editor_desc") }</p>
+					<label for="sample-yaml-input">{ i18n.T(ctx, "island.editor_label") }</label>
+					<textarea id="sample-yaml-input" class="cx-textarea" data-editor-source rows="6" spellcheck="false">{ exampleYAML() }</textarea>
+				</div>
+				<div id="sample-upload" class="cx-island cx-upload" data-island="upload" data-island-props={ uploadIslandProps(ctx) } hx-morph-skip>
+					<h3 class="cx-island-title">{ i18n.T(ctx, "island.upload_title") }</h3>
+					<p class="cx-upload-hint">{ i18n.T(ctx, "island.upload_hint") }</p>
+					<label for="sample-upload-input">{ i18n.T(ctx, "island.upload_input") }</label>
+					<input id="sample-upload-input" type="file" multiple/>
+				</div>
+			</div>
+		</section>
 		<section class="cx-panel" aria-labelledby="demo-form-title">
 			<h2 id="demo-form-title">{ i18n.T(ctx, "form.demo_title") }</h2>
 			<p class="cx-muted">{ i18n.T(ctx, "system.demo_intro") }</p>
@@ -108,6 +136,13 @@ templ DemoResultFragment(text string) {
 	<section id="demo-result" class="cx-panel" role="status" aria-live="polite" tabindex="-1">
 		<h3>{ i18n.T(ctx, "form.demo_result") }</h3>
 		<p>{ text }</p>
+		<div id="demo-result-chart" class="cx-island" data-island="chart" data-island-props={ demoResultChartProps(ctx) } hx-morph-skip>
+			<ul class="cx-island-fallback" data-chart-fallback>
+				for _, value := range []int{2, 4, 6} {
+					<li>{ value }</li>
+				}
+			</ul>
+		</div>
 	</section>
 }
 

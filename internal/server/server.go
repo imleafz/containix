@@ -14,13 +14,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"mime"
 	"net"
 	"net/http"
 	"net/http/pprof"
 	"path"
-	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -41,8 +38,6 @@ import (
 
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
-var hashedStaticName = regexp.MustCompile(`(?:^|[-.])[0-9a-f]{8,64}\.[A-Za-z0-9]+$`)
-
 // serverOptions 收集组合根/测试可注入的可选依赖。
 type serverOptions struct {
 	db           Pinger
@@ -51,6 +46,7 @@ type serverOptions struct {
 	baseline     *metrics.Baseline
 	gates        httpx.GateServices
 	routeSetup   func(*httpx.Registry) error
+	assets       *ui.Assets
 }
 
 // Option 配置 Server/Handler 构造。
@@ -85,6 +81,15 @@ func WithGateServices(gs httpx.GateServices) Option {
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
 func WithRouteSetup(fn func(*httpx.Registry) error) Option {
 	return func(o *serverOptions) { o.routeSetup = fn }
+}
+
+// WithAssets 注入页面/静态服务使用的资源清单（测试夹具或组合根注入）。
+// 未注入时严格读取嵌入二进制中的 manifest.json；缺失/非法即启动失败（fail-closed）。
+func WithAssets(a ui.Assets) Option {
+	return func(o *serverOptions) {
+		copied := a
+		o.assets = &copied
+	}
 }
 
 type runtimeDeps struct {
@@ -202,9 +207,22 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	if gateServices.CSRFValidator == nil {
 		gateServices.CSRFValidator = csrf.Validator{}
 	}
+	assets := ui.Assets{}
+	if so.assets != nil {
+		assets = *so.assets
+		if err := assets.Validate(); err != nil {
+			return nil, fmt.Errorf("server: invalid ui assets: %w", err)
+		}
+	} else {
+		loaded, err := ui.DefaultAssets()
+		if err != nil {
+			return nil, fmt.Errorf("server: load embedded ui assets: %w", err)
+		}
+		assets = loaded
+	}
 	uiDeps := uiDeps{
 		brand:  layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
-		assets: ui.DefaultAssets(),
+		assets: assets,
 	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
@@ -249,7 +267,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		if err != nil {
 			return nil, err
 		}
-		static := staticHandler(staticFS)
+		static := staticHandler(staticFS, assets)
 		routes = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// 静态资源显式豁免 RouteMeta（surface 枚举无 static、固定前缀不入库）；
 			// 仍经过基础中间件获得安全头/缓存/ETag/HEAD，并保持未注册路径统一 404。
@@ -378,28 +396,67 @@ func pprofHandler(cfg config.Config) http.HandlerFunc {
 	}
 }
 
-func staticHandler(staticFS fs.FS) http.Handler {
+type staticAssetEntry struct {
+	path        string
+	contentType string
+	immutable   bool
+	sha256      string
+}
+
+// staticHandler 仅按清单索引解析 `/static/generated/<hashed>` 资产（及历史占位文件），
+// 未列出/旧固定名/清单/路径穿越一律 404；显式 Content-Type、强 ETag 与缓存头；
+// HEAD 无响应体，非 GET/HEAD 返回 405 Allow GET。
+func staticHandler(staticFS fs.FS, assets ui.Assets) http.Handler {
+	entries := map[string]staticAssetEntry{
+		"/static/placeholder.txt": {
+			path:        "placeholder.txt",
+			contentType: "text/plain; charset=utf-8",
+		},
+	}
+	for publicURL, asset := range assets.Files {
+		name := asset.File
+		if !strings.HasPrefix(publicURL, ui.GeneratedDir) || name == "" || path.Base(name) != name || strings.ContainsAny(name, "/\\") {
+			continue
+		}
+		contentType := "application/octet-stream"
+		switch path.Ext(name) {
+		case ".js":
+			contentType = "text/javascript; charset=utf-8"
+		case ".css":
+			contentType = "text/css; charset=utf-8"
+		}
+		entries[publicURL] = staticAssetEntry{
+			path:        "generated/" + name,
+			contentType: contentType,
+			immutable:   true,
+			sha256:      asset.SHA256,
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			methodNotAllowed(w, r)
+			httpx.WriteError(w, r, core.New(core.CodeMethodNotAllowed, core.WithAllow(http.MethodGet, http.MethodHead)), httpx.RequestID(r.Context()))
 			return
 		}
-		name := strings.TrimPrefix(r.URL.Path, "/static/")
-		clean := path.Clean("/" + name)
-		clean = strings.TrimPrefix(clean, "/")
-		if clean == "" || clean == "." || strings.Contains(name, "..") {
+		entry, ok := entries[r.URL.Path]
+		if !ok {
 			notFound(w, r)
 			return
 		}
-		data, err := fs.ReadFile(staticFS, clean)
+		data, err := fs.ReadFile(staticFS, entry.path)
 		if err != nil {
 			notFound(w, r)
 			return
 		}
 		sum := sha256.Sum256(data)
-		etag := `"` + hex.EncodeToString(sum[:]) + `"`
+		digest := hex.EncodeToString(sum[:])
+		if entry.sha256 != "" && digest != entry.sha256 {
+			// 嵌入文件与清单不一致时 fail-closed，不提供被篡改内容。
+			notFound(w, r)
+			return
+		}
+		etag := `"` + digest + `"`
 		cacheControl := "public, max-age=3600"
-		if hashedStaticName.MatchString(clean) {
+		if entry.immutable {
 			cacheControl = "public, max-age=31536000, immutable"
 		}
 		w.Header().Set("ETag", etag)
@@ -408,14 +465,10 @@ func staticHandler(staticFS fs.FS) http.Handler {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		contentType := mime.TypeByExtension(filepath.Ext(clean))
-		if contentType == "" {
-			contentType = "application/octet-stream"
-		}
-		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Type", entry.contentType)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
 			return
 		}
 		_, _ = w.Write(data)

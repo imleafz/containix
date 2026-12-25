@@ -15,20 +15,20 @@ The `changes` job emits `go`, `web`, `docs`, `actions` and `e2e`; jobs whose pat
 
 | Output | Matching paths | Triggered job |
 | --- | --- | --- |
-| `go` | `cmd/`, `internal/`, `tools/`, `e2e/`, `schema/`, `deploy/`, `Dockerfile`, `go.mod`, `go.sum`, `mise.toml`, `mise.lock`, `.github/workflows/` | `go` (downloads reused web assets when `web` also changed, then uploads binaries after building) |
+| `go` | `cmd/`, `internal/`, `tools/`, `e2e/`, `schema/`, `deploy/`, `Dockerfile`, `go.mod`, `go.sum`, `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `go` (downloads reused web assets when `web` changed, otherwise installs deps and builds assets locally, then uploads binaries after building) |
 | `web` | `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `web` |
 | `e2e` | `cmd/`, `internal/`, `e2e/`, `schema/`, `web/`, `go.mod`, `go.sum`, `mise.toml`, `mise.lock`, `.github/workflows/` | `e2e` |
 | `docs` | `docs/`, `README*`, `AGENTS.md`, `tools/docscheck/` | `docs` |
 | `actions` | `.github/workflows/`, `.github/actions/`, `renovate.json`, `.github/dependabot.yml`, `mise.toml`, `mise.lock` | `actionlint` |
 
-`tools/docscheck/` changes match both `go` (via `tools/`) and `docs` but do not trigger `e2e`; `mise.toml`/`mise.lock` and `.github/workflows/` changes match `go`, `web`, `e2e` and `actions`.
+`tools/docscheck/` changes match both `go` (via `tools/`) and `docs` but do not trigger `e2e`; `web/` changes match both `web` and `go` (and trigger `e2e`), ensuring Go static security scans/manifest embedding tests are never skipped for web-only changes; `mise.toml`/`mise.lock` and `.github/workflows/` changes match `go`, `web`, `e2e` and `actions`.
 
 ## Caches and artifacts
 
 - mise download cache: `~/.cache/mise/downloads-cas`, keyed as `mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}`. `jdx/mise-action@v5.7.0` runs `mise install --locked` with `cache: false`; restored downloads are verified against `mise.lock`.
 - Go module and build cache: `~/go/pkg/mod` and `~/.cache/go-build`, keyed with `hashFiles('go.sum')`.
 - pnpm store cache: resolved by `pnpm store path`, keyed with `hashFiles('web/pnpm-lock.yaml')`.
-- `web` uploads `web-assets` (`internal/ui/static/app.js`, `app.css`); when `web/` changes, `go` downloads that artifact and uploads `containix-binaries` (`dist/`) after building.
+- `web` builds assets, runs `mise run assets-verify` to verify byte-identical double builds, and uploads `web-assets` (`internal/ui/static/generated/`: content-hashed JS/CSS/chunks, `manifest.json`, `THIRD_PARTY_NOTICES.txt`); when `web/` changes, `go` downloads it into `internal/ui/static/generated` and reuses it, otherwise the `go` job runs `pnpm -C web install --frozen-lockfile && mise run assets`; after building it uploads `containix-binaries` (`dist/`). `e2e` and nightly jobs still install web dependencies and build assets explicitly; `mise run verify` needs no generated assets on a clean checkout (fixtures/conditional tests), while `mise run build` requires an existing `manifest.json`.
 
 ## PostgreSQL and Chrome
 

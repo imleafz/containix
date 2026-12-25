@@ -18,17 +18,22 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/ui"
 )
 
 // waitPredicate 轮询页面 JS 布尔条件，容忍表单提交导致的导航竞态。
-// requireUIAssets 检查 //go:embed 所需的静态资产是否在编译前已生成。
+// requireUIAssets 检查 //go:embed 所需的哈希资产与清单是否在编译前已生成。
 // 资产必须在 go test 编译之前存在（使用 `mise run test-e2e`，或先执行
 // `pnpm -C web install --frozen-lockfile && mise run assets`）。
 func requireUIAssets(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"app.js", "app.css"} {
-		if _, err := os.Stat(filepath.Join("..", "internal", "ui", "static", name)); err != nil {
-			t.Fatalf("missing embedded web asset %s; run `mise run test-e2e` (or `pnpm -C web install --frozen-lockfile && mise run assets`) before `go test`", name)
+	assets, err := ui.ManifestAssets()
+	if err != nil {
+		t.Fatalf("missing/invalid embedded web assets (%v); run `mise run test-e2e` (or `pnpm -C web install --frozen-lockfile && mise run assets`) before `go test`", err)
+	}
+	for _, island := range []string{"chart", "yaml-editor", "upload"} {
+		if assets.IslandURL(island) == "" {
+			t.Fatalf("embedded manifest missing island chunk %q; rebuild assets", island)
 		}
 	}
 }
@@ -120,7 +125,9 @@ func TestUIFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hasStyle, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`!!document.querySelector('[style]')`))
+	// CodeMirror 通过 CSSOM 属性赋值（非 setAttribute("style")）产生 style 序列化；
+	// 其余服务端模板/岛不得出现内联 style 属性（CSP style-src-attr 'none' 仍强制）。
+	hasStyle, err := chromedp.Run(actCtx, chromedp.Evaluate[bool](`Array.from(document.querySelectorAll('[style]')).some((el) => !el.closest('.cm-editor'))`))
 	if err != nil {
 		t.Fatal(err)
 	}

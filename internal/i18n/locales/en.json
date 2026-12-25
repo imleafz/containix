@@ -111,5 +111,17 @@
   "system.breadcrumb_current": "System",
   "login.title": "Sign in to Containix",
   "login.subtitle": "Manage your container platforms.",
-  "login.footer": "Containix"
+  "login.footer": "Containix",
+  "island.title": "Interaction islands",
+  "island.intro": "Optional JavaScript islands load content-hashed chunks on demand under strict CSP.",
+  "island.chart_title": "Chart island (SVG)",
+  "island.chart_desc": "Server data is rendered as SVG attributes and CSS classes; no inline styles.",
+  "island.chart_label": "Sample bar chart",
+  "island.chart_fallback": "Chart values (available without JavaScript)",
+  "island.editor_title": "YAML editor skeleton (CodeMirror)",
+  "island.editor_label": "YAML content",
+  "island.editor_desc": "CodeMirror loads on demand with the page CSP nonce; the textarea remains the no-JS fallback.",
+  "island.upload_title": "Upload enhancement skeleton",
+  "island.upload_hint": "Drag files here or use the file input; upload transport is reserved for follow-up features.",
+  "island.upload_input": "Choose files"
 }

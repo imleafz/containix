@@ -22,7 +22,7 @@ const (
 
 // CSPHTML 返回带每响应随机 nonce 的严格 HTML CSP（禁止 unsafe-inline/unsafe-eval）。
 func CSPHTML(nonce string) string {
-	return "default-src 'none'; script-src 'self' 'nonce-" + nonce + "'; script-src-attr 'none'; " +
+	return "default-src 'none'; script-src 'self' 'nonce-" + nonce + "' 'strict-dynamic'; script-src-attr 'none'; " +
 		"style-src 'self' 'nonce-" + nonce + "'; style-src-attr 'none'; img-src 'self' data:; " +
 		"font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; " +
 		"form-action 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'none'"

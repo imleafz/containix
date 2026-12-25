@@ -18,7 +18,7 @@ func TestBuildSystemViewModelLocalizationAndStates(t *testing.T) {
 		vm := BuildSystemViewModel(SystemInput{
 			Shell: layout.ShellProps{
 				Locale: locale, Theme: layout.ThemeLight,
-				Assets: ui.Assets{JS: "/static/app.js", CSS: "/static/app.css"},
+				Assets: testAssets(),
 				CSRF:   "tok", CurrentPath: "/?q=abc",
 			},
 			Version:     "0.1.0",
@@ -58,6 +58,17 @@ func TestBuildSystemViewModelLocalizationAndStates(t *testing.T) {
 		if !strings.Contains(out, "<!doctype html>") || !strings.Contains(out, `<div id="system-content"`) {
 			t.Fatalf("locale=%s page missing root", locale)
 		}
+		for _, want := range []string{`data-island="chart"`, `data-island="yaml-editor"`, `data-island="upload"`, `data-island-props="{&#34;label&#34;`, `hx-morph-skip`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("locale=%s page missing %q", locale, want)
+			}
+		}
+		if strings.Contains(out, `style="`) || strings.Contains(out, "hx-on") {
+			t.Fatalf("locale=%s page contains inline style/hx-on", locale)
+		}
+		if !strings.Contains(out, "name: demo\nimage: nginx:latest\n</textarea>") {
+			t.Fatalf("locale=%s YAML sample lost newline separation", locale)
+		}
 		if locale == "zh-CN" && !strings.Contains(out, "显示名称: 长度过短。") {
 			t.Fatal("zh-CN field error not localized")
 		}
@@ -77,5 +88,17 @@ func TestBuildSystemViewModelLocalizationAndStates(t *testing.T) {
 		if err := DemoResultFragment("Hello").Render(ctx, &fb); err != nil || !strings.Contains(fb.String(), `id="demo-result"`) {
 			t.Fatal("result fragment missing stable id")
 		}
+	}
+}
+
+func testAssets() ui.Assets {
+	return ui.Assets{
+		JS:  "/static/generated/app-0123456789abcdef.js",
+		CSS: "/static/generated/app-abcdef012345.css",
+		Islands: map[string]string{
+			"chart":       "/static/generated/chart-0123456789ab.js",
+			"upload":      "/static/generated/upload-0123456789cd.js",
+			"yaml-editor": "/static/generated/yaml-editor-abcdef012345.js",
+		},
 	}
 }

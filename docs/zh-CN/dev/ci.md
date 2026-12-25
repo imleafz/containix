@@ -15,20 +15,20 @@
 
 | 输出 | 匹配路径 | 触发 job |
 | --- | --- | --- |
-| `go` | `cmd/`、`internal/`、`tools/`、`e2e/`、`schema/`、`deploy/`、`Dockerfile`、`go.mod`、`go.sum`、`mise.toml`、`mise.lock`、`.github/workflows/` | `go`（`web` 变更时下载复用 Web 资源，构建后上传二进制） |
+| `go` | `cmd/`、`internal/`、`tools/`、`e2e/`、`schema/`、`deploy/`、`Dockerfile`、`go.mod`、`go.sum`、`web/`、`mise.toml`、`mise.lock`、`.github/workflows/` | `go`（`web` 变更时下载复用 Web 资源，否则本地安装依赖并构建资产，构建后上传二进制） |
 | `web` | `web/`、`mise.toml`、`mise.lock`、`.github/workflows/` | `web` |
 | `e2e` | `cmd/`、`internal/`、`e2e/`、`schema/`、`web/`、`go.mod`、`go.sum`、`mise.toml`、`mise.lock`、`.github/workflows/` | `e2e` |
 | `docs` | `docs/`、`README*`、`AGENTS.md`、`tools/docscheck/` | `docs` |
 | `actions` | `.github/workflows/`、`.github/actions/`、`renovate.json`、`.github/dependabot.yml`、`mise.toml`、`mise.lock` | `actionlint` |
 
-`tools/docscheck/` 变更同时命中 `go`（`tools/`）与 `docs`，不触发 `e2e`；`mise.toml`/`mise.lock` 与 `.github/workflows/` 变更会命中 `go`、`web`、`e2e` 与 `actions`。
+`tools/docscheck/` 变更同时命中 `go`（`tools/`）与 `docs`，不触发 `e2e`；`web/` 变更同时命中 `web` 与 `go`（并触发 `e2e`），确保 Go 侧静态安全扫描/清单嵌入测试不会因仅改 Web 而跳过；`mise.toml`/`mise.lock` 与 `.github/workflows/` 变更会命中 `go`、`web`、`e2e` 与 `actions`。
 
 ## 缓存与 artifact
 
 - mise 下载缓存：`~/.cache/mise/downloads-cas`，键为 `mise-${{ runner.os }}-${{ hashFiles('mise.lock') }}`。`jdx/mise-action@v5.7.0` 以 `cache: false` 运行 `mise install --locked`，恢复的下载按 `mise.lock` 校验。
 - Go 模块与构建缓存：`~/go/pkg/mod`、`~/.cache/go-build`，键含 `hashFiles('go.sum')`。
 - pnpm store 缓存：由 `pnpm store path` 解析目录，键含 `hashFiles('web/pnpm-lock.yaml')`。
-- `web` 上传 `web-assets`（`internal/ui/static/app.js`、`app.css`）；`go` 在 `web/` 变更时下载复用，构建后上传 `containix-binaries`（`dist/`）。
+- `web` 构建资源后运行 `mise run assets-verify` 校验双构建字节一致，并上传 `web-assets`（`internal/ui/static/generated/`：内容哈希 JS/CSS/chunk、`manifest.json`、`THIRD_PARTY_NOTICES.txt`）；`go` 在 `web/` 变更时下载到 `internal/ui/static/generated` 复用，否则在 `go` job 内执行 `pnpm -C web install --frozen-lockfile && mise run assets`；构建后上传 `containix-binaries`（`dist/`）。`e2e` 与 nightly job 继续显式安装 Web 依赖并构建资源；`mise run verify` 在干净检出下无需生成资产（测试夹具/条件执行），`mise run build` 要求已有 `manifest.json`。
 
 ## PostgreSQL 与 Chrome
 

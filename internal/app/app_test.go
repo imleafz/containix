@@ -74,7 +74,7 @@ func setupApp(t *testing.T, overrides map[string]string) (*app.App, context.Canc
 	}
 	buf := &syncBuffer{}
 	log := app.NewLogger(buf, cfg.LogLevel, cfg.Role)
-	a, err := app.New(cfg, log)
+	a, err := app.New(cfg, log, appTestOptions()...)
 	if err != nil {
 		t.Fatalf("new app: %v", err)
 	}
@@ -431,7 +431,7 @@ func TestStartWaitReleasesConfigLockWithoutFDLeak(t *testing.T) {
 		if assertClosed && openLockFDs() >= 0 && openLockFDs() != 1 {
 			t.Fatalf("expected exactly one open lock fd after load, got %d", openLockFDs())
 		}
-		a, err := app.New(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role))
+		a, err := app.New(cfg, app.NewLogger(io.Discard, cfg.LogLevel, cfg.Role), appTestOptions()...)
 		if err != nil {
 			t.Fatalf("new: %v", err)
 		}

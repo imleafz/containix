@@ -111,5 +111,17 @@
   "system.breadcrumb_current": "系统",
   "login.title": "登录 Containix",
   "login.subtitle": "管理您的容器平台。",
-  "login.footer": "Containix"
+  "login.footer": "Containix",
+  "island.title": "交互岛",
+  "island.intro": "可选 JavaScript 岛在严格 CSP 下按需加载内容哈希分块。",
+  "island.chart_title": "图表岛（SVG）",
+  "island.chart_desc": "服务端数据以 SVG 属性与 CSS 类渲染，不使用内联样式。",
+  "island.chart_label": "示例柱状图",
+  "island.chart_fallback": "图表数值（无 JavaScript 时可用）",
+  "island.editor_title": "YAML 编辑器骨架（CodeMirror）",
+  "island.editor_label": "YAML 内容",
+  "island.editor_desc": "CodeMirror 使用页面 CSP nonce 按需加载；无 JS 时保留 textarea。",
+  "island.upload_title": "上传增强骨架",
+  "island.upload_hint": "将文件拖到此处或使用文件选择框；上传传输留给后续功能。",
+  "island.upload_input": "选择文件"
 }

@@ -134,7 +134,7 @@ func TestReadyWithRealSQLiteStoreAndStorageProbe(t *testing.T) {
 		StorageDir:     storageDir,
 		MetricsEnabled: true,
 	}
-	h, err := server.NewHandler(cfg, logger, server.WithDB(st), server.WithMetrics(base), server.WithClock(clock))
+	h, err := server.NewHandler(cfg, logger, server.WithDB(st), server.WithMetrics(base), server.WithClock(clock), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestReadyWithoutStoreStays503AndNoFalseReady(t *testing.T) {
 	logger, _ := newServerLogger()
 	base := testBaseline()
 	cfg := config.Config{Role: config.RoleAll, StorageDir: t.TempDir(), MetricsEnabled: true}
-	h, err := server.NewHandler(cfg, logger, server.WithMetrics(base))
+	h, err := server.NewHandler(cfg, logger, server.WithMetrics(base), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestMetricsEndpointProtectionExpositionAndNoDBQuery(t *testing.T) {
 		MetricsEnabled: true,
 		MetricsToken:   config.Secret(token32),
 	}
-	h, err := server.NewHandler(cfg, logger, server.WithDB(pinger), server.WithMetrics(base))
+	h, err := server.NewHandler(cfg, logger, server.WithDB(pinger), server.WithMetrics(base), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestMetricsEndpointProtectionExpositionAndNoDBQuery(t *testing.T) {
 		{Role: config.RoleAll, StorageDir: t.TempDir(), MetricsEnabled: false, MetricsToken: config.Secret(token32)},
 		{Role: config.RoleAll, StorageDir: t.TempDir(), MetricsEnabled: true},
 	} {
-		dh, err := server.NewHandler(disabledCfg, logger)
+		dh, err := server.NewHandler(disabledCfg, logger, server.WithAssets(testUIAssets()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -390,7 +390,7 @@ func TestServerObservabilityMiddlewareIntegration(t *testing.T) {
 		TrustedProxies:       []*net.IPNet{trustedNet},
 	}
 	cfg.PublicOrigin = "https://app.example.com"
-	h, err := server.NewHandler(cfg, logger, server.WithMetrics(base))
+	h, err := server.NewHandler(cfg, logger, server.WithMetrics(base), server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +609,7 @@ func TestReadyStorageProbeFailureDoesNotLeakPath(t *testing.T) {
 		server.WithStorageProbe(func(ctx context.Context, dir string) error {
 			return context.DeadlineExceeded
 		}),
-	)
+		server.WithAssets(testUIAssets()))
 	if err != nil {
 		t.Fatal(err)
 	}
