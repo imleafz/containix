@@ -17,6 +17,8 @@
 
 验收代码 `U`/`DB`/`IT`/`E2E`/`C` 与测试位置的对应关系见[非功能能力决策表](../specs/non-functional-decisions.md)第 4 节；PostgreSQL 用例需先 `mise run db-up`。
 
-`tools/schemacheck` 随 `mise run test` 运行，校验 `schema/sqlite.sql` 与 `schema/pg.sql` 的表/列类型族、可空性、默认值、CHECK、主键、唯一约束、外键与索引形状；需要实际执行 DDL 的 SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN`）测试由 #40 落地，形状规则见[门禁](./gates.md)与[数据模型](../data-model.md)。
+`tools/schemacheck` 随 `mise run test` 运行，校验 `schema/sqlite.sql` 与 `schema/pg.sql` 的表/列类型族、可空性、默认值、CHECK、主键、唯一约束、外键与索引形状，并检查外键/唯一约束引用、禁止的明文秘密列与必需表列契约；形状规则见[门禁](./gates.md)与[数据模型](../data-model.md)。
+
+**#40 显式阻塞项**：需要实际执行 DDL 的测试必须落地且通过——SQLite 使用**临时文件库（禁止 `:memory:`）**，PostgreSQL 使用 CI/nightly 提供的 `CONTAINIX_TEST_POSTGRES_DSN`，分别执行两份单初始 DDL/初始化并校验 `schema_meta`；同时覆盖跨表环境一致性（`nodes`/`node_credentials`/`agent_registrations`、`agent_upgrade_batches`/`agent_upgrade_nodes`、`stacks`/`deployment_sagas`/`port_claims`）与身份源删除级联只回收同步成员且不得移除最后团队 owner 的约束测试（详见[数据模型](../data-model.md)第 6 节）。未通过上述测试不得视为 Store 初始化完成。
 
 chromedp 使用本机已安装的 Chrome/Chromium；未设置 `CONTAINIX_E2E=1` 时跳过。CI 的 `e2e`（以及 nightly）会先检查 runner 上是否存在 Chrome/Chromium 并输出版本，再通过 `mise run test-e2e` 设置 `CONTAINIX_E2E=1` 运行；在 Ubuntu 24.04+ 等限制非特权 user namespace 的环境设置 `CONTAINIX_E2E_NO_SANDBOX=1` 以关闭测试浏览器 sandbox。CI 的 `go` job 与 nightly 的 `test` job 提供 PostgreSQL service，连接串通过 `CONTAINIX_TEST_POSTGRES_DSN` 传递。可选界面检查刻意不进入 CI。

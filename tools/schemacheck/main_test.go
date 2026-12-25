@@ -146,8 +146,11 @@ CREATE TABLE child (
 	if child == nil {
 		t.Fatal("missing child table")
 	}
-	if len(child.ForeignKeys) != 1 || !strings.Contains(child.ForeignKeys[0], "parent(id) on delete cascade") {
+	if len(child.ForeignKeys) != 1 || !strings.Contains(child.ForeignKeys[0].key(), "parent(id) on delete cascade") {
 		t.Fatalf("unexpected foreign keys: %v", child.ForeignKeys)
+	}
+	if len(child.ForeignKeys[0].Columns) != 1 || child.ForeignKeys[0].Columns[0] != "parent_id" {
+		t.Fatalf("unexpected foreign key columns: %+v", child.ForeignKeys[0])
 	}
 	state := child.Columns["state"]
 	if !state.HasDefault || state.Default != "'queued'" {
@@ -199,5 +202,205 @@ func TestParseRejectsInvalidDDLFiles(t *testing.T) {
 	}
 	if len(problems) == 0 {
 		t.Fatal("expected problems for table drift")
+	}
+}
+
+func TestShapeParityDetectsCheckDefaultUniqueForeignKeyAndAutoDrift(t *testing.T) {
+	tests := []struct {
+		name     string
+		sqlite   string
+		postgres string
+		want     string
+	}{
+		{
+			name:     "default",
+			sqlite:   "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);",
+			postgres: "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, n BIGINT NOT NULL);",
+			want:     "默认值",
+		},
+		{
+			name:     "check",
+			sqlite:   "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, n INTEGER NOT NULL CHECK (n >= 0));",
+			postgres: "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, n BIGINT NOT NULL);",
+			want:     "CHECK",
+		},
+		{
+			name:     "unique",
+			sqlite:   "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, UNIQUE (name));",
+			postgres: "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL);",
+			want:     "唯一",
+		},
+		{
+			name: "foreign_key",
+			sqlite: `
+CREATE TABLE parent (id TEXT NOT NULL PRIMARY KEY);
+CREATE TABLE child (id TEXT NOT NULL PRIMARY KEY, parent_id TEXT REFERENCES parent(id) ON DELETE CASCADE);
+`,
+			postgres: `
+CREATE TABLE parent (id TEXT NOT NULL PRIMARY KEY);
+CREATE TABLE child (id TEXT NOT NULL PRIMARY KEY, parent_id TEXT REFERENCES parent(id) ON DELETE SET NULL);
+`,
+			want: "外键",
+		},
+		{
+			name:     "auto",
+			sqlite:   "CREATE TABLE t (seq INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, v TEXT NOT NULL);",
+			postgres: "CREATE TABLE t (seq BIGINT NOT NULL PRIMARY KEY, v TEXT NOT NULL);",
+			want:     "自增",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sqliteSchema, err := parseSQL(tt.sqlite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pgSchema, err := parseSQL(tt.postgres)
+			if err != nil {
+				t.Fatal(err)
+			}
+			joined := strings.Join(compareSchemas(sqliteSchema, pgSchema), "\n")
+			if !strings.Contains(joined, tt.want) {
+				t.Fatalf("expected %q drift, got: %s", tt.want, joined)
+			}
+		})
+	}
+}
+
+func TestValidateSchemaChecksReferencesPragmasAndContract(t *testing.T) {
+	t.Run("foreign_key_references_existing_table_and_columns", func(t *testing.T) {
+		schema, err := parseSQL(`
+CREATE TABLE child (
+    id TEXT NOT NULL PRIMARY KEY,
+    missing_table_id TEXT REFERENCES missing(id),
+    missing_col_id TEXT REFERENCES child(no_such_column)
+);
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(validateSchema(schema, "sqlite"), "\n")
+		if !strings.Contains(joined, "不存在的表 missing") || !strings.Contains(joined, "中不存在的列 no_such_column") {
+			t.Fatalf("expected FK reference problems, got: %s", joined)
+		}
+	})
+
+	t.Run("unique_constraint_references_existing_columns", func(t *testing.T) {
+		schema, err := parseSQL("CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, UNIQUE (no_such_column));")
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(validateSchema(schema, "sqlite"), "\n")
+		if !strings.Contains(joined, "唯一约束引用不存在的列 no_such_column") {
+			t.Fatalf("expected unique column problem, got: %s", joined)
+		}
+	})
+
+	t.Run("pragma_rejected_in_postgres", func(t *testing.T) {
+		schema, err := parseSQL("PRAGMA foreign_keys = ON; CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY);")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sqliteProblems := strings.Join(validateSchema(schema, "sqlite"), "\n")
+		if strings.Contains(sqliteProblems, "PRAGMA") {
+			t.Fatalf("sqlite should allow PRAGMA, got: %s", sqliteProblems)
+		}
+		pgProblems := strings.Join(validateSchema(schema, "postgres"), "\n")
+		if !strings.Contains(pgProblems, "不允许 PRAGMA 语句") {
+			t.Fatalf("expected PostgreSQL PRAGMA rejection, got: %s", pgProblems)
+		}
+	})
+
+	t.Run("forbidden_plaintext_secret_column", func(t *testing.T) {
+		schema, err := parseSQL("CREATE TABLE oidc_auth_states (id TEXT NOT NULL PRIMARY KEY, code_verifier TEXT NOT NULL);")
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(validateSchema(schema, "sqlite"), "\n")
+		if !strings.Contains(joined, "禁止明文秘密列 code_verifier") {
+			t.Fatalf("expected plaintext secret rejection, got: %s", joined)
+		}
+	})
+
+	t.Run("event_outbox_seq_must_be_auto_primary_key", func(t *testing.T) {
+		schema, err := parseSQL("CREATE TABLE event_outbox (seq INTEGER NOT NULL PRIMARY KEY, id TEXT NOT NULL UNIQUE);")
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(validateSchema(schema, "sqlite"), "\n")
+		if !strings.Contains(joined, "event_outbox.seq 必须是非空自增主键") {
+			t.Fatalf("expected event_outbox.seq problem, got: %s", joined)
+		}
+	})
+
+	t.Run("wide_integer_suffixes_are_enforced_in_postgres", func(t *testing.T) {
+		schema, err := parseSQL(`
+CREATE TABLE t (
+    id BIGINT NOT NULL PRIMARY KEY,
+    foo_seq BIGINT NOT NULL,
+    foo_bytes BIGINT NOT NULL,
+    bar_seq INTEGER NOT NULL,
+    bar_bytes INTEGER NOT NULL
+);
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(validateSchema(schema, "postgres"), "\n")
+		if !strings.Contains(joined, "列 bar_seq 必须使用 BIGINT") || !strings.Contains(joined, "列 bar_bytes 必须使用 BIGINT") {
+			t.Fatalf("expected wide suffix problems, got: %s", joined)
+		}
+		if strings.Contains(joined, "foo_seq 必须使用 BIGINT") || strings.Contains(joined, "foo_bytes 必须使用 BIGINT") {
+			t.Fatalf("did not expect BIGINT suffix problems, got: %s", joined)
+		}
+	})
+
+	t.Run("missing_required_column_is_reported", func(t *testing.T) {
+		schema, err := parseFile(filepath.Join("..", "..", "schema", "sqlite.sql"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(schema.Tables["tasks"].Columns, "lease_id")
+		joined := strings.Join(validateSchema(schema, "sqlite"), "\n")
+		if !strings.Contains(joined, "表 tasks 缺少必需列 lease_id") {
+			t.Fatalf("expected required column problem, got: %s", joined)
+		}
+	})
+}
+
+func TestInitialSchemaContractForSecretsAndEmail(t *testing.T) {
+	sqliteSchema, err := parseFile(filepath.Join("..", "..", "schema", "sqlite.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emailColumn := sqliteSchema.Tables["users"].Columns["email"]
+	if len(emailColumn.Checks) == 0 || !strings.Contains(strings.Join(emailColumn.Checks, " "), "email = lower(email)") {
+		t.Fatalf("users.email must enforce lowercase CHECK, got checks: %v", emailColumn.Checks)
+	}
+	oidc := sqliteSchema.Tables["oidc_auth_states"]
+	if _, exists := oidc.Columns["code_verifier"]; exists {
+		t.Fatal("plaintext code_verifier column must not exist")
+	}
+	for _, check := range []struct {
+		table  string
+		column string
+	}{
+		{"user_totp", "secret_encrypted"},
+		{"environments", "kubeconfig_encrypted"},
+		{"environment_enrollment", "secret_encrypted"},
+		{"identity_providers", "secret_encrypted"},
+		{"audit_forwarders", "secret_encrypted"},
+		{"notification_channels", "secret_encrypted"},
+		{"helm_repos", "secret_encrypted"},
+		{"oidc_auth_states", "code_verifier_encrypted"},
+	} {
+		table := sqliteSchema.Tables[check.table]
+		if table == nil {
+			t.Errorf("missing table %s", check.table)
+			continue
+		}
+		if _, exists := table.Columns[check.column]; !exists {
+			t.Errorf("table %s missing encrypted column %s", check.table, check.column)
+		}
 	}
 }

@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS event_outbox_state (
 
 CREATE TABLE IF NOT EXISTS users (
     id                  TEXT NOT NULL PRIMARY KEY,
-    email               TEXT NOT NULL UNIQUE,
+    email               TEXT NOT NULL UNIQUE CHECK (email = lower(email)),
     display_name        TEXT NOT NULL DEFAULT '',
     password_hash       TEXT NOT NULL DEFAULT '',
     session_generation  BIGINT NOT NULL DEFAULT 1 CHECK (session_generation >= 1),
@@ -705,7 +705,7 @@ CREATE TABLE IF NOT EXISTS oidc_auth_states (
     provider_id  TEXT NOT NULL REFERENCES identity_providers(id) ON DELETE CASCADE,
     state_hash   TEXT NOT NULL UNIQUE,
     nonce        TEXT NOT NULL,
-    code_verifier TEXT NOT NULL,
+    code_verifier_encrypted TEXT NOT NULL,
     redirect_uri TEXT NOT NULL,
     return_to    TEXT NOT NULL DEFAULT '',
     expires_at   BIGINT NOT NULL,

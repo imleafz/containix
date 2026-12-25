@@ -8,11 +8,11 @@
 
 - **单初始 schema**：v1.0.0 前每种方言只保留一份初始 DDL——`schema/sqlite.sql` 与 `schema/pg.sql`，无迁移链、无版本化迁移目录。开发期修改 schema 必须同时修改两份 DDL、运行 `tools/schemacheck` 并重建开发数据。
 - **`schema_meta`**：单行（`id = 1`）记录 `schema_name`（初始 schema 名为 `containix-initial`，由 #40 初始化写入）与 `applied_at`；它不是迁移账本。v1.0.0 前不存在 `schema_migrations` 一类版本表。
-- **事实源**：数据库与共享 `STORAGE_DIR` 是唯一权威状态；进程内缓存只可有界、非权威优化（ADR 0006）。文件内容不落数据库，数据库只保存相对对象键（`users.avatar_key`、`system_settings` JSON 中的品牌/登录路径、`audit_exports.artifact_key` 等）。
+- **事实源**：数据库与共享 `STORAGE_DIR` 是唯一权威状态；进程内缓存只可有界、非权威优化（ADR 0006）。文件内容不落数据库；共享存储只保存相对对象键（`users.avatar_key`、`system_settings` JSON 中的品牌/登录路径、`audit_exports.artifact_key` 等），管理员配置的节点本地路径（如 `environment_file_roots.root_path`）不在此列。
 - **下游承接**：
   - #38 配置与组合根：SQLite 本地数据目录/锁文件、WAL/PRAGMA、HA fail-closed；不新增表。
   - #39 领域基础类型：UUIDv7、UTC 毫秒、Secret、错误模型；映射本文字段约定。
-  - #40 Store 双方言与单初始 schema 初始化：pgx 与纯 Go SQLite 驱动、DDL 执行、SQLite 临时文件库（禁用 `:memory:`）、结构指纹、初始化 `schema_meta`；承接本文第 7 节中标注的执行级校验。
+  - #40 Store 双方言与单初始 schema 初始化：pgx 与纯 Go SQLite 驱动、DDL 执行、SQLite 临时文件库（禁用 `:memory:`）、结构指纹、初始化 `schema_meta`。**显式阻塞项**：必须使用 SQLite 临时文件库（禁止 `:memory:`）与 PostgreSQL（`CONTAINIX_TEST_POSTGRES_DSN`）实际执行两份 DDL/初始化并覆盖第 6 节显式测试项，未完成不得视为 #40 完成；承接本文第 7 节中标注的执行级校验。
   - #41 CryptoSuite：`*_encrypted` 列的信封加解密、密钥轮换；不改变表形状。
   - #44 outbox、事件总线与 worker：`event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks` 的读写与生命周期。
 
@@ -24,9 +24,9 @@
 | 单行表 | `schema_meta.id`、`system_settings.id`、`event_outbox_state.id` 固定 `id = 1` 并带 `CHECK (id = 1)`；写入用条件更新或 `INSERT ... ON CONFLICT` 语义由 #40/#44 实现。 |
 | 布尔与枚举 | 布尔统一 `INTEGER` 0/1 并带 `CHECK (col IN (0, 1))`；枚举用 `TEXT` + `CHECK (col IN (...))`，不使用数据库原生 enum，保证双方言等价。 |
 | JSON 文本 | 负载、配置、过滤条件、结果与清单统一存 `TEXT`（合法 UTF-8 JSON，应用层校验与版本化），不使用 SQLite JSON1 或 PostgreSQL JSONB 专有行为；写入前必须脱敏，禁止密钥、口令、令牌明文。 |
-| 加密信封 | 所有需落库的凭据/秘密列名为 `*_encrypted`，内容为 #41 定义的信封 JSON（`alg`、`key_id`、`nonce`、`ciphertext` 等）；明文只允许在创建响应中一次性返回。签名/HMAC 密钥材料永不落业务表；`audit_anchors.key_id` 只存标识。涉及列：`user_totp.secret_encrypted`、`environments.kubeconfig_encrypted`、`environment_enrollment.secret_encrypted`、`identity_providers.secret_encrypted`、`audit_forwarders.secret_encrypted`、`notification_channels.secret_encrypted`、`helm_repos.secret_encrypted`、`stacks.git_auth`（兼容只读列，仅存密文信封）。 |
+| 加密信封 | 所有需落库的凭据/秘密列名为 `*_encrypted`，内容为 #41 定义的信封 JSON（`alg`、`key_id`、`nonce`、`ciphertext` 等）；明文仅允许在创建、轮换等有权限的管理操作响应中返回，读取/列表接口不得返回。签名/HMAC 密钥材料永不落业务表；`audit_anchors.key_id` 只存标识。涉及列：`user_totp.secret_encrypted`、`environments.kubeconfig_encrypted`、`environment_enrollment.secret_encrypted`、`identity_providers.secret_encrypted`、`audit_forwarders.secret_encrypted`、`notification_channels.secret_encrypted`、`helm_repos.secret_encrypted`、`oidc_auth_states.code_verifier_encrypted`、`stacks.git_auth`（兼容只读列，仅存密文信封）。 |
 | 哈希与令牌 | 会话、API Key、节点凭据、SCIM token、一次性挑战/兑换码只保存不可逆哈希（`token_hash`/`code_hash`/`state_hash` 等）与展示用前缀（`token_prefix` 等）；具体哈希算法与格式由 #32/#33 定稿。审计行哈希为 SHA-256，锚点为 HMAC-SHA256（ADR 0013）。 |
-| 唯一与归一化 | 邮箱、标签等归一化由 service 层负责；`users.email` 以归一化小写值做唯一约束。需要“仅非空值唯一”的字段使用部分唯一索引（SQLite 与 PostgreSQL 均支持）：`tasks(idempotency_key)`、`identity_provider_bindings(provider_id, external_id)`、角色模板键。 |
+| 唯一与归一化 | 邮箱、标签等归一化由 service 层负责；用户邮箱写入前归一化为小写，`users.email` 唯一约束并由数据库层 `CHECK (email = lower(email))` 拒绝非小写值（双方言形状一致），确保大小写不敏感唯一。需要“仅非空值唯一”的字段使用部分唯一索引（SQLite 与 PostgreSQL 均支持）：`tasks(idempotency_key)`、`identity_provider_bindings(provider_id, external_id)`、角色模板键。 |
 | 数据库时间 | 租约/心跳过期判定必须使用数据库时间，禁止使用副本本地时钟做跨副本比较。双方言表达式由 #40/#44 封装：SQLite `CAST(unixepoch('subsec') * 1000 AS INTEGER)`，PostgreSQL `floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`。 |
 | 外键与清理 | 引用业务实体的外键使用 `ON DELETE CASCADE` 或 `SET NULL`；审计日志/锚点与副本拥有者等历史标识不设外键或使用逻辑引用，避免清理副本或环境时丢失审计与投递记录。 |
 
@@ -49,11 +49,11 @@
 
 | 表 | 用途与关键列/约束/索引 | 承接 |
 | --- | --- | --- |
-| `users` | `id`、`email` 唯一（归一化小写）、`display_name`、`password_hash`、`session_generation`（默认 1，递增失效旧会话）、`is_active` 0/1、`avatar_key`（相对存储键）、`last_login_at`、`password_changed_at`、`created_at`、`updated_at`、`deleted_at`（软删除保留审计关联）。 | #68/#125/#66 |
+| `users` | `id`、`email` 唯一（归一化小写且 `CHECK (email = lower(email))`）、`display_name`、`password_hash`、`session_generation`（默认 1，递增失效旧会话）、`is_active` 0/1、`avatar_key`（相对存储键）、`last_login_at`、`password_changed_at`、`created_at`、`updated_at`、`deleted_at`（软删除保留审计关联）。 | #68/#125/#66 |
 | `user_sessions` | 服务端不透明会话：`id`、`user_id`（CASCADE）、`token_hash` 唯一、`generation`（创建时会话代际快照）、`created_at`、`expires_at`、`last_seen_at`、`revoked_at`、`revoked_reason`；索引 `(user_id)`、`(expires_at)`。Web Cookie 采用 HttpOnly/Secure/SameSite（ADR 0004），不存 JWT refresh。 | #66/#54 |
 | `user_totp` | 每用户一行：`user_id` 主键/外键 CASCADE、`secret_encrypted` 加密信封、`enabled` 0/1、`confirmed_at`、`last_used_at`、`created_at`、`updated_at`。 | #54/#41 |
 | `auth_challenges` | 一次性预认证/密码重置挑战：`id`、`user_id`、`purpose`（`mfa_login`/`password_reset`）、`token_hash` 唯一、`attempts`、`expires_at`、`consumed_at`、`created_at`；索引 `(user_id, purpose)`、`(expires_at)`。消费为一次性。 | #54 |
-| `api_keys` | API Key：`id`、`scope`（`personal`/`team`）、`owner_user_id`、可空 `team_id`、`name`、`token_prefix`、`token_hash` 唯一、`permissions`（JSON 表达式数组，个人密钥继承持有人团队，团队密钥为独立上限集合）、`expires_at`、`last_used_at`、`revoked_at`、`revoked_reason`、`created_at`、`updated_at`。CHECK 保证 `scope=personal` 时 `team_id IS NULL`、`scope=team` 时 `team_id IS NOT NULL`；索引 `(owner_user_id)`、`(team_id)`。明文仅创建时返回一次，吊销保留历史行。 | #32/#33/#64 |
+| `api_keys` | API Key：`id`、`scope`（`personal`/`team`）、`owner_user_id`、可空 `team_id`、`name`、`token_prefix`、`token_hash` 唯一、`permissions`（JSON 表达式数组，个人密钥继承持有人团队，团队密钥为独立上限集合）、`expires_at`、`last_used_at`、`revoked_at`、`revoked_reason`、`created_at`、`updated_at`。CHECK 保证 `scope=personal` 时 `team_id IS NULL`、`scope=team` 时 `team_id IS NOT NULL`；索引 `(owner_user_id)`、`(team_id)`。明文仅在创建等有权限的管理操作响应中返回，读取/列表接口不得返回；吊销保留历史行。 | #32/#33/#64 |
 
 ### 3.3 团队、角色、环境授权、对象归属与共享
 
@@ -76,8 +76,8 @@
 | --- | --- | --- |
 | `environments` | `id`、`name`、`kind`（`docker`/`kubernetes`）、`mode`（`agent`/`socket`/`tcp`）、`endpoint`、`description`、可空 `kubeconfig_encrypted`（加密信封，仅接受内联 `*-data` 凭证的 kubeconfig，拒绝 `exec`/`auth-provider`/`tokenFile` 与路径证书）、`created_by`、`created_at`、`updated_at`、`last_test_at`、`last_test_ok`、`last_test_error`、`deleted_at`；索引 `(kind)`。 | #71/#107 |
 | `environment_security_policies` | 每环境一行（`env_id` 主键 CASCADE）：七个正向 `allow_*` 标志均默认 1 并约束新动作——`allow_privileged`、`allow_host_mounts`、`allow_host_network`、`allow_host_pid`、`allow_devices`、`allow_volume_delete`、`allow_node_file_write`；`created_at`、`updated_at`。`allow_devices` 为兼容保留字段，不再产生设备直通效果；`allow_node_file_write` 对平台管理员同样生效（ENV-03/FILE-02）。 | #72/#142 |
-| `environment_enrollment` | 每环境一行（`env_id` 主键 CASCADE）：`secret_encrypted`、`secret_version`（默认 1，轮换递增）、`rotated_at`、`created_at`、`updated_at`。轮换使旧入网凭据与旧 join token 失效；明文只返回给有权限的管理操作。 | #77 |
-| `environment_file_roots` | 节点文件根：复合主键 `(env_id, root_path)`、`created_at`；仅管理员可配置，审计不得记录宿主绝对路径（FILE-01）。 | #142 |
+| `environment_enrollment` | 每环境一行（`env_id` 主键 CASCADE）：`secret_encrypted`、`secret_version`（默认 1，轮换递增）、`rotated_at`、`created_at`、`updated_at`。轮换使旧入网凭据与旧 join token 失效；明文仅在创建/轮换等有权限的管理操作响应中返回，读取/列表接口不得返回。 | #77 |
+| `environment_file_roots` | 节点文件根：复合主键 `(env_id, root_path)`、`created_at`；`root_path` 是管理员配置的**节点本地路径**，不属于共享存储对象键（“数据库不存宿主绝对路径”仅约束共享存储对象键/产物键）；仅管理员可配置，审计不得记录宿主绝对路径（FILE-01）。 | #142 |
 | `nodes` | 节点登记（Agent 节点及受管节点视图）：`id`、`env_id`（CASCADE）、`name`、`kind`（`agent`/`swarm`/`docker`）、`status`（`pending`/`online`/`offline`/`revoked`）、`agent_version`、`protocol_version`、`capabilities`（JSON 数组，能力名由 #35 定稿）、`capabilities_updated_at`、`upgrade_supported` 0/1、`last_seen_at`、`registered_at`、`revoked_at`、`revoked_reason`、`created_at`、`updated_at`；索引 `(env_id, status)`。 | #77/#79/#35 |
 | `node_tags` | 升级选择用节点标签：复合主键 `(node_id, tag)`、`created_at`；索引 `(tag)`。 | #79/#145 |
 | `node_credentials` | 节点级凭据：`id`、`node_id`、`env_id`（均 CASCADE，绑定 `(node_id, environment_id)`）、`token_prefix`、`token_hash` 唯一、`version`（轮换递增）、`expires_at`、`revoked_at`、`revoked_reason`、`last_used_at`、`created_at`、`updated_at`；索引 `(node_id)`、`(env_id)`。 | #77/#35 |
@@ -122,7 +122,7 @@
 | `identity_group_team_mappings` | 组到团队映射（只写团队成员）：复合主键 `(group_id, team_id)`、`created_at`；索引 `(team_id)`。 | #127/#129 |
 | `identity_group_members` | 外部组成员快照：复合主键 `(group_id, member_external_id)`、`created_at`；索引 `(member_external_id)`。 | #127/#129 |
 | `scim_tokens` | SCIM 独立 bearer token：`id`、`provider_id`（CASCADE）、`token_prefix`、`token_hash` 唯一、`last_used_at`、`revoked_at`、`created_at`、`updated_at`；索引 `(provider_id)`。轮换/撤销即时失效，历史行保留。 | #129 |
-| `oidc_auth_states` | OIDC 登录事务（state/nonce/PKCE）：`id`、`provider_id`、`state_hash` 唯一、`nonce`、`code_verifier`、`redirect_uri`、`return_to`、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`、`(expires_at)`。短期、一次性消费，过期由清理任务回收。 | #126 |
+| `oidc_auth_states` | OIDC 登录事务（state/nonce/PKCE）：`id`、`provider_id`、`state_hash` 唯一、`nonce`、`code_verifier_encrypted`（#41 信封加密保存 PKCE verifier，库内不存明文；加解密由 #41 承接）、`redirect_uri`、`return_to`、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`、`(expires_at)`。短期、一次性消费，过期由清理任务回收。 | #126 |
 | `saml_auth_requests` | SAML SP 发起请求事务：`id`、`provider_id`、`relay_state_hash` 唯一、`request_id`、`return_to`、`expires_at`、`consumed_at`、`created_at`；索引 `(provider_id, expires_at)`。 | #128 |
 | `saml_assertion_replays` | SAML 断言重放去重：`id`、`provider_id`、`assertion_id`、`not_on_or_after`、`created_at`；唯一 `(provider_id, assertion_id)`；索引 `(not_on_or_after)`。跨副本一致防重放。 | #128 |
 | `sso_exchange_codes` | OIDC/SAML 回调一次性兑换码：`id`、`provider_id`、`user_id`（CASCADE）、`code_hash` 唯一、`expires_at`、`consumed_at`、`created_at`；索引 `(expires_at)`。兑换后建立本地会话。 | #126/#128 |
@@ -163,7 +163,7 @@
 | NF-06 Agent 归属、转发与排空 | `agent_ownership` 以 `node_id` 主键保证单节点单持有者，`lease_id` 围栏与 `lease_expires_at`；`replicas` 提供存活持有者判定；排空更新 `replicas.state` 并按条件释放归属租约。 |
 | NF-07 限流范围 | **有意不落库**：按副本本地内存令牌桶（ADR 0012），schema 不建计数表/限流表。 |
 | NF-08 审计哈希链与锚点 | `audit_chains`（`chain_id`/`replica_id`/`last_seq`/`pruned_through_seq`）、`audit_logs`（`chain_id`/`chain_seq`/`prev_hash`/`row_hash`）、`audit_anchors`（连续 `from_seq..to_seq`、`head_hash`、`key_id`、`mac`、`prev_mac`、`kind=prune`）；签名密钥不落库。 |
-| NF-09 共享存储与写探测 | 仅存相对对象键（`users.avatar_key`、`system_settings.document` 品牌/登录路径、`audit_exports.artifact_key`）；不存宿主绝对路径/BLOB；写探测无表。 |
+| NF-09 共享存储与写探测 | 仅存相对对象键（`users.avatar_key`、`system_settings.document` 品牌/登录路径、`audit_exports.artifact_key`）；共享存储不存宿主绝对路径/BLOB；`environment_file_roots.root_path` 是管理员配置的节点本地路径，不适用共享存储对象键规则；写探测无表。 |
 | NF-10 任务队列与 worker | `tasks` 保存状态、尝试/最大尝试、可用时间、`lease_owner`/`lease_id`/`lease_expires_at` 围栏、可空唯一 `idempotency_key`、取消标记；`(state, available_at, priority)` 支持认领；状态更新按围栏条件保护。 |
 | 投递隔离 | `audit_forwarder_deliveries` 与 `notification_deliveries` 为独立投递表，均含唯一 `dedupe_key`、状态、重试时间与租约围栏；与事件 outbox 解耦。 |
 
@@ -173,7 +173,7 @@
 | --- | --- | --- | --- |
 | 主键与时间 | UUIDv7 主键、UTC 毫秒时间戳 | 保留 | 全部业务表 `TEXT` UUIDv7 与整数毫秒时间；SQLite `INTEGER`/PG `BIGINT` 同族。 |
 | 用户会话与吊销 | 会话、会话代际、吊销原因、单会话策略 | 改版 | 旧 JWT access/refresh 放弃（ADR 0004），改为 `user_sessions` 不透明会话 + `users.session_generation` + `revoked_reason`；Cookie/CSRF 由 #54 落地。 |
-| API Key | 只存前缀与哈希，明文仅创建返回一次；个人/团队密钥与历史 | 保留 | `api_keys(token_prefix, token_hash, scope, team_id, permissions, revoked_at)`；不存明文；团队密钥权限上限与失效由 service 校验。 |
+| API Key | 只存前缀与哈希，明文仅在创建等有权限管理操作响应中返回，读取/列表不返回；个人/团队密钥与历史 | 保留 | `api_keys(token_prefix, token_hash, scope, team_id, permissions, revoked_at)`；不存明文；团队密钥权限上限与失效由 service 校验。 |
 | TOTP / 预认证 | 一次性预认证、管理员重置 | 改版 | 新增 `user_totp`（加密秘密）与 `auth_challenges`（一次性哈希、尝试次数、消费时间）；旧格式无迁移。 |
 | 团队、成员与角色 | 团队多租户、6 个内置角色模板、RBAC 防提权、最后管理员保护 | 改版 | 团队/成员/角色正规化为 `teams`、`team_members`、`roles`、`role_permissions`、`user_roles`；权限目录静态（#57），角色表达式逐行存储；旧角色数据迁移放弃。 |
 | 权限表达式 | `resource:action` 表达式与 `*` 仅平台管理员 | 保留 | `role_permissions.permission` 与 `api_keys.permissions` JSON；表达式语法与目录由 #32/#57 定稿。 |
@@ -207,10 +207,15 @@
 | #37 国密接缝与私有装配 | 不新增表/列；`*_encrypted` 信封宽度保持 `TEXT`。 | 与 #41 对齐信封格式与 `key_id` 轮换；不得把密钥材料写入任何表。 |
 | #38 配置、组合根与角色启动 | 不新增表；实现 SQLite 本地目录/锁、WAL/PRAGMA、HA fail-closed、`ROLE`。 | 读取 DSN/数据目录/存储目录；不改变 DDL。 |
 | #39 领域基础类型 | 不新增表；UUIDv7、UTC 毫秒、Secret 类型、错误模型。 | 对应全局约定与 `*_encrypted` 信封；不生成替代主键格式。 |
-| #40 Store 双方言与单初始 schema 初始化 | 接入 pgx 与纯 Go SQLite 驱动；执行两份单初始 DDL；SQLite **临时文件库**（禁止 `:memory:`）与 WAL/单写多读/锁；PostgreSQL service/`CONTAINIX_TEST_POSTGRES_DSN`；结构指纹校验；`db-reset`。 | 执行 DDL 并写入 `schema_meta` 单行（`schema_name='containix-initial'`），保持本形状；补充运行期初始化、双方言 Store 契约与结构指纹测试；不得在 v1.0.0 前引入迁移链。 |
-| #41 CryptoSuite 与密钥轮换 | 不新增表；实现 AES-256-GCM 信封、alg/key_id、轮换接口。 | 读写 `*_encrypted` 列；`audit_anchors.key_id`/`mac` 校验；密钥只来自配置/密钥环。 |
+| #40 Store 双方言与单初始 schema 初始化 | 接入 pgx 与纯 Go SQLite 驱动；执行两份单初始 DDL；SQLite **临时文件库**（禁止 `:memory:`）与 WAL/单写多读/锁；PostgreSQL service/`CONTAINIX_TEST_POSTGRES_DSN`；结构指纹校验；`db-reset`。 | **#40 显式阻塞项**：必须补充实际执行测试——SQLite 使用**临时文件库（禁止 `:memory:`）**执行 DDL/初始化，PostgreSQL 通过 `CONTAINIX_TEST_POSTGRES_DSN` 实际执行 DDL/初始化，二者均通过后方可视为完成；同时覆盖下方“服务层跨表约束与显式测试项”。执行 DDL 并写入 `schema_meta` 单行（`schema_name='containix-initial'`），保持本形状；补充运行期初始化、双方言 Store 契约与结构指纹测试；不得在 v1.0.0 前引入迁移链。 |
+| #41 CryptoSuite 与密钥轮换 | 不新增表；实现 AES-256-GCM 信封、alg/key_id、轮换接口。 | 读写全部 `*_encrypted` 列（含 `oidc_auth_states.code_verifier_encrypted`）；`audit_anchors.key_id`/`mac` 校验；密钥只来自配置/密钥环。 |
 | #44 Outbox、事件总线与 worker | 实现 outbox/ LISTEN/NOTIFY/进程内广播、选主、任务生命周期与排空。 | 使用 `event_outbox`、`event_outbox_state`、`replicas`、`leader_leases`、`tasks`；PG 用 `FOR UPDATE SKIP LOCKED` 认领并以 `(id, lease_owner, lease_id)` 围栏更新；SQLite 用 `BEGIN IMMEDIATE` 与单进程事务。 |
 | 下游领域（#54–#146） | 按矩阵实现各 service/页面/worker；不新增跨入口授权缓存或重复事实源。 | 使用对应领域表；任何 schema 变更仍须走 #31 同规则（双方 DDL、形状校验、文档同步）并重建开发数据。 |
+
+**服务层跨表约束与显式测试项**：以下约束不由单列外键完全表达，必须由 service 事务校验，并列为 #40 Store/约束测试与对应下游领域测试的显式用例；未覆盖不得视为完成：
+
+- **跨表环境一致性**：`node_credentials` 与 `agent_registrations` 的 `(node_id, env_id)` 必须与 `nodes.env_id` 一致；`agent_upgrade_nodes.node_id` 所属节点的 `env_id` 必须等于 `agent_upgrade_batches.env_id`；`deployment_sagas (stack_id, env_id)` 与 `port_claims (env_id, stack_id)` 必须与 `stacks.env_id` 一致；`quota_reservations.env_id` 必须与其 stack/service/container 来源环境一致。服务层在写事务内校验并在不一致时拒绝（不能依赖跨表触发器）。测试必须覆盖跨环境错配被拒绝、级联删除行为与一致数据成功路径（**#40 显式测试项**；下游 #99/#100/#101/#140 补充领域用例）。
+- **身份源删除与最后 owner**：删除 `identity_providers` 会级联删除 `team_members` 中 `source IN ('identity', 'scim')` 且 `identity_provider_id` 指向该身份源的同步成员关系（手工成员保留）；service 必须在删除前/同事务检查不得使任一团队失去最后 `owner`（拒绝删除或要求先转移 owner），不能仅依赖 CASCADE。测试必须覆盖级联只回收同步成员、手工成员不受影响、删除导致最后 owner 被移除时被拒绝/需转移（**#40 显式测试项**；#125/#129 领域测试）。
 
 ## 7. 形状断言与 v1.0.0 迁移门禁
 
@@ -219,11 +224,11 @@
 `tools/schemacheck` 解析两份 DDL 并归一化后比对（随 `mise run test` / `mise run verify` 执行）：
 
 - **表与列**：表名集合、每表列名集合、列顺序不参与比较；比对类型族（`INTEGER`/`INT`/`BIGINT`/`SMALLINT` → integer，`TEXT`/`VARCHAR`/`CLOB` → text，`BLOB`/`BYTEA` → blob）、可空性（`NOT NULL` 必须双方显式一致；主键列必须显式 `NOT NULL`）、默认值（有无与归一化表达式）与列级/表级 `CHECK` 表达式。
-- **键与约束**：主键列及顺序、唯一约束集合（列级与表级统一）、外键（本地列、引用表/列、`ON DELETE`/`ON UPDATE` 动作，缺省归一化为 `no action`）必须一致。
+- **键与约束**：主键列及顺序、唯一约束集合（列级与表级统一）、外键（本地列、引用表/列、`ON DELETE`/`ON UPDATE` 动作，缺省归一化为 `no action`）必须一致；校验工具同时检查外键与唯一约束引用的表/列必须存在，并拒绝 `code_verifier` 等禁止的明文秘密列（必须使用 `*_encrypted` 信封列）。
 - **索引**：索引名、所属表、`UNIQUE`、列顺序与部分索引 `WHERE` 归一化后必须一致。
-- **自增与宽整数**：SQLite `INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT` 与 PostgreSQL `BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` 归一化为同一自增属性；`event_outbox.seq` 必须为自增主键。PostgreSQL 中所有时间/序号/大数值列（`*_at`、`seq`、`*_seq`、`term`、`cpu_millis`、`memory_bytes`、`*_bytes`、`row_count`）必须使用 `BIGINT`；SQLite 仅允许 `INTEGER`/`TEXT`。
-- **单初始 schema 约束**：DDL 只允许 `CREATE TABLE`/`CREATE INDEX`（SQLite 另允许 `PRAGMA`）；出现 `ALTER`、`DROP`、`INSERT` 等迁移/种数据语句时校验失败。必需表/列契约（下游 #40/#41/#44 依赖的 `replicas`、`leader_leases`、`event_outbox`、`event_outbox_state`、`agent_ownership`、`tasks`、`audit_*`、投递表、配额表、身份表等）由 `tools/schemacheck` 检查。
-- **运行期一致性**：形状解析仅是纯 Go 静态校验；#40 必须补充实际执行测试——SQLite 测试使用**临时文件数据库，禁止 `:memory:`**（WAL/共享内存/锁语义与文件库一致），PostgreSQL 测试使用 CI/nightly 提供的 `CONTAINIX_TEST_POSTGRES_DSN`；#40 另实现结构指纹校验。当前阶段测试状态：形状测试通过；驱动/DDL 执行/临时文件库集成测试尚未实现（#40 承接）。手动本地验证仅用于开发确认，记录在 PR 中。
+- **自增与宽整数**：SQLite `INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT` 与 PostgreSQL `BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` 归一化为同一自增属性；`event_outbox.seq` 必须为非空自增主键。PostgreSQL 中所有时间/序号/大数值列（`*_at`、`seq`、`*_seq`、`*_bytes`、`term`、`cpu_millis`、`row_count` 等）必须使用 `BIGINT`；SQLite 仅允许 `INTEGER`/`TEXT`。
+- **单初始 schema 约束**：DDL 只允许 `CREATE TABLE`/`CREATE INDEX`；`PRAGMA` 仅 SQLite 允许（PostgreSQL DDL 出现 `PRAGMA` 校验失败）；出现 `ALTER`、`DROP`、`INSERT` 等迁移/种数据语句时校验失败。必需表/列契约（下游 #40/#41/#44 依赖的 `replicas`、`leader_leases`、`event_outbox`、`event_outbox_state`、`agent_ownership`、`tasks`、`audit_*`、投递表、配额表、身份表等）由 `tools/schemacheck` 检查。
+- **运行期一致性（#40 显式阻塞项）**：形状解析仅是纯 Go 静态校验；#40 必须补充实际执行测试——SQLite 测试使用**临时文件数据库，禁止 `:memory:`**（WAL/共享内存/锁语义与文件库一致）实际执行两份 DDL/初始化，PostgreSQL 测试使用 CI/nightly 提供的 `CONTAINIX_TEST_POSTGRES_DSN` 实际执行两份 DDL/初始化，并覆盖第 6 节“服务层跨表约束与显式测试项”（跨表环境一致性、身份源删除与最后 owner）；#40 另实现结构指纹校验。**上述实际执行 DDL 测试为 #40 的显式阻塞项，未通过不得视为 Store 初始化完成。** 当前阶段测试状态：静态形状测试通过；驱动/DDL 执行/临时文件库集成测试尚未实现（#40 承接）。手动本地验证仅用于开发确认，记录在 PR 中。
 
 ### 7.2 v1.0.0 迁移门禁
 

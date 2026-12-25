@@ -17,6 +17,7 @@ type Schema struct {
 	TableOrder []string
 	Indexes    map[string]*Index
 	IndexOrder []string
+	Pragmas    []string
 }
 
 // Table 是归一化后的表定义。
@@ -26,8 +27,22 @@ type Table struct {
 	ColumnOrder []string
 	PrimaryKey  []string
 	Uniques     []string
-	ForeignKeys []string
+	ForeignKeys []ForeignKey
 	Checks      []string
+}
+
+// ForeignKey 是归一化后的外键定义。
+type ForeignKey struct {
+	Columns    []string
+	RefTable   string
+	RefColumns []string
+	OnDelete   string
+	OnUpdate   string
+}
+
+func (fk ForeignKey) key() string {
+	return fmt.Sprintf("%s->%s(%s) on delete %s on update %s",
+		strings.Join(fk.Columns, ","), fk.RefTable, strings.Join(fk.RefColumns, ","), fk.OnDelete, fk.OnUpdate)
 }
 
 // Column 是归一化后的列定义。
@@ -114,7 +129,7 @@ var requiredColumns = map[string][]string{
 	"identity_group_team_mappings":  {"group_id", "team_id"},
 	"identity_group_members":        {"group_id", "member_external_id"},
 	"scim_tokens":                   {"id", "provider_id", "token_hash", "revoked_at"},
-	"oidc_auth_states":              {"id", "provider_id", "state_hash", "nonce", "code_verifier", "redirect_uri", "expires_at", "consumed_at"},
+	"oidc_auth_states":              {"id", "provider_id", "state_hash", "nonce", "code_verifier_encrypted", "redirect_uri", "expires_at", "consumed_at"},
 	"saml_auth_requests":            {"id", "provider_id", "relay_state_hash", "request_id", "expires_at", "consumed_at"},
 	"saml_assertion_replays":        {"id", "provider_id", "assertion_id", "not_on_or_after"},
 	"sso_exchange_codes":            {"id", "provider_id", "user_id", "code_hash", "expires_at", "consumed_at"},
@@ -193,7 +208,7 @@ func parseSQL(sql string) (*Schema, error) {
 		case upper == "":
 			continue
 		case strings.HasPrefix(upper, "PRAGMA "):
-			continue
+			schema.Pragmas = append(schema.Pragmas, normalized)
 		case strings.HasPrefix(upper, "CREATE TABLE "):
 			table, err := parseCreateTable(statement)
 			if err != nil {
@@ -462,62 +477,74 @@ func parseColumnConstraints(table *Table, column *Column, rest string) error {
 	}
 }
 
-func parseColumnReference(columnName, s string) (string, int, error) {
+func parseColumnReference(columnName, s string) (ForeignKey, int, error) {
 	upper := strings.ToUpper(s)
 	prefix := "REFERENCES"
 	if !hasWordPrefix(upper, prefix) {
-		return "", 0, errors.New("缺少 REFERENCES")
+		return ForeignKey{}, 0, errors.New("缺少 REFERENCES")
 	}
 	pos := len(prefix)
 	pos += leadingSpaceLen(s[pos:])
 	rest := s[pos:]
 	match := regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)`).FindStringSubmatch(rest)
 	if match == nil {
-		return "", 0, fmt.Errorf("无法解析 REFERENCES: %s", truncate(s, 80))
+		return ForeignKey{}, 0, fmt.Errorf("无法解析 REFERENCES: %s", truncate(s, 80))
 	}
 	refCols, err := parseColumnList("(" + match[2] + ")")
 	if err != nil {
-		return "", 0, err
+		return ForeignKey{}, 0, err
 	}
 	pos += len(match[0])
 	remaining := rest[len(match[0]):]
 	onDelete, onUpdate, actionConsumed, err := parseReferenceActions(remaining)
 	if err != nil {
-		return "", 0, err
+		return ForeignKey{}, 0, err
 	}
 	pos += actionConsumed
-	fk := fmt.Sprintf("%s->%s(%s) on delete %s on update %s", columnName, match[1], strings.Join(refCols, ","), onDelete, onUpdate)
+	fk := ForeignKey{
+		Columns:    []string{columnName},
+		RefTable:   match[1],
+		RefColumns: refCols,
+		OnDelete:   onDelete,
+		OnUpdate:   onUpdate,
+	}
 	return fk, pos, nil
 }
 
-func parseForeignKey(normalized string) (string, error) {
+func parseForeignKey(normalized string) (ForeignKey, error) {
 	rest := strings.TrimSpace(afterKeyword(normalized, "FOREIGN KEY"))
 	cols, remaining, err := readParenIdentifiers(rest)
 	if err != nil {
-		return "", err
+		return ForeignKey{}, err
 	}
 	remaining = strings.TrimSpace(remaining)
 	if !hasWordPrefix(strings.ToUpper(remaining), "REFERENCES") {
-		return "", fmt.Errorf("无法解析 FOREIGN KEY: %s", normalized)
+		return ForeignKey{}, fmt.Errorf("无法解析 FOREIGN KEY: %s", normalized)
 	}
 	remaining = strings.TrimSpace(afterKeyword(remaining, "REFERENCES"))
 	match := regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)`).FindStringSubmatch(remaining)
 	if match == nil {
-		return "", fmt.Errorf("无法解析 FOREIGN KEY REFERENCES: %s", normalized)
+		return ForeignKey{}, fmt.Errorf("无法解析 FOREIGN KEY REFERENCES: %s", normalized)
 	}
 	refCols, err := parseColumnList("(" + match[2] + ")")
 	if err != nil {
-		return "", err
+		return ForeignKey{}, err
 	}
 	remaining = remaining[len(match[0]):]
 	onDelete, onUpdate, actionConsumed, err := parseReferenceActions(remaining)
 	if err != nil {
-		return "", err
+		return ForeignKey{}, err
 	}
 	if strings.TrimSpace(remaining[actionConsumed:]) != "" {
-		return "", fmt.Errorf("FOREIGN KEY 存在未解析尾部: %s", normalized)
+		return ForeignKey{}, fmt.Errorf("FOREIGN KEY 存在未解析尾部: %s", normalized)
 	}
-	return fmt.Sprintf("%s->%s(%s) on delete %s on update %s", strings.Join(cols, ","), match[1], strings.Join(refCols, ","), onDelete, onUpdate), nil
+	return ForeignKey{
+		Columns:    cols,
+		RefTable:   match[1],
+		RefColumns: refCols,
+		OnDelete:   onDelete,
+		OnUpdate:   onUpdate,
+	}, nil
 }
 
 func parseReferenceActions(rest string) (onDelete, onUpdate string, consumed int, err error) {
@@ -856,8 +883,10 @@ func compareTables(sqliteTable, pgTable *Table) []string {
 	if strings.Join(sortedCopy(sqliteTable.Uniques), "|") != strings.Join(sortedCopy(pgTable.Uniques), "|") {
 		problems = append(problems, fmt.Sprintf("表 %s 唯一约束不一致: SQLite=%v PostgreSQL=%v", name, sqliteTable.Uniques, pgTable.Uniques))
 	}
-	if strings.Join(sortedCopy(sqliteTable.ForeignKeys), "|") != strings.Join(sortedCopy(pgTable.ForeignKeys), "|") {
-		problems = append(problems, fmt.Sprintf("表 %s 外键不一致: SQLite=%v PostgreSQL=%v", name, sqliteTable.ForeignKeys, pgTable.ForeignKeys))
+	sqliteFKs := foreignKeyKeys(sqliteTable.ForeignKeys)
+	pgFKs := foreignKeyKeys(pgTable.ForeignKeys)
+	if strings.Join(sqliteFKs, "|") != strings.Join(pgFKs, "|") {
+		problems = append(problems, fmt.Sprintf("表 %s 外键不一致: SQLite=%v PostgreSQL=%v", name, sqliteFKs, pgFKs))
 	}
 	if strings.Join(sortedCopy(sqliteTable.Checks), "|") != strings.Join(sortedCopy(pgTable.Checks), "|") {
 		problems = append(problems, fmt.Sprintf("表 %s 表级 CHECK 约束不一致", name))
@@ -867,6 +896,11 @@ func compareTables(sqliteTable, pgTable *Table) []string {
 
 func validateSchema(schema *Schema, dialect string) []string {
 	var problems []string
+	if dialect == "postgres" && len(schema.Pragmas) > 0 {
+		for _, pragma := range schema.Pragmas {
+			problems = append(problems, fmt.Sprintf("postgres: 不允许 PRAGMA 语句（仅 SQLite 允许）: %s", pragma))
+		}
+	}
 	for _, tableName := range sortedTableKeys(schema.Tables) {
 		table := schema.Tables[tableName]
 		if len(table.PrimaryKey) == 0 {
@@ -884,6 +918,9 @@ func validateSchema(schema *Schema, dialect string) []string {
 		}
 		for _, columnName := range sortedColumnKeys(table.Columns) {
 			column := table.Columns[columnName]
+			if forbiddenPlaintextColumn(columnName) {
+				problems = append(problems, fmt.Sprintf("%s: 表 %s 禁止明文秘密列 %s（应使用加密信封列 *_encrypted）", dialect, tableName, columnName))
+			}
 			switch dialect {
 			case "sqlite":
 				if column.RawType != "INTEGER" && column.RawType != "TEXT" {
@@ -907,10 +944,38 @@ func validateSchema(schema *Schema, dialect string) []string {
 				}
 			}
 		}
+		for _, unique := range table.Uniques {
+			for _, columnName := range strings.Split(unique, ",") {
+				columnName = strings.TrimSpace(columnName)
+				if _, exists := table.Columns[columnName]; !exists {
+					problems = append(problems, fmt.Sprintf("%s: 表 %s 唯一约束引用不存在的列 %s", dialect, tableName, columnName))
+				}
+			}
+		}
+		for _, fk := range table.ForeignKeys {
+			for _, localColumn := range fk.Columns {
+				if _, exists := table.Columns[localColumn]; !exists {
+					problems = append(problems, fmt.Sprintf("%s: 表 %s 外键引用不存在的本地列 %s", dialect, tableName, localColumn))
+				}
+			}
+			refTable, exists := schema.Tables[fk.RefTable]
+			if !exists {
+				problems = append(problems, fmt.Sprintf("%s: 表 %s 外键引用不存在的表 %s", dialect, tableName, fk.RefTable))
+				continue
+			}
+			if len(fk.Columns) != len(fk.RefColumns) {
+				problems = append(problems, fmt.Sprintf("%s: 表 %s 外键列数不匹配 %s -> %s", dialect, tableName, strings.Join(fk.Columns, ","), fk.RefTable))
+			}
+			for _, refColumn := range fk.RefColumns {
+				if _, exists := refTable.Columns[refColumn]; !exists {
+					problems = append(problems, fmt.Sprintf("%s: 表 %s 外键引用表 %s 中不存在的列 %s", dialect, tableName, fk.RefTable, refColumn))
+				}
+			}
+		}
 		if tableName == "event_outbox" {
 			seq, exists := table.Columns["seq"]
-			if !exists || !seq.Auto {
-				problems = append(problems, fmt.Sprintf("%s: event_outbox.seq 必须是自增主键", dialect))
+			if !exists || !seq.Auto || !seq.NotNull || strings.Join(table.PrimaryKey, ",") != "seq" {
+				problems = append(problems, fmt.Sprintf("%s: event_outbox.seq 必须是非空自增主键", dialect))
 			}
 		}
 	}
@@ -944,13 +1009,21 @@ func validateSchema(schema *Schema, dialect string) []string {
 	return problems
 }
 
+func forbiddenPlaintextColumn(name string) bool {
+	switch name {
+	case "code_verifier", "client_secret", "password", "private_key":
+		return true
+	default:
+		return false
+	}
+}
+
 func isWideIntegerColumn(name string) bool {
-	if strings.HasSuffix(name, "_at") {
+	if strings.HasSuffix(name, "_at") || strings.HasSuffix(name, "_seq") || strings.HasSuffix(name, "_bytes") {
 		return true
 	}
 	switch name {
-	case "seq", "term", "last_seq", "pruned_through_seq", "chain_seq", "from_seq", "to_seq",
-		"cpu_millis", "memory_bytes", "artifact_size_bytes", "row_count":
+	case "seq", "term", "cpu_millis", "row_count":
 		return true
 	default:
 		return false
@@ -1003,6 +1076,15 @@ func normalizeSpace(s string) string {
 
 func normalizeExpr(s string) string {
 	return normalizeSpace(strings.TrimSpace(s))
+}
+
+func foreignKeyKeys(fks []ForeignKey) []string {
+	keys := make([]string, 0, len(fks))
+	for _, fk := range fks {
+		keys = append(keys, fk.key())
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sortedCopy(values []string) []string {
