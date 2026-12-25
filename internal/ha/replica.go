@@ -189,6 +189,25 @@ func (r *ReplicaRegistry) Get(ctx context.Context, id string) (Replica, error) {
 	return scanReplica(row)
 }
 
+// Rejoin 将已被失联回收为 left 的本副本重新激活为 active（清除 draining_at/left_at
+// 并刷新心跳），供心跳循环在 ErrReplicaGone 时自愈；行不存在或非 left 返回 ErrReplicaGone。
+func (r *ReplicaRegistry) Rejoin(ctx context.Context, id string) (Replica, error) {
+	nowMs, err := r.now(ctx, r.db)
+	if err != nil {
+		return Replica{}, err
+	}
+	row := r.db.QueryRow(ctx, `UPDATE replicas
+		SET state = ?, draining_at = NULL, left_at = NULL, heartbeat_at = ?, updated_at = ?
+		WHERE id = ? AND state = ?
+		RETURNING id, role, internal_url, state, started_at, heartbeat_at, draining_at, left_at, created_at, updated_at`,
+		ReplicaActive, nowMs, nowMs, id, ReplicaLeft)
+	rep, err := scanReplica(row)
+	if errors.Is(err, store.ErrNoRows) {
+		return Replica{}, ErrReplicaGone
+	}
+	return rep, err
+}
+
 // IsAlive 报告副本是否处于 active 且心跳未超过失联阈值。
 func (r *ReplicaRegistry) IsAlive(ctx context.Context, id string) (bool, error) {
 	nowMs, err := r.now(ctx, r.db)
@@ -248,8 +267,9 @@ func (r *ReplicaRegistry) ReapStale(ctx context.Context) (int64, error) {
 	return res.RowsAffected()
 }
 
-// RunReplicaHeartbeat 周期刷新副本心跳，直到 ctx 取消；错误通过 onError 报告并继续。
-// interval<=0 时使用 ReplicaHeartbeatInterval（5s）。
+// RunReplicaHeartbeat 周期刷新副本心跳，直到 ctx 取消；心跳遇 ErrReplicaGone
+// （例如长暂停期间被 leader 回收为 left）时尝试 Rejoin 自愈，失败或其他错误通过
+// onError 报告并继续。interval<=0 时使用 ReplicaHeartbeatInterval（5s）。
 func (r *ReplicaRegistry) RunReplicaHeartbeat(ctx context.Context, id string, interval time.Duration, onError func(error)) {
 	if interval <= 0 {
 		interval = ReplicaHeartbeatInterval
@@ -261,8 +281,15 @@ func (r *ReplicaRegistry) RunReplicaHeartbeat(ctx context.Context, id string, in
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := r.Heartbeat(ctx, id); err != nil && ctx.Err() == nil && onError != nil {
-				onError(err)
+			if _, err := r.Heartbeat(ctx, id); err != nil && ctx.Err() == nil {
+				if errors.Is(err, ErrReplicaGone) {
+					if _, rejoinErr := r.Rejoin(ctx, id); rejoinErr == nil {
+						continue
+					}
+				}
+				if onError != nil {
+					onError(err)
+				}
 			}
 		}
 	}

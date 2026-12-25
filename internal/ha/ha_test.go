@@ -357,6 +357,200 @@ func TestLeaderManagerPostgresElectionFenceAndTakeover(t *testing.T) {
 	cancelC()
 }
 
+func TestLeaderManagerBlockingJobImmediateFence(t *testing.T) {
+	db := testdb.Postgres(t)
+	st := db.Open(t)
+	ctx := context.Background()
+	baseline := metrics.NewBaseline("test", "all", "go")
+	mgr, err := NewLeaderManager(st,
+		WithLeaderHolderID(mustUUID(t)),
+		WithLeaderRole(config.RoleWorker),
+		WithLeaderTTL(300*time.Millisecond),
+		WithLeaderRenewInterval(30*time.Millisecond),
+		WithLeaderAcquireInterval(20*time.Millisecond),
+		WithLeaderJobStopTimeout(5*time.Second),
+		WithLeaderLogger(discardLogger()),
+		WithLeaderMetrics(baseline),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	if err := mgr.RegisterJob(Job{
+		Name: "blocking", Interval: 10 * time.Millisecond,
+		Run: func(ctx context.Context, lease Lease) error {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			// 故意忽略 ctx 取消直到 release，模拟阻塞退出（旧实现 waitJobs 会阻塞 deactivate 5s）。
+			<-release
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool { _, ok := mgr.Status(); return ok })
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking job did not start")
+	}
+	if got := baseline.LeaderLeaseHeld.Value("maintenance"); got != 1 {
+		t.Fatalf("held metric=%v, want 1", got)
+	}
+	if _, err := st.Exec(ctx, `UPDATE leader_leases SET holder_id = ?, term = term + 1 WHERE name = ?`, "usurper", DefaultLeaseName); err != nil {
+		t.Fatalf("sabotage lease: %v", err)
+	}
+	start := time.Now()
+	waitFor(t, time.Second, func() bool {
+		_, leading := mgr.Status()
+		return !leading &&
+			baseline.LeaderLeaseHeld.Value("maintenance") == 0 &&
+			baseline.LeaderLeaseTerm.Value("maintenance") == 0
+	})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("deactivate took %s; must not wait for blocking job", elapsed)
+	}
+	// 阻塞 job 仍未退出时状态与指标必须已清理。
+	releaseOnce.Do(func() { close(release) })
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := mgr.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestLeaderManagerEligibilityLossImmediateFenceAndRelease(t *testing.T) {
+	db := testdb.Postgres(t)
+	st := db.Open(t)
+	ctx := context.Background()
+	baseline := metrics.NewBaseline("test", "all", "go")
+	var eligible atomic.Bool
+	eligible.Store(true)
+	mgr, err := NewLeaderManager(st,
+		WithLeaderHolderID(mustUUID(t)),
+		WithLeaderRole(config.RoleWorker),
+		WithLeaderTTL(300*time.Millisecond),
+		WithLeaderRenewInterval(30*time.Millisecond),
+		WithLeaderAcquireInterval(20*time.Millisecond),
+		WithLeaderJobStopTimeout(5*time.Second),
+		WithLeaderLogger(discardLogger()),
+		WithLeaderMetrics(baseline),
+		WithLeaderEligibility(func(context.Context) (bool, error) { return eligible.Load(), nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	if err := mgr.RegisterJob(Job{
+		Name: "blocking", Interval: 10 * time.Millisecond,
+		Run: func(ctx context.Context, lease Lease) error {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool { _, ok := mgr.Status(); return ok })
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking job did not start")
+	}
+	eligible.Store(false)
+	waitFor(t, time.Second, func() bool {
+		_, leading := mgr.Status()
+		return !leading &&
+			baseline.LeaderLeaseHeld.Value("maintenance") == 0 &&
+			baseline.LeaderLeaseTerm.Value("maintenance") == 0
+	})
+	// 资格失效时立即按条件释放租约，便于其他符合条件的副本接管（不被阻塞 job 拖住）。
+	ls, err := NewLeaseStore(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var takeover Lease
+	waitFor(t, time.Second, func() bool {
+		var acquireErr error
+		takeover, acquireErr = ls.Acquire(ctx, DefaultLeaseName, "takeover", 5*time.Second)
+		return acquireErr == nil
+	})
+	if takeover.Term < 2 {
+		t.Fatalf("takeover term=%d, want >=2", takeover.Term)
+	}
+	if err := ls.Release(ctx, takeover); err != nil {
+		t.Fatal(err)
+	}
+	releaseOnce.Do(func() { close(release) })
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := mgr.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestReplicaHeartbeatRejoinsLeftReplica(t *testing.T) {
+	st := testdb.SQLite(t).Open(t)
+	reg, err := NewReplicaRegistry(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id := core.MustUUIDv7().String()
+	if _, err := reg.Register(ctx, RegisterInput{ID: id, Role: config.RoleWorker}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.MarkLeft(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Rejoin(ctx, "missing-replica"); !errors.Is(err, ErrReplicaGone) {
+		t.Fatalf("Rejoin missing error=%v, want ErrReplicaGone", err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var errCount atomic.Int64
+	go func() {
+		defer close(done)
+		reg.RunReplicaHeartbeat(runCtx, id, 15*time.Millisecond, func(error) { errCount.Add(1) })
+	}()
+	waitFor(t, 2*time.Second, func() bool {
+		rep, err := reg.Get(ctx, id)
+		alive, aliveErr := reg.IsAlive(ctx, id)
+		return err == nil && aliveErr == nil && rep.State == ReplicaActive && rep.LeftAt.IsZero() && rep.DrainingAt.IsZero() && alive
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat loop did not stop")
+	}
+	if errCount.Load() != 0 {
+		t.Fatalf("unexpected heartbeat errors: %d", errCount.Load())
+	}
+	if _, err := reg.Rejoin(ctx, id); !errors.Is(err, ErrReplicaGone) {
+		t.Fatalf("Rejoin active error=%v, want ErrReplicaGone", err)
+	}
+}
+
 func TestLeaderManagerEligibilityAndAPIIneligible(t *testing.T) {
 	db := testdb.Postgres(t)
 	st := db.Open(t)

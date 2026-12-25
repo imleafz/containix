@@ -32,9 +32,6 @@ func TestSanitizeValidatesAndRedacts(t *testing.T) {
 	if strings.Contains(string(out), "bob@example.com") || strings.Contains(string(out), "hunter2") || strings.Contains(string(out), "cnx_") {
 		t.Fatalf("sensitive value leaked: %s", out)
 	}
-	if strings.Contains(string(out), "bob@example.com") {
-		t.Fatalf("email leaked: %s", out)
-	}
 	if parsed["count"] != float64(3) || parsed["ok"] != true {
 		t.Fatalf("non-sensitive values changed: %s", out)
 	}
@@ -43,9 +40,21 @@ func TestSanitizeValidatesAndRedacts(t *testing.T) {
 	if err != nil || string(empty) != "{}" {
 		t.Fatalf("empty payload = %q, %v", empty, err)
 	}
-	exact := `{"a":"` + strings.Repeat("x", DefaultMaxBytes-10) + `"}`
-	if _, err := Sanitize([]byte(exact), DefaultMaxBytes); err != nil && !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("unexpected error: %v", err)
+	const emptyObjectOverhead = len(`{"a":""}`)
+	exact := `{"a":"` + strings.Repeat("x", DefaultMaxBytes-emptyObjectOverhead) + `"}`
+	if len(exact) != DefaultMaxBytes {
+		t.Fatalf("test payload length=%d, want %d", len(exact), DefaultMaxBytes)
+	}
+	outExact, err := Sanitize([]byte(exact), DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("exact-limit payload rejected: %v", err)
+	}
+	if len(outExact) > DefaultMaxBytes {
+		t.Fatalf("exact-limit payload grew to %d bytes", len(outExact))
+	}
+	oversized := `{"a":"` + strings.Repeat("x", DefaultMaxBytes-emptyObjectOverhead+1) + `"}`
+	if _, err := Sanitize([]byte(oversized), DefaultMaxBytes); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("limit+1 error=%v, want ErrTooLarge", err)
 	}
 	for _, raw := range [][]byte{
 		[]byte(`not-json`),

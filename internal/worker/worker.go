@@ -25,6 +25,14 @@ var (
 	errTaskPanic           = errors.New("worker: handler panic")
 )
 
+const (
+	// shutdownCleanupBudget 是 Shutdown ctx 到期时为强制取消/并行回收任务预留的
+	// 总预算上限（从宽限等待中预先扣除，避免超过调用方 SHUTDOWN_TIMEOUT）。
+	shutdownCleanupBudget = time.Second
+	// succeedRetryAttempts 是结果落库瞬时错误的重试次数（持久失败按可重试失败回队）。
+	succeedRetryAttempts = 3
+)
+
 // Handler 处理指定 task_type 的任务；必须幂等或可检查点续作，并尊重 ctx 取消。
 // 返回的 result 会经脱敏/限长后写入 tasks.result。
 type Handler interface {
@@ -282,6 +290,9 @@ func (w *Worker) Start(ctx context.Context) error {
 	claimCtx, cancel := context.WithCancel(ctx)
 	w.claimCancel = cancel
 	w.execCtx, w.execCancel = context.WithCancelCause(context.Background())
+	// Start 传入的 ctx 取消时传播到执行任务（以 shutdown 原因取消并回队/失败）；
+	// 正常排空由 Shutdown 控制，不能因运行时根 ctx 暂未取消而遗漏任务取消。
+	go w.watchStartContext(ctx, w.stoppedCh)
 	_ = w.queue.RefreshMetrics(ctx)
 	for i := 0; i < w.concurrency; i++ {
 		w.claimWG.Add(1)
@@ -291,6 +302,16 @@ func (w *Worker) Start(ctx context.Context) error {
 		}()
 	}
 	return nil
+}
+
+func (w *Worker) watchStartContext(ctx context.Context, stopped <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		if w.execCancel != nil {
+			w.execCancel(errTaskShutdown)
+		}
+	case <-stopped:
+	}
 }
 
 func (w *Worker) claimLoop(ctx context.Context) {
@@ -461,20 +482,51 @@ func (w *Worker) heartbeatLoop(state *taskExec) {
 func (w *Worker) finishSuccess(lease TaskLease, task Task, result json.RawMessage) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := w.queue.Succeed(ctx, lease, result)
-	if errors.Is(err, ErrLeaseLost) {
-		// 处理期间取消请求到达或租约丢失：尝试按取消收敛；若确实失锁则忽略。
-		_ = w.queue.CancelOwned(ctx, lease, "canceled")
-		w.logger.Info("task not marked succeeded (cancel or lease lost)", "event", "worker.task_not_succeeded",
-			"task_id", task.ID, "task_type", task.TaskType, "error_class", "lease_lost")
+	var err error
+	for attempt := 0; attempt < succeedRetryAttempts; attempt++ {
+		attemptCtx, attemptCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err = w.queue.Succeed(attemptCtx, lease, result)
+		attemptCancel()
+		if err == nil {
+			break
+		}
+		if errors.Is(err, ErrLeaseLost) {
+			// 处理期间取消请求到达、取消请求竞争或租约丢失：尝试按取消收敛；若确实失锁则忽略。
+			_ = w.queue.CancelOwned(ctx, lease, "canceled")
+			w.logger.Info("task not marked succeeded (cancel or lease lost)", "event", "worker.task_not_succeeded",
+				"task_id", task.ID, "task_type", task.TaskType, "error_class", "lease_lost")
+			return
+		}
+		if errors.Is(err, payload.ErrTooLarge) || errors.Is(err, payload.ErrInvalidJSON) {
+			// 仅真正的结果负载校验失败属于永久 invalid_result。
+			w.finishFailure(lease, "invalid_result", true)
+			return
+		}
+		if attempt+1 < succeedRetryAttempts {
+			timer := time.NewTimer(time.Duration(attempt+1) * 50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				attempt = succeedRetryAttempts
+			}
+		}
+	}
+	if err == nil {
+		w.logger.Info("task succeeded", "event", "worker.task_succeeded",
+			"task_id", task.ID, "task_type", task.TaskType, "attempt", task.Attempts)
 		return
 	}
-	if err != nil {
-		w.finishFailure(lease, "invalid_result", true)
-		return
-	}
-	w.logger.Info("task succeeded", "event", "worker.task_succeeded",
-		"task_id", task.ID, "task_type", task.TaskType, "attempt", task.Attempts)
+	// 数据库/上下文等瞬时错误不能把已成功且结果合法的任务永久标记为 invalid_result；
+	// 有限重试后仍失败时按可重试失败（permanent=false）回队，由租约围栏与退避兜底。
+	w.logger.Warn("task result not recorded; scheduling retry", "event", "worker.task_result_record_failed",
+		"task_id", task.ID, "task_type", task.TaskType, "error_class", "transient")
+	w.finishFailure(lease, "result_record_failed", false)
 }
 
 func (w *Worker) finishFailure(lease TaskLease, message string, permanent bool) {
@@ -545,9 +597,9 @@ func (w *Worker) finishShutdown(lease TaskLease, task Task) {
 		"task_id", updated.ID, "task_type", updated.TaskType, "state", string(updated.State))
 }
 
-// Shutdown 停止认领新任务并排空在途任务：宽限期内等待任务完成；ctx 到期时取消
-// 执行上下文，未达尝试上限回队（否则 failed/worker_shutdown）并释放租约。
-// 幂等、并发安全。
+// Shutdown 停止认领新任务并排空在途任务：宽限期内等待任务完成；ctx 预算内预留
+// 强制清理窗口，到期取消执行上下文，并并行/受控总预算地对未退出任务按围栏条件回队
+// （未达尝试上限）或 failed（worker_shutdown）并释放租约。幂等、并发安全。
 func (w *Worker) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -593,11 +645,60 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 		close(idle)
 	}()
 
+	// 从调用方 Shutdown 预算中预留强制清理窗口，避免宽限期耗尽后再额外拖延。
+	cleanupBudget := shutdownCleanupBudget
+	graceDeadline := time.Time{}
+	hasGraceDeadline := false
+	if deadline, ok := ctx.Deadline(); ok {
+		total := time.Until(deadline)
+		reserve := total / 3
+		if reserve > cleanupBudget {
+			reserve = cleanupBudget
+		}
+		if reserve < 50*time.Millisecond {
+			reserve = 50 * time.Millisecond
+		}
+		cleanupBudget = reserve
+		graceDeadline = deadline.Add(-reserve)
+		hasGraceDeadline = true
+	}
+
 	forced := false
-	select {
-	case <-idle:
-	case <-ctx.Done():
-		forced = true
+	if hasGraceDeadline {
+		if wait := time.Until(graceDeadline); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-idle:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+				forced = true
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				forced = true
+			}
+		} else {
+			select {
+			case <-idle:
+			default:
+				forced = true
+			}
+		}
+	} else {
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			forced = true
+		}
 	}
 
 	if forced {
@@ -605,32 +706,68 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 		if w.execCancel != nil {
 			w.execCancel(errTaskShutdown)
 		}
-		// 给协作取消的处理器短暂收敛时间，使其通过正常路径回队/取消。
-		shortCtx, shortCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cleanupBudget)
+		defer cleanupCancel()
+		// 一半预算等待协作取消的处理器走正常终态收敛；剩余预算并行回收仍未退出的任务。
+		coopBudget := cleanupBudget / 2
+		if coopBudget < 10*time.Millisecond {
+			coopBudget = cleanupBudget
+		}
+		coopTimer := time.NewTimer(coopBudget)
+		cooperativeDone := false
 		select {
 		case <-idle:
-		case <-shortCtx.Done():
-		}
-		shortCancel()
-		// 仍未退出的任务按围栏条件直接释放租约并回队/失败。
-		w.inflightMu.Lock()
-		remaining := make([]*taskExec, 0, len(w.inflight))
-		for state := range w.inflight {
-			remaining = append(remaining, state)
-		}
-		w.inflightMu.Unlock()
-		for _, state := range remaining {
-			bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if _, err := w.queue.RequeueOnShutdown(bg, state.lease, "worker_shutdown"); err != nil && !errors.Is(err, ErrLeaseLost) {
-				w.logger.Warn("forced task requeue failed", "event", "worker.task_requeue_failed",
-					"task_id", state.lease.TaskID, "error_class", "requeue_failed")
+			cooperativeDone = true
+			if !coopTimer.Stop() {
+				select {
+				case <-coopTimer.C:
+				default:
+				}
 			}
-			cancel()
+		case <-cleanupCtx.Done():
+			if !coopTimer.Stop() {
+				select {
+				case <-coopTimer.C:
+				default:
+				}
+			}
+		case <-coopTimer.C:
+		}
+		if !cooperativeDone {
+			w.inflightMu.Lock()
+			remaining := make([]*taskExec, 0, len(w.inflight))
+			for state := range w.inflight {
+				remaining = append(remaining, state)
+			}
+			w.inflightMu.Unlock()
+			var requeueWG sync.WaitGroup
+			for _, state := range remaining {
+				state := state
+				requeueWG.Add(1)
+				go func() {
+					defer requeueWG.Done()
+					if _, err := w.queue.RequeueOnShutdown(cleanupCtx, state.lease, "worker_shutdown"); err != nil && !errors.Is(err, ErrLeaseLost) &&
+						!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+						w.logger.Warn("forced task requeue failed", "event", "worker.task_requeue_failed",
+							"task_id", state.lease.TaskID, "error_class", "requeue_failed")
+					}
+				}()
+			}
+			done := make(chan struct{})
+			go func() {
+				requeueWG.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-cleanupCtx.Done():
+				w.logger.Warn("forced task cleanup budget exhausted", "event", "worker.shutdown_cleanup_incomplete")
+			}
 		}
 	}
 	select {
 	case <-claimDone:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	w.lifecycleMu.Lock()

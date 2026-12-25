@@ -219,7 +219,7 @@ func (q *Queue) EnqueueTx(ctx context.Context, tx store.Tx, in EnqueueInput) (Ta
 		}
 		idempotencyKey = *in.IdempotencyKey
 	}
-	if in.ID != "" && !validLabel(in.ID, 128) {
+	if in.ID != "" && !core.ValidateUUIDv7(in.ID) {
 		return Task{}, ErrInvalidTask
 	}
 	sanitized, err := payload.Sanitize(in.Payload, q.maxPayloadBytes)

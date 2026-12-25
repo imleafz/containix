@@ -511,6 +511,193 @@ func (l *reconnectListener) Calls() int {
 	return l.calls
 }
 
+func TestOutboxRejectsEmptyTopicFilterAndExpiredTimestamp(t *testing.T) {
+	testdb.EachDialect(t, func(t *testing.T, db *testdb.DB) {
+		st := db.Open(t)
+		ob, err := NewOutbox(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		if _, err := ob.Subscribe(ctx, SubscribeOptions{Topics: []string{""}}); !errors.Is(err, ErrInvalidSubscription) {
+			t.Fatalf("empty topic filter error=%v, want ErrInvalidSubscription", err)
+		}
+		if _, err := ob.Subscribe(ctx, SubscribeOptions{Topics: []string{"activity", ""}}); !errors.Is(err, ErrInvalidSubscription) {
+			t.Fatalf("mixed empty topic filter error=%v, want ErrInvalidSubscription", err)
+		}
+		past := core.Millis(time.Now().Add(-time.Hour).UnixMilli())
+		if _, err := ob.Append(ctx, EventInput{
+			Topic: "activity", EventType: "expired", Payload: json.RawMessage(`{}`), ExpiresAt: past,
+		}); !errors.Is(err, ErrInvalidEvent) {
+			t.Fatalf("expired explicit ExpiresAt error=%v, want ErrInvalidEvent", err)
+		}
+		if latest, err := ob.LatestSeq(ctx); err != nil || latest != 0 {
+			t.Fatalf("expired event left row: latest=%d err=%v", latest, err)
+		}
+	})
+}
+
+func TestOutboxSQLiteRawCommitSafetyPoll(t *testing.T) {
+	db := testdb.SQLite(t)
+	st := db.Open(t)
+	ob, err := NewOutbox(st, WithPollInterval(20*time.Millisecond), WithListenerEnabled(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ob.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer ob.Stop()
+	sub, err := ob.Subscribe(ctx, SubscribeOptions{AfterSeq: 0, Buffer: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	// 原始事务提交且未调用 NotifyAfterCommit（模拟绕过 helper）：安全轮询仍应唤醒。
+	tx, err := st.Begin(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := ob.AppendTx(ctx, tx, EventInput{Topic: "activity", EventType: "raw.commit", Payload: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	events := collect(t, sub.Events(), 1, 2*time.Second)
+	if len(events) != 1 || events[0].ID != ev.ID {
+		t.Fatalf("raw commit event not delivered by safety poll: %+v", events)
+	}
+}
+
+type failOnceReadDB struct {
+	store.DB
+	mu     sync.Mutex
+	failed bool
+}
+
+func (d *failOnceReadDB) Query(ctx context.Context, query string, args ...any) (store.Rows, error) {
+	d.mu.Lock()
+	if !d.failed && strings.Contains(query, "FROM event_outbox WHERE seq >") {
+		d.failed = true
+		d.mu.Unlock()
+		return nil, errors.New("transient read failure")
+	}
+	d.mu.Unlock()
+	return d.DB.Query(ctx, query, args...)
+}
+
+func (d *failOnceReadDB) Failed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.failed
+}
+
+func TestOutboxDispatchRetriesTransientReadError(t *testing.T) {
+	db := testdb.SQLite(t)
+	st := db.Open(t)
+	flaky := &failOnceReadDB{DB: st}
+	ob, err := NewOutbox(flaky, WithPollInterval(time.Hour),
+		WithDispatchRetryDelay(10*time.Millisecond), WithListenerEnabled(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ob.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer ob.Stop()
+	sub, err := ob.Subscribe(ctx, SubscribeOptions{AfterSeq: 0, Buffer: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	ev, err := ob.Append(ctx, EventInput{Topic: "activity", EventType: "retry.read", Payload: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := collect(t, sub.Events(), 1, 2*time.Second)
+	if !flaky.Failed() {
+		t.Fatal("transient read failure was not injected")
+	}
+	if len(events) != 1 || events[0].ID != ev.ID {
+		t.Fatalf("event not delivered after retry: %+v", events)
+	}
+}
+
+func TestOutboxPGAdvisoryLockCommitOrdering(t *testing.T) {
+	db := testdb.Postgres(t)
+	st := db.Open(t)
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	ob, err := NewOutbox(st, WithPollInterval(20*time.Millisecond), WithListenerEnabled(false), WithClock(fixedClock(&now)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ob.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer ob.Stop()
+	sub, err := ob.Subscribe(ctx, SubscribeOptions{AfterSeq: 0, Buffer: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	// 低 seq 事务先插入并持有事务级 advisory lock，但延迟提交。
+	txLow, err := ob.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowEv, err := txLow.Insert(ctx, EventInput{Topic: "activity", EventType: "low", Payload: json.RawMessage(`{"order":"low"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	highStarted := make(chan struct{})
+	highDone := make(chan struct{})
+	var highEv Event
+	var highErr error
+	go func() {
+		close(highStarted)
+		highEv, highErr = ob.Append(ctx, EventInput{Topic: "activity", EventType: "high", Payload: json.RawMessage(`{"order":"high"}`)})
+		close(highDone)
+	}()
+	<-highStarted
+	select {
+	case <-highDone:
+		t.Fatalf("high-seq append was not blocked by outbox advisory lock: ev=%+v err=%v", highEv, highErr)
+	case <-time.After(200 * time.Millisecond):
+	}
+	select {
+	case ev := <-sub.Events():
+		t.Fatalf("event delivered before low-seq commit: %+v", ev)
+	default:
+	}
+	if err := txLow.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-highDone:
+		if highErr != nil {
+			t.Fatalf("high append: %v", highErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("high append did not proceed after low commit")
+	}
+	if highEv.Seq <= lowEv.Seq {
+		t.Fatalf("seq order violated: low=%d high=%d", lowEv.Seq, highEv.Seq)
+	}
+	events := collect(t, sub.Events(), 2, 3*time.Second)
+	if len(events) != 2 || events[0].ID != lowEv.ID || events[1].ID != highEv.ID {
+		t.Fatalf("subscriber order/skip mismatch: %+v", events)
+	}
+}
+
 func TestOutboxDefaultDatabaseTimeInsertAndPrune(t *testing.T) {
 	testdb.EachDialect(t, func(t *testing.T, db *testdb.DB) {
 		st := db.Open(t)

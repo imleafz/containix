@@ -136,7 +136,16 @@ func TestQueueEnqueuePayloadIdempotencyAndMetrics(t *testing.T) {
 		if got := baseline.Tasks.Value(string(TaskRunning)); got != 0 {
 			t.Fatalf("running metric=%v, want 0", got)
 		}
-		// 负载/类型校验失败不入队。
+		// 显式任务 ID 必须为合法 UUIDv7（与 outbox 一致）。
+		explicitID := core.MustUUIDv7().String()
+		explicitTask, err := q.Enqueue(ctx, EnqueueInput{ID: explicitID, TaskType: "work"})
+		if err != nil || explicitTask.ID != explicitID {
+			t.Fatalf("explicit UUIDv7 task id: %+v err=%v", explicitTask, err)
+		}
+		if got := baseline.Tasks.Value(string(TaskQueued)); got != 4 {
+			t.Fatalf("queued metric after explicit id=%v, want 4", got)
+		}
+		// 负载/类型/ID 校验失败不入队。
 		for _, bad := range []EnqueueInput{
 			{TaskType: ""},
 			{TaskType: "bad type"},
@@ -144,6 +153,7 @@ func TestQueueEnqueuePayloadIdempotencyAndMetrics(t *testing.T) {
 			{TaskType: "work", Payload: json.RawMessage(`{"x":"` + strings.Repeat("a", DefaultMaxBytesForTest+10) + `"}`)},
 			{TaskType: "work", MaxAttempts: -1},
 			{TaskType: "work", IdempotencyKey: strPtr("")},
+			{ID: "not-a-uuid", TaskType: "work"},
 		} {
 			if _, err := q.Enqueue(ctx, bad); err == nil {
 				t.Fatalf("invalid enqueue accepted: %+v", bad)
@@ -906,16 +916,146 @@ func (s *syncBuffer) String() string {
 }
 
 func TestWorkerCancelRunningAndLeaseLossFence(t *testing.T) {
-	t.Run("cancel running", func(t *testing.T) {
-		q := newTestQueue(t, testdb.SQLite(t), WithLeaseDuration(2*time.Second))
+	testdb.EachDialect(t, func(t *testing.T, db *testdb.DB) {
+		t.Run("cancel running", func(t *testing.T) {
+			q := newTestQueue(t, db, WithLeaseDuration(2*time.Second))
+			w := newTestWorker(t, q, WithConcurrency(1))
+			started := make(chan struct{})
+			ctxDone := make(chan struct{})
+			if err := w.RegisterFunc("wait", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+				close(started)
+				<-ctx.Done()
+				close(ctxDone)
+				return nil, ctx.Err()
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := w.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			task, _ := q.Enqueue(ctx, EnqueueInput{TaskType: "wait"})
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler not started")
+			}
+			if _, err := q.Cancel(ctx, task.ID, "user requested"); err != nil {
+				t.Fatalf("Cancel: %v", err)
+			}
+			select {
+			case <-ctxDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler context not canceled after cancel request")
+			}
+			waitFor(t, 3*time.Second, func() bool {
+				got, err := q.Get(ctx, task.ID)
+				return err == nil && got.State == TaskCanceled
+			})
+			got, _ := q.Get(ctx, task.ID)
+			if got.CancelReason == nil || *got.CancelReason != "user requested" || got.Result != nil || got.LeaseOwner != nil || got.FinishedAt.IsZero() {
+				t.Fatalf("canceled task=%+v", got)
+			}
+			stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if err := w.Shutdown(stopCtx); err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		t.Run("lease lost self-fence", func(t *testing.T) {
+			q := newTestQueue(t, db, WithLeaseDuration(5*time.Second))
+			w := newTestWorker(t, q, WithConcurrency(1))
+			started := make(chan struct{})
+			handlerDone := make(chan struct{})
+			if err := w.RegisterFunc("wait", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+				close(started)
+				<-ctx.Done()
+				close(handlerDone)
+				return json.RawMessage(`{"should":"not-write"}`), nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := w.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			task, _ := q.Enqueue(ctx, EnqueueInput{TaskType: "wait"})
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler not started")
+			}
+			// 模拟租约被他人接管/围栏变化：下一次心跳 RenewLease 影响 0 行并取消任务 ctx。
+			if _, err := q.DB().Exec(ctx, `UPDATE tasks SET lease_id = ? WHERE id = ?`, "stolen-lease", task.ID); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-handlerDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler ctx not canceled on lease loss")
+			}
+			time.Sleep(50 * time.Millisecond)
+			got, err := q.Get(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != TaskRunning || got.Result != nil || got.LeaseID == nil || *got.LeaseID != "stolen-lease" {
+				t.Fatalf("old worker wrote state after lease loss: %+v", got)
+			}
+			stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if err := w.Shutdown(stopCtx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+type flakyExecDB struct {
+	store.DB
+	mu        sync.Mutex
+	remaining int
+	match     func(string) bool
+	failures  int
+}
+
+func (d *flakyExecDB) Exec(ctx context.Context, query string, args ...any) (store.Result, error) {
+	if d.match != nil && d.match(query) {
+		d.mu.Lock()
+		if d.remaining > 0 {
+			d.remaining--
+			d.failures++
+			d.mu.Unlock()
+			return nil, errors.New("connection reset by peer")
+		}
+		d.mu.Unlock()
+	}
+	return d.DB.Exec(ctx, query, args...)
+}
+
+func (d *flakyExecDB) failureCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.failures
+}
+
+func TestWorkerTransientResultSaveErrorDoesNotPermanentlyFail(t *testing.T) {
+	matchSucceed := func(query string) bool {
+		return strings.Contains(query, "last_error = NULL") && strings.Contains(query, "result = ?")
+	}
+	t.Run("single transient error retried to success", func(t *testing.T) {
+		st := testdb.SQLite(t).Open(t)
+		flaky := &flakyExecDB{DB: st, remaining: 1, match: matchSucceed}
+		q, err := NewQueue(flaky, WithLeaseDuration(2*time.Second), WithQueueLogger(discardLogger()))
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := newTestWorker(t, q, WithConcurrency(1))
-		started := make(chan struct{})
-		ctxDone := make(chan struct{})
-		if err := w.RegisterFunc("wait", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
-			close(started)
-			<-ctx.Done()
-			close(ctxDone)
-			return nil, ctx.Err()
+		var runs atomic.Int64
+		if err := w.RegisterFunc("ok", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+			runs.Add(1)
+			return json.RawMessage(`{"ok":true}`), nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -923,27 +1063,17 @@ func TestWorkerCancelRunningAndLeaseLossFence(t *testing.T) {
 		if err := w.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
-		task, _ := q.Enqueue(ctx, EnqueueInput{TaskType: "wait"})
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("handler not started")
-		}
-		if _, err := q.Cancel(ctx, task.ID, "user requested"); err != nil {
-			t.Fatalf("Cancel: %v", err)
-		}
-		select {
-		case <-ctxDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("handler context not canceled after cancel request")
+		task, err := q.Enqueue(ctx, EnqueueInput{TaskType: "ok"})
+		if err != nil {
+			t.Fatal(err)
 		}
 		waitFor(t, 3*time.Second, func() bool {
 			got, err := q.Get(ctx, task.ID)
-			return err == nil && got.State == TaskCanceled
+			return err == nil && got.State == TaskSucceeded
 		})
 		got, _ := q.Get(ctx, task.ID)
-		if got.CancelReason == nil || *got.CancelReason != "user requested" || got.Result != nil || got.LeaseOwner != nil || got.FinishedAt.IsZero() {
-			t.Fatalf("canceled task=%+v", got)
+		if got.Attempts != 1 || runs.Load() != 1 || strings.Contains(string(got.Result), "ok") == false || flaky.failureCount() != 1 {
+			t.Fatalf("task=%+v runs=%d failures=%d", got, runs.Load(), flaky.failureCount())
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -952,16 +1082,19 @@ func TestWorkerCancelRunningAndLeaseLossFence(t *testing.T) {
 		}
 	})
 
-	t.Run("lease lost self-fence", func(t *testing.T) {
-		q := newTestQueue(t, testdb.SQLite(t), WithLeaseDuration(5*time.Second))
+	t.Run("exhausted retries requeue instead of permanent invalid_result", func(t *testing.T) {
+		st := testdb.SQLite(t).Open(t)
+		flaky := &flakyExecDB{DB: st, remaining: 3, match: matchSucceed}
+		q, err := NewQueue(flaky, WithLeaseDuration(2*time.Second),
+			WithBackoff(10*time.Millisecond, 50*time.Millisecond, 0), WithQueueLogger(discardLogger()))
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := newTestWorker(t, q, WithConcurrency(1))
-		started := make(chan struct{})
-		handlerDone := make(chan struct{})
-		if err := w.RegisterFunc("wait", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
-			close(started)
-			<-ctx.Done()
-			close(handlerDone)
-			return json.RawMessage(`{"should":"not-write"}`), nil
+		var runs atomic.Int64
+		if err := w.RegisterFunc("ok", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+			runs.Add(1)
+			return json.RawMessage(`{"ok":true}`), nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -969,28 +1102,17 @@ func TestWorkerCancelRunningAndLeaseLossFence(t *testing.T) {
 		if err := w.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
-		task, _ := q.Enqueue(ctx, EnqueueInput{TaskType: "wait"})
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("handler not started")
-		}
-		// 模拟租约被他人接管/围栏变化：下一次心跳 RenewLease 影响 0 行并取消任务 ctx。
-		if _, err := q.DB().Exec(ctx, `UPDATE tasks SET lease_id = ? WHERE id = ?`, "stolen-lease", task.ID); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-handlerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("handler ctx not canceled on lease loss")
-		}
-		time.Sleep(50 * time.Millisecond)
-		got, err := q.Get(ctx, task.ID)
+		task, err := q.Enqueue(ctx, EnqueueInput{TaskType: "ok"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.State != TaskRunning || got.Result != nil || got.LeaseID == nil || *got.LeaseID != "stolen-lease" {
-			t.Fatalf("old worker wrote state after lease loss: %+v", got)
+		waitFor(t, 4*time.Second, func() bool {
+			got, err := q.Get(ctx, task.ID)
+			return err == nil && got.State == TaskSucceeded
+		})
+		got, _ := q.Get(ctx, task.ID)
+		if got.Attempts != 2 || runs.Load() != 2 || flaky.failureCount() != 3 || got.Result == nil {
+			t.Fatalf("task=%+v runs=%d failures=%d", got, runs.Load(), flaky.failureCount())
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -998,6 +1120,77 @@ func TestWorkerCancelRunningAndLeaseLossFence(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+
+	t.Run("invalid result payload remains permanent invalid_result", func(t *testing.T) {
+		q := newTestQueue(t, testdb.SQLite(t), WithLeaseDuration(2*time.Second))
+		w := newTestWorker(t, q, WithConcurrency(1))
+		if err := w.RegisterFunc("badresult", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+			return json.RawMessage(`{not-json`), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		if err := w.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		task, _ := q.Enqueue(ctx, EnqueueInput{TaskType: "badresult"})
+		waitFor(t, 3*time.Second, func() bool {
+			got, err := q.Get(ctx, task.ID)
+			return err == nil && got.State == TaskFailed
+		})
+		got, _ := q.Get(ctx, task.ID)
+		if got.Attempts != 1 || got.LastError == nil || *got.LastError != "invalid_result" {
+			t.Fatalf("bad result task=%+v", got)
+		}
+		stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := w.Shutdown(stopCtx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestWorkerStartContextCancellationPropagates(t *testing.T) {
+	q := newTestQueue(t, testdb.SQLite(t), WithLeaseDuration(2*time.Second))
+	w := newTestWorker(t, q, WithConcurrency(1))
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	if err := w.RegisterFunc("wait", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	if err := w.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	task, err := q.Enqueue(context.Background(), EnqueueInput{TaskType: "wait"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler not started")
+	}
+	cancelRun()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler context not canceled when Start ctx canceled")
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		got, err := q.Get(context.Background(), task.ID)
+		return err == nil && got.State == TaskQueued && got.LastError != nil && *got.LastError == "worker_shutdown"
+	})
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := w.Shutdown(stopCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
 }
 
 func TestWorkerGracefulAndForcedShutdown(t *testing.T) {
@@ -1111,6 +1304,73 @@ func TestWorkerGracefulAndForcedShutdown(t *testing.T) {
 			got.LeaseOwner != nil || got.FinishedAt.IsZero() {
 			t.Fatalf("failed shutdown task=%+v", got)
 		}
+	})
+}
+
+func TestWorkerForcedShutdownParallelWithinBudget(t *testing.T) {
+	q := newTestQueue(t, testdb.SQLite(t), WithLeaseDuration(30*time.Second))
+	w := newTestWorker(t, q, WithConcurrency(3))
+	started := make(chan struct{}, 3)
+	release := make(chan struct{})
+	handlerDone := make(chan struct{}, 3)
+	if err := w.RegisterFunc("block", func(ctx context.Context, exec *Execution) (json.RawMessage, error) {
+		started <- struct{}{}
+		<-release // 忽略 ctx 取消，验证强制清理预算与并行回队
+		handlerDone <- struct{}{}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var tasks []Task
+	for i := 0; i < 3; i++ {
+		task, err := q.Enqueue(ctx, EnqueueInput{TaskType: "block", MaxAttempts: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks = append(tasks, task)
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler not started")
+		}
+	}
+	shutdownCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := w.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Fatalf("forced shutdown took %s; must stay within controlled budget", elapsed)
+	}
+	for _, original := range tasks {
+		got, err := q.Get(ctx, original.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != TaskQueued || got.Attempts != 1 || got.LastError == nil || *got.LastError != "worker_shutdown" ||
+			got.LeaseOwner != nil || got.LeaseID != nil || got.LeaseExpiresAt != 0 {
+			t.Fatalf("task after parallel forced cleanup=%+v", got)
+		}
+	}
+	close(release)
+	for i := 0; i < 3; i++ {
+		select {
+		case <-handlerDone:
+		case <-time.After(time.Second):
+			t.Fatal("stuck handlers did not exit after release")
+		}
+	}
+	waitFor(t, time.Second, func() bool {
+		w.inflightMu.Lock()
+		defer w.inflightMu.Unlock()
+		return len(w.inflight) == 0
 	})
 }
 

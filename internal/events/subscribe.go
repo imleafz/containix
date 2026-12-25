@@ -4,8 +4,6 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/imleafz/containix/internal/store"
 )
 
 // SubscribeOptions 配置事件订阅。
@@ -67,12 +65,11 @@ func (o *Outbox) Subscribe(ctx context.Context, opts SubscribeOptions) (*Subscri
 	if len(opts.Topics) > 0 {
 		topics = make(map[string]struct{}, len(opts.Topics))
 		for _, topic := range opts.Topics {
-			if topic != "" {
-				topics[topic] = struct{}{}
+			if topic == "" {
+				// 空主题过滤项绝不能退化为“不过滤”，避免放大可见范围。
+				return nil, ErrInvalidSubscription
 			}
-		}
-		if len(topics) == 0 {
-			topics = nil
+			topics[topic] = struct{}{}
 		}
 	}
 	sub := &Subscription{
@@ -147,10 +144,32 @@ func (o *Outbox) removeSubLocked(sub *Subscription, cause error) {
 func (o *Outbox) dispatchLoop(ctx context.Context) {
 	var ticker *time.Ticker
 	var tick <-chan time.Time
-	if o.db.Dialect() == store.DialectPostgres && o.pollInterval > 0 {
+	if o.pollInterval > 0 {
 		ticker = time.NewTicker(o.pollInterval)
 		defer ticker.Stop()
 		tick = ticker.C
+	}
+	var (
+		retryTimer *time.Timer
+		retryC     <-chan time.Time
+	)
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+	stopRetryTimer := func() {
+		if retryTimer == nil {
+			return
+		}
+		if !retryTimer.Stop() {
+			select {
+			case <-retryTimer.C:
+			default:
+			}
+		}
+		retryTimer = nil
+		retryC = nil
 	}
 	for {
 		select {
@@ -158,36 +177,47 @@ func (o *Outbox) dispatchLoop(ctx context.Context) {
 			return
 		case <-o.wakeCh:
 		case <-tick:
+		case <-retryC:
 		}
-		o.dispatchOnce(ctx)
+		stopRetryTimer()
+		hadError := o.dispatchOnce(ctx)
+		if hadError && o.retryDelay > 0 && ctx.Err() == nil {
+			retryTimer = time.NewTimer(o.retryDelay)
+			retryC = retryTimer.C
+		}
 	}
 }
 
-func (o *Outbox) dispatchOnce(ctx context.Context) {
+func (o *Outbox) dispatchOnce(ctx context.Context) bool {
 	o.subsMu.Lock()
 	if len(o.subs) == 0 {
 		o.subsMu.Unlock()
-		return
+		return false
 	}
 	subs := make([]*Subscription, 0, len(o.subs))
 	for sub := range o.subs {
 		subs = append(subs, sub)
 	}
 	o.subsMu.Unlock()
+	hadError := false
 	for _, sub := range subs {
-		o.dispatchSub(ctx, sub)
+		if o.dispatchSub(ctx, sub) {
+			hadError = true
+		}
 	}
+	return hadError
 }
 
-func (o *Outbox) dispatchSub(ctx context.Context, sub *Subscription) {
+// dispatchSub 投递单个订阅的增量事件；返回 true 表示遇到可短退避重试的读取错误。
+func (o *Outbox) dispatchSub(ctx context.Context, sub *Subscription) bool {
 	for {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		o.subsMu.Lock()
 		if _, ok := o.subs[sub]; !ok {
 			o.subsMu.Unlock()
-			return
+			return false
 		}
 		after := sub.nextSeq
 		o.subsMu.Unlock()
@@ -196,17 +226,18 @@ func (o *Outbox) dispatchSub(ctx context.Context, sub *Subscription) {
 		if err != nil {
 			if ctx.Err() == nil {
 				o.logger.Warn("outbox dispatch read failed", "event", "outbox.dispatch_read_failed", "error_class", "read_failed")
+				return true
 			}
-			return
+			return false
 		}
 		if len(events) == 0 {
-			return
+			return false
 		}
 		for _, ev := range events {
 			o.subsMu.Lock()
 			if _, ok := o.subs[sub]; !ok {
 				o.subsMu.Unlock()
-				return
+				return false
 			}
 			if ev.Seq > sub.nextSeq {
 				sub.nextSeq = ev.Seq
@@ -223,11 +254,11 @@ func (o *Outbox) dispatchSub(ctx context.Context, sub *Subscription) {
 			default:
 				o.removeSubLocked(sub, ErrBackpressure)
 				o.subsMu.Unlock()
-				return
+				return false
 			}
 		}
 		if len(events) < defaultDispatchBatch {
-			return
+			return false
 		}
 	}
 }

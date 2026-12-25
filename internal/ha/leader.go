@@ -430,10 +430,12 @@ func (m *LeaderManager) runTerm(parent context.Context, lease Lease) bool {
 	for {
 		select {
 		case <-parent.Done():
+			// 立即取消维护任务并清状态/指标与释放租约，再等待阻塞任务退出：
+			// IsLeader()/Status()/指标不得在 waitJobs 期间继续声称持有租约。
 			cancelTerm()
-			m.waitJobs(&jobsWg)
-			m.releaseOnStop(lease)
 			m.deactivate(lease, "released")
+			m.releaseOnStop(lease)
+			m.waitJobs(&jobsWg)
 			return false
 		case <-ticker.C:
 			if parent.Err() != nil {
@@ -444,13 +446,11 @@ func (m *LeaderManager) runTerm(parent context.Context, lease Lease) bool {
 				err = ErrLeaseLost
 			}
 			if err != nil {
+				// 资格失效（如 draining/left）：立即停止副作用并按条件让位，再等待任务退出。
 				cancelTerm()
-				m.waitJobs(&jobsWg)
-				// 不再存活（如 draining/left）时主动让位，便于其他副本立即接管。
-				releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = m.leases.Release(releaseCtx, lease)
-				cancelRelease()
 				m.deactivate(lease, "lost")
+				m.releaseOnStop(lease)
+				m.waitJobs(&jobsWg)
 				return true
 			}
 			renewCtx, cancel := context.WithTimeout(parent, 5*time.Second)
@@ -458,9 +458,12 @@ func (m *LeaderManager) runTerm(parent context.Context, lease Lease) bool {
 			cancel()
 			if renewErr != nil {
 				m.logger.Warn("leader lease lost", "event", "leader.lost", "error_class", "lease_lost", "lease", m.leaseName)
+				// 续约失败立即自围栏：先清状态/指标与取消任务 ctx，阻塞任务退出等待不得
+				// 拖延下游依据 IsLeader() 的副作用门控。
 				cancelTerm()
-				m.waitJobs(&jobsWg)
 				m.deactivate(lease, "lost")
+				m.releaseOnStop(lease)
+				m.waitJobs(&jobsWg)
 				return true
 			}
 			lease = renewed
@@ -476,8 +479,10 @@ func (m *LeaderManager) runTerm(parent context.Context, lease Lease) bool {
 func (m *LeaderManager) releaseOnStop(lease Lease) {
 	releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := m.leases.Release(releaseCtx, lease); err != nil && !errors.Is(err, ErrLeaseLost) {
-		m.logger.Warn("leader lease release failed", "event", "leader.release_failed", "error_class", "release_failed", "lease", m.leaseName)
+	if err := m.leases.Release(releaseCtx, lease); err != nil {
+		if !errors.Is(err, ErrLeaseLost) {
+			m.logger.Warn("leader lease release failed", "event", "leader.release_failed", "error_class", "release_failed", "lease", m.leaseName)
+		}
 		return
 	}
 	m.logger.Info("leader released", "event", "leader.released", "lease", m.leaseName, "term", lease.Term)

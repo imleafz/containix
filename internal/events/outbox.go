@@ -37,8 +37,11 @@ const (
 	DefaultMaxPayloadBytes = payload.DefaultMaxBytes
 	// DefaultRetention 是 outbox 默认保留窗口（24h）。
 	DefaultRetention = 24 * time.Hour
-	// DefaultPollInterval 是 PostgreSQL 兜底轮询间隔（2s）。
+	// DefaultPollInterval 是兜底轮询间隔（2s；PG 亦由 LISTEN/NOTIFY 唤醒，SQLite 兼作
+	// 未走 Outbox.Begin/NotifyAfterCommit 的原始提交安全网）。
 	DefaultPollInterval = 2 * time.Second
+	// DefaultDispatchRetryDelay 是分发器读取失败后的短退避重试间隔。
+	DefaultDispatchRetryDelay = 100 * time.Millisecond
 	// DefaultSubscriberBuffer 是每订阅者默认有界缓冲事件数（256）。
 	DefaultSubscriberBuffer = 256
 	// DefaultReadLimit 是单次增量读取默认条数。
@@ -56,13 +59,14 @@ const (
 
 // 哨兵错误。
 var (
-	ErrInvalidEvent     = errors.New("events: invalid event")
-	ErrPayloadTooLarge  = payload.ErrTooLarge
-	ErrInvalidPayload   = payload.ErrInvalidJSON
-	ErrBackpressure     = errors.New("events: subscriber buffer overflow")
-	ErrSubscriptionDone = errors.New("events: subscription closed")
-	ErrClosed           = errors.New("events: outbox stopped")
-	ErrUnsupported      = errors.New("events: unsupported dialect")
+	ErrInvalidEvent        = errors.New("events: invalid event")
+	ErrPayloadTooLarge     = payload.ErrTooLarge
+	ErrInvalidPayload      = payload.ErrInvalidJSON
+	ErrBackpressure        = errors.New("events: subscriber buffer overflow")
+	ErrSubscriptionDone    = errors.New("events: subscription closed")
+	ErrInvalidSubscription = errors.New("events: invalid subscription options")
+	ErrClosed              = errors.New("events: outbox stopped")
+	ErrUnsupported         = errors.New("events: unsupported dialect")
 )
 
 // Event 是 outbox 中的持久事件信封（schema 版本 1）。
@@ -131,11 +135,20 @@ func WithMaxPayloadBytes(n int) Option {
 	}
 }
 
-// WithPollInterval 设置 PostgreSQL 兜底轮询间隔（默认 2s）。
+// WithPollInterval 设置兜底轮询间隔（默认 2s；两种方言均生效）。
 func WithPollInterval(d time.Duration) Option {
 	return func(o *Outbox) {
 		if d > 0 {
 			o.pollInterval = d
+		}
+	}
+}
+
+// WithDispatchRetryDelay 设置分发器读取失败后的短退避重试间隔（默认 100ms）。
+func WithDispatchRetryDelay(d time.Duration) Option {
+	return func(o *Outbox) {
+		if d > 0 {
+			o.retryDelay = d
 		}
 	}
 }
@@ -198,6 +211,7 @@ type Outbox struct {
 	clock           func() time.Time
 	logger          *slog.Logger
 	pollInterval    time.Duration
+	retryDelay      time.Duration
 	pgChannel       string
 	listenerEnabled bool
 	listener        PostgresListener
@@ -233,6 +247,7 @@ func NewOutbox(db store.DB, opts ...Option) (*Outbox, error) {
 		maxPayloadBytes: DefaultMaxPayloadBytes,
 		logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		pollInterval:    DefaultPollInterval,
+		retryDelay:      DefaultDispatchRetryDelay,
 		pgChannel:       DefaultPGChannel,
 		listenerEnabled: true,
 		listenerMin:     ListenerMinBackoff,
@@ -391,14 +406,6 @@ func (o *Outbox) AppendTx(ctx context.Context, tx store.Tx, in EventInput) (Even
 	if err := validateEventInput(&in); err != nil {
 		return Event{}, err
 	}
-	// PostgreSQL 序列值在 INSERT 时分配、提交顺序可能不同。事务级 advisory lock 串行化
-	// 同一 schema 的 outbox 插入直到提交，保证 seq 顺序与可见/提交顺序一致，避免实时
-	// 尾随游标越过尚未提交的较低 seq 而漏事件（回滚仍留下合法空洞）。
-	if o.db.Dialect() == store.DialectPostgres {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('containix-event-outbox:' || current_database() || ':' || COALESCE(current_schema(), ''), 0))`); err != nil {
-			return Event{}, err
-		}
-	}
 	sanitized, err := payload.Sanitize(in.Payload, o.maxPayloadBytes)
 	if err != nil {
 		return Event{}, err
@@ -413,48 +420,42 @@ func (o *Outbox) AppendTx(ctx context.Context, tx store.Tx, in EventInput) (Even
 	} else if !core.ValidateUUIDv7(id) {
 		return Event{}, ErrInvalidEvent
 	}
-
-	var (
-		query string
-		args  []any
-	)
+	nowMs, err := o.nowMillis(ctx, tx)
+	if err != nil {
+		return Event{}, err
+	}
+	expiresMs := nowMs + o.retention.Milliseconds()
+	if in.ExpiresAt > 0 {
+		if int64(in.ExpiresAt) < nowMs {
+			return Event{}, ErrInvalidEvent
+		}
+		expiresMs = int64(in.ExpiresAt)
+	}
+	// PostgreSQL 序列值在 INSERT 时分配、提交顺序可能不同。事务级 advisory lock 串行化
+	// 同一 schema 的 outbox 插入直到提交，保证 seq 顺序与可见/提交顺序一致，避免实时
+	// 尾随游标越过尚未提交的较低 seq 而漏事件（回滚仍留下合法空洞）。
+	//
+	// 调用约定：事务内先完成领域/业务写入，最后再写 outbox，尽量缩短该跨副本串行锁的
+	// 持有时间；若数据库返回 store.Error.Retryable()（40001/40P01/55P03，含与业务锁
+	// 交叉时的死锁 40P01），调用方应回滚并重试整个事务。
+	if o.db.Dialect() == store.DialectPostgres {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('containix-event-outbox:' || current_database() || ':' || COALESCE(current_schema(), ''), 0))`); err != nil {
+			return Event{}, err
+		}
+	}
 	envID := any(nil)
 	if in.EnvID != nil {
 		envID = *in.EnvID
 	}
-	if o.clock != nil {
-		nowMs := o.clock().UTC().UnixMilli()
-		expiresMs := nowMs + o.retention.Milliseconds()
-		if in.ExpiresAt > 0 {
-			if int64(in.ExpiresAt) < nowMs {
-				return Event{}, ErrInvalidEvent
-			}
-			expiresMs = int64(in.ExpiresAt)
-		}
-		query = `INSERT INTO event_outbox (id, topic, event_type, env_id, payload, created_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			RETURNING seq, id, topic, event_type, env_id, payload, created_at, expires_at`
-		args = []any{id, in.Topic, in.EventType, envID, string(sanitized), nowMs, expiresMs}
-	} else {
-		nowExpr := store.CurrentMillisExpr(o.db.Dialect())
-		if in.ExpiresAt > 0 {
-			query = `INSERT INTO event_outbox (id, topic, event_type, env_id, payload, created_at, expires_at)
-				VALUES (?, ?, ?, ?, ?, ` + nowExpr + `, ?)
-				RETURNING seq, id, topic, event_type, env_id, payload, created_at, expires_at`
-			args = []any{id, in.Topic, in.EventType, envID, string(sanitized), int64(in.ExpiresAt)}
-		} else {
-			query = `INSERT INTO event_outbox (id, topic, event_type, env_id, payload, created_at, expires_at)
-				VALUES (?, ?, ?, ?, ?, ` + nowExpr + `, ` + nowExpr + ` + ?)
-				RETURNING seq, id, topic, event_type, env_id, payload, created_at, expires_at`
-			args = []any{id, in.Topic, in.EventType, envID, string(sanitized), o.retention.Milliseconds()}
-		}
-	}
 	var ev Event
 	var env sql.NullString
 	var payloadStr string
-	var createdMs, expiresMs int64
-	if err := tx.QueryRow(ctx, query, args...).Scan(
-		&ev.Seq, &ev.ID, &ev.Topic, &ev.EventType, &env, &payloadStr, &createdMs, &expiresMs,
+	var createdMs, storedExpiresMs int64
+	query := `INSERT INTO event_outbox (id, topic, event_type, env_id, payload, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		RETURNING seq, id, topic, event_type, env_id, payload, created_at, expires_at`
+	if err := tx.QueryRow(ctx, query, id, in.Topic, in.EventType, envID, string(sanitized), nowMs, expiresMs).Scan(
+		&ev.Seq, &ev.ID, &ev.Topic, &ev.EventType, &env, &payloadStr, &createdMs, &storedExpiresMs,
 	); err != nil {
 		return Event{}, err
 	}
@@ -465,8 +466,23 @@ func (o *Outbox) AppendTx(ctx context.Context, tx store.Tx, in EventInput) (Even
 	}
 	ev.Payload = json.RawMessage(payloadStr)
 	ev.CreatedAt = core.Millis(createdMs)
-	ev.ExpiresAt = core.Millis(expiresMs)
+	ev.ExpiresAt = core.Millis(storedExpiresMs)
 	return ev, nil
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, query string, args ...any) store.Row
+}
+
+func (o *Outbox) nowMillis(ctx context.Context, q rowQuerier) (int64, error) {
+	if o.clock != nil {
+		return o.clock().UTC().UnixMilli(), nil
+	}
+	var now int64
+	if err := q.QueryRow(ctx, "SELECT "+store.CurrentMillisExpr(o.db.Dialect())).Scan(&now); err != nil {
+		return 0, err
+	}
+	return now, nil
 }
 
 // NotifyAfterCommit 在调用方已提交事务后尽力唤醒订阅者；失败只影响延迟并记录日志。
