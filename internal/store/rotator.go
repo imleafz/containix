@@ -40,6 +40,9 @@ func validateSQLRotationTarget(target crypto.RotationTarget) error {
 		!rotationIdentifierPattern.MatchString(target.PrimaryKey) {
 		return errors.New("store: rotation target identifiers must be lowercase snake_case")
 	}
+	if crypto.IsReadOnlyEncryptedColumn(target.Table, target.Column) || target.ReadOnly {
+		return fmt.Errorf("store: rotation target %s.%s is read-only", target.Table, target.Column)
+	}
 	return nil
 }
 

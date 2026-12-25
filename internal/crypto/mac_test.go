@@ -278,6 +278,24 @@ func TestSuiteCapabilitiesAndDelegation(t *testing.T) {
 	}
 }
 
+type dataAndErrorProvider struct {
+	Provider
+	data []byte
+}
+
+func (p *dataAndErrorProvider) RandomBytes(int) ([]byte, error) {
+	return p.data, errors.New("boom")
+}
+
+type wrongLengthRandomProvider struct {
+	Provider
+	data []byte
+}
+
+func (p *wrongLengthRandomProvider) RandomBytes(int) ([]byte, error) {
+	return p.data, nil
+}
+
 func TestSuiteRandomFailureAndNilProvider(t *testing.T) {
 	base := testStandardProvider(t)
 	suite, err := NewCryptoSuite(failingRandomProvider{base}, &Keyring{Version: 1, Keys: []Key{
@@ -291,6 +309,45 @@ func TestSuiteRandomFailureAndNilProvider(t *testing.T) {
 	}
 	if n, err := suite.RandomBytes(8); !errors.Is(err, ErrRandomFailed) || n != nil {
 		t.Fatalf("RandomBytes failure = %v, %v", n, err)
+	}
+	// provider 同时返回数据与错误时必须清零返回的数据。
+	keyring := &Keyring{Version: 1, Keys: []Key{
+		testKey("env-p", PurposeEnvelope, AlgAES256GCM, KeyStatePrimary, testMaterial(1), testBaseTime()),
+	}}
+	dataOnErr := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	dataErrSuite, err := NewCryptoSuite(&dataAndErrorProvider{Provider: base, data: dataOnErr}, keyring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := dataErrSuite.RandomBytes(len(dataOnErr)); !errors.Is(err, ErrRandomFailed) || out != nil {
+		t.Fatalf("RandomBytes data+error = %v, %v", out, err)
+	}
+	if !allZero(dataOnErr) {
+		t.Fatalf("RandomBytes did not clear data returned with error: %x", dataOnErr)
+	}
+	// Encrypt 读取随机源失败时同样清零 provider 返回的缓冲区。
+	nonceOnErr := []byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2}
+	encDataErrSuite, err := NewCryptoSuite(&dataAndErrorProvider{Provider: base, data: nonceOnErr}, keyring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := encDataErrSuite.Encrypt([]byte("secret"), testContext); !errors.Is(err, ErrRandomFailed) || raw != "" {
+		t.Fatalf("Encrypt data+error = %q, %v", raw, err)
+	}
+	if !allZero(nonceOnErr) {
+		t.Fatalf("Encrypt did not clear nonce returned with error: %x", nonceOnErr)
+	}
+	// 长度不符时清零返回数据并 fail-closed。
+	short := []byte{4, 4, 4, 4}
+	shortSuite, err := NewCryptoSuite(&wrongLengthRandomProvider{Provider: base, data: short}, keyring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := shortSuite.RandomBytes(8); !errors.Is(err, ErrRandomFailed) || out != nil {
+		t.Fatalf("RandomBytes wrong length = %v, %v", out, err)
+	}
+	if !allZero(short) {
+		t.Fatalf("RandomBytes did not clear wrong-length data: %x", short)
 	}
 	if _, err := NewCryptoSuite(nil, nil); !errors.Is(err, ErrProviderUnavailable) {
 		t.Fatalf("NewCryptoSuite nil provider error=%v", err)

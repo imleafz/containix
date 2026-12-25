@@ -131,6 +131,10 @@ func TestKeyringLoadStrictValidation(t *testing.T) {
 		{"primary without material", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, "")), ErrKeyringInvalid},
 		{"bad material encoding", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, "not-base64!")), ErrKeyringInvalid},
 		{"padded material", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, base64.URLEncoding.EncodeToString(testMaterial(1)))), ErrKeyringInvalid},
+		{"material with trailing newline", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, mat+"\n")), ErrKeyringInvalid},
+		{"material with CRLF", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, mat[:20]+"\r\n"+mat[20:])), ErrKeyringInvalid},
+		{"material with space", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, mat+" ")), ErrKeyringInvalid},
+		{"material with tab", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, "\t"+mat)), ErrKeyringInvalid},
 		{"short material", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, base64.RawURLEncoding.EncodeToString(make([]byte, 31)))), ErrKeyringInvalid},
 		{"long material", wrap(validKey("cursor-p", PurposeCursor, AlgHMACSHA256, KeyStatePrimary, base64.RawURLEncoding.EncodeToString(make([]byte, 33)))), ErrKeyringInvalid},
 		{"missing created_at", `{"version":1,"keys":[{"id":"cursor-p","purpose":"cursor","alg":"hmac-sha256","state":"primary","material":"` + mat + `"}]}`, ErrKeyringInvalid},
@@ -366,5 +370,10 @@ func TestValidateKeyringErrors(t *testing.T) {
 	}
 	if err := ValidateKeyring(p, nil); !errors.Is(err, ErrKeyringMissing) {
 		t.Fatalf("nil keyring error=%v", err)
+	}
+	newlineMaterialKey := testKey("env-p", PurposeEnvelope, AlgAES256GCM, KeyStatePrimary, testMaterial(2), testBaseTime())
+	newlineMaterialKey.Material += "\n"
+	if _, err := NewCryptoSuite(p, &Keyring{Version: 1, Keys: []Key{newlineMaterialKey}}); !errors.Is(err, ErrKeyringInvalid) {
+		t.Fatalf("newline material error=%v, want ErrKeyringInvalid", err)
 	}
 }

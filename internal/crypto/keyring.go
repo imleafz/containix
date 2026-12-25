@@ -111,6 +111,12 @@ func compileKeyring(provider Provider, kr *Keyring) (*compiledKeyring, error) {
 		primary:  make(map[string]*compiledKey, 3),
 		statuses: make([]KeyStatus, 0, len(kr.Keys)),
 	}
+	valid := false
+	defer func() {
+		if !valid {
+			clearCompiledKeyringMaterials(compiled)
+		}
+	}()
 	purposeCounts := make(map[string]int, 3)
 	primaryCounts := make(map[string]int, 3)
 	for i := range kr.Keys {
@@ -179,7 +185,7 @@ func compileKeyring(provider Provider, kr *Keyring) (*compiledKeyring, error) {
 			if raw.Material == "" {
 				return nil, keyringInvalid(fmt.Sprintf("key %q must carry material", raw.ID))
 			}
-			mat, err := base64.RawURLEncoding.Strict().DecodeString(raw.Material)
+			mat, err := decodeBase64URLNoPaddingStrict(raw.Material)
 			if err != nil {
 				return nil, keyringInvalid(fmt.Sprintf("key %q material must be base64url without padding", raw.ID))
 			}
@@ -213,6 +219,7 @@ func compileKeyring(provider Provider, kr *Keyring) (*compiledKeyring, error) {
 		}
 		return compiled.statuses[i].ID < compiled.statuses[j].ID
 	})
+	valid = true
 	return compiled, nil
 }
 
@@ -384,9 +391,11 @@ func decodeKeyringDocument(provider Provider, data []byte) (*Keyring, error) {
 		}
 		kr.Keys = append(kr.Keys, key)
 	}
-	if _, err := compileKeyring(provider, kr); err != nil {
+	compiled, err := compileKeyring(provider, kr)
+	if err != nil {
 		return nil, err
 	}
+	clearCompiledKeyringMaterials(compiled)
 	return kr, nil
 }
 
@@ -396,10 +405,17 @@ func ValidateKeyring(provider Provider, kr *Keyring) error {
 	if err != nil {
 		return err
 	}
+	clearCompiledKeyringMaterials(compiled)
+	return nil
+}
+
+func clearCompiledKeyringMaterials(compiled *compiledKeyring) {
+	if compiled == nil {
+		return
+	}
 	for _, key := range compiled.keys {
 		clear(key.material)
 	}
-	return nil
 }
 
 func algorithmForPurpose(provider Provider, purpose, alg string) (Algorithm, error) {

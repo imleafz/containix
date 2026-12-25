@@ -46,14 +46,21 @@ func WritableEncryptedColumns() []RotationTarget {
 	return out
 }
 
+// IsReadOnlyEncryptedColumn 报告 table.column 是否为固定只读加密列
+// stacks.git_auth（兼容只读，禁止任何轮换写入）。
+func IsReadOnlyEncryptedColumn(table, column string) bool {
+	return table == "stacks" && column == "git_auth"
+}
+
 // ValidateRotationTarget 校验表/列/主键标识符并拒绝只读列。
+// stacks.git_auth 无论调用方是否设置 ReadOnly 都按固定表列映射硬拒绝。
 func ValidateRotationTarget(target RotationTarget) error {
 	if !rotationIdentifierPattern.MatchString(target.Table) ||
 		!rotationIdentifierPattern.MatchString(target.Column) ||
 		!rotationIdentifierPattern.MatchString(target.PrimaryKey) {
 		return errors.New("crypto: rotation target identifiers must be lowercase snake_case")
 	}
-	if target.ReadOnly {
+	if IsReadOnlyEncryptedColumn(target.Table, target.Column) || target.ReadOnly {
 		return fmt.Errorf("crypto: rotation target %s.%s is read-only", target.Table, target.Column)
 	}
 	return nil
@@ -263,7 +270,7 @@ func (r *EnvelopeRotator) Rotate(ctx context.Context, opts RotateOptions) (Rotat
 						Err:        rowErr,
 					})
 					if fatalRotationError(rowErr) {
-						return report, fmt.Errorf("%w: %s.%s pk=%s", rowErr, target.Table, target.Column, row.PrimaryKey)
+						return report, &RotationError{Report: report, Failures: failures}
 					}
 					if opts.FailFast {
 						return report, &RotationError{Report: report, Failures: failures}

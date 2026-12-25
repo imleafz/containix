@@ -336,6 +336,21 @@ func TestRotationFatalErrors(t *testing.T) {
 	if !errors.Is(err, ErrKeyRetired) {
 		t.Fatalf("retired key Rotate error=%v, want ErrKeyRetired", err)
 	}
+	var rotErr *RotationError
+	if !errors.As(err, &rotErr) {
+		t.Fatalf("retired key error type=%T, want *RotationError", err)
+	}
+	if len(rotErr.Failures) != 1 || rotErr.Failures[0].PrimaryKey != "a" ||
+		rotErr.Failures[0].Table != rotTestTarget.Table || rotErr.Failures[0].Column != rotTestTarget.Column ||
+		!errors.Is(rotErr.Failures[0].Err, ErrKeyRetired) {
+		t.Fatalf("retired failures=%+v", rotErr.Failures)
+	}
+	if !errors.Is(rotErr, ErrKeyRetired) {
+		t.Fatalf("RotationError does not unwrap to ErrKeyRetired: %v", rotErr)
+	}
+	if rotErr.Report.Scanned != 1 || rotErr.Report.Rotated != 0 || rotErr.Report.Failed != 1 {
+		t.Fatalf("retired RotationError report=%+v", rotErr.Report)
+	}
 	if report.Scanned != 1 || report.Rotated != 0 || report.Failed != 1 {
 		t.Fatalf("retired report=%+v", report)
 	}
@@ -351,8 +366,20 @@ func TestRotationFatalErrors(t *testing.T) {
 	backend.put(rotTestTarget, "a", badAlg)
 	_, rotatedSuite, _, _, _ := rotationTestSuites(t)
 	rotator2, _ := NewEnvelopeRotator(rotatedSuite, backend, rotTestTarget)
-	if _, err := rotator2.Rotate(context.Background(), RotateOptions{}); !errors.Is(err, ErrUnsupportedAlgorithm) {
-		t.Fatalf("unsupported algorithm error=%v, want ErrUnsupportedAlgorithm", err)
+	badAlgReport, badAlgErr := rotator2.Rotate(context.Background(), RotateOptions{})
+	if !errors.Is(badAlgErr, ErrUnsupportedAlgorithm) {
+		t.Fatalf("unsupported algorithm error=%v, want ErrUnsupportedAlgorithm", badAlgErr)
+	}
+	var badAlgRotErr *RotationError
+	if !errors.As(badAlgErr, &badAlgRotErr) {
+		t.Fatalf("unsupported algorithm error type=%T, want *RotationError", badAlgErr)
+	}
+	if len(badAlgRotErr.Failures) != 1 || badAlgRotErr.Failures[0].PrimaryKey != "a" ||
+		!errors.Is(badAlgRotErr.Failures[0].Err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("unsupported algorithm failures=%+v", badAlgRotErr.Failures)
+	}
+	if badAlgReport.Scanned != 1 || badAlgReport.Failed != 1 || badAlgReport.Rotated != 0 {
+		t.Fatalf("unsupported algorithm report=%+v", badAlgReport)
 	}
 
 	// 缺失密钥环。
@@ -595,6 +622,20 @@ func TestRotationBatchLimitsAndTargets(t *testing.T) {
 	}
 	if _, err := NewEnvelopeRotator(rotatedSuite, backend, RotationTarget{Table: "stacks", Column: "git_auth", PrimaryKey: "id", ReadOnly: true}); err == nil {
 		t.Fatal("read-only target accepted by rotator")
+	}
+	// stacks.git_auth 按固定表列映射硬拒绝：即使调用方未置 ReadOnly 也不得绕过。
+	bypassStacks := RotationTarget{Table: "stacks", Column: "git_auth", PrimaryKey: "id"}
+	if !IsReadOnlyEncryptedColumn("stacks", "git_auth") {
+		t.Fatal("stacks.git_auth not recognized as read-only column")
+	}
+	if err := ValidateRotationTarget(bypassStacks); err == nil {
+		t.Fatal("stacks.git_auth without ReadOnly accepted by ValidateRotationTarget")
+	}
+	if _, err := NewEnvelopeRotator(rotatedSuite, backend, bypassStacks); err == nil {
+		t.Fatal("stacks.git_auth without ReadOnly accepted by rotator")
+	}
+	if err := ValidateRotationTarget(RotationTarget{Table: "user_totp", Column: "secret_encrypted", PrimaryKey: "user_id"}); err != nil {
+		t.Fatalf("canonical writable target rejected: %v", err)
 	}
 	if _, err := NewEnvelopeRotator(rotatedSuite, backend, RotationTarget{Table: "Bad;DROP", Column: "col", PrimaryKey: "id"}); err == nil {
 		t.Fatal("invalid target accepted")

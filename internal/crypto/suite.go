@@ -42,14 +42,21 @@ type parsedEnvelope struct {
 	ciphertext []byte
 }
 
-func decodeBase64URLStrict(raw string) ([]byte, error) {
-	if raw == "" {
-		return nil, ErrEnvelopeInvalid
-	}
-	if strings.ContainsAny(raw, "= \t\r\n") {
-		return nil, ErrEnvelopeInvalid
+// decodeBase64URLNoPaddingStrict 拒绝空串、填充、空白（含 CR/LF）、非法字符与
+// 非规范尾随位；信封与密钥环材料共用同一严格解码规则。
+func decodeBase64URLNoPaddingStrict(raw string) ([]byte, error) {
+	if raw == "" || strings.ContainsAny(raw, "= \t\r\n") {
+		return nil, errors.New("invalid base64url without padding")
 	}
 	out, err := base64.RawURLEncoding.Strict().DecodeString(raw)
+	if err != nil {
+		return nil, errors.New("invalid base64url without padding")
+	}
+	return out, nil
+}
+
+func decodeBase64URLStrict(raw string) ([]byte, error) {
+	out, err := decodeBase64URLNoPaddingStrict(raw)
 	if err != nil {
 		return nil, ErrEnvelopeInvalid
 	}
@@ -538,11 +545,15 @@ func (s *Suite) macWithKey(key *compiledKey, keyID string, message []byte) ([]by
 }
 
 func (s *Suite) RandomBytes(n int) ([]byte, error) {
+	if n < 0 {
+		return nil, ErrRandomFailed
+	}
 	out, err := s.provider.RandomBytes(n)
 	if err != nil {
+		clear(out)
 		return nil, fmt.Errorf("%w", ErrRandomFailed)
 	}
-	if n >= 0 && len(out) != n {
+	if len(out) != n {
 		clear(out)
 		return nil, ErrRandomFailed
 	}

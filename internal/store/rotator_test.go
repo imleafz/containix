@@ -410,6 +410,14 @@ func TestStoreRotationKeyringFailClosed(t *testing.T) {
 		if !errors.Is(err, crypto.ErrKeyRetired) {
 			t.Fatalf("retired rotate error=%v, want ErrKeyRetired", err)
 		}
+		var retiredRotErr *crypto.RotationError
+		if !errors.As(err, &retiredRotErr) {
+			t.Fatalf("retired rotate error type=%T, want *crypto.RotationError", err)
+		}
+		if len(retiredRotErr.Failures) != 1 || retiredRotErr.Failures[0].PrimaryKey != "user-1" ||
+			!errors.Is(retiredRotErr.Failures[0].Err, crypto.ErrKeyRetired) {
+			t.Fatalf("retired rotate failures=%+v", retiredRotErr.Failures)
+		}
 		if report.Scanned != 1 || report.Rotated != 0 || report.Failed != 1 {
 			t.Fatalf("retired report=%+v", report)
 		}
@@ -546,6 +554,18 @@ func TestStoreRotationBackendDirect(t *testing.T) {
 		}
 		if _, err := backend.ListBatch(ctx, crypto.RotationTarget{Table: "Bad;DROP", Column: "c", PrimaryKey: "id"}, "", 1); err == nil {
 			t.Fatal("invalid target accepted")
+		}
+		stacksTarget := crypto.RotationTarget{Table: "stacks", Column: "git_auth", PrimaryKey: "id"}
+		if _, err := backend.ListBatch(ctx, stacksTarget, "", 10); err == nil {
+			t.Fatal("stacks.git_auth accepted by backend ListBatch")
+		}
+		if _, err := backend.WithRow(ctx, stacksTarget, "stack-1", false, func(current string, found bool) (string, bool, error) {
+			return current, false, nil
+		}); err == nil {
+			t.Fatal("stacks.git_auth accepted by backend WithRow")
+		}
+		if _, err := backend.ListBatch(ctx, crypto.RotationTarget{Table: "user_totp", Column: "secret_encrypted", PrimaryKey: "user_id", ReadOnly: true}, "", 10); err == nil {
+			t.Fatal("ReadOnly target accepted by backend ListBatch")
 		}
 
 		first := rows[0]
