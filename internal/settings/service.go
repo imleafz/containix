@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/imleafz/containix/internal/core"
+	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/store"
 )
 
@@ -362,6 +363,23 @@ func (s *Service) ensureRow(ctx context.Context, tx store.Tx) (stored, *core.Err
 	}
 	return st, nil
 }
+
+// SecuritySettings 实现 identity.SecuritySettingsProvider：从同一 service 读取
+// 并校验 system_settings 文档的 security.* 开关（缺失行返回 ADR 0016 默认全 false；
+// 读取失败或损坏文档返回错误，由 identity 映射为 503 fail-closed）。
+func (s *Service) SecuritySettings(ctx context.Context) (identity.SecuritySettings, error) {
+	st, err := s.load(ctx)
+	if err != nil {
+		return identity.SecuritySettings{}, err
+	}
+	return identity.SecuritySettings{
+		RegistrationEnabled: st.document.Security.RegistrationEnabled,
+		SingleSession:       st.document.Security.SingleSession,
+		OTPEnabled:          st.document.Security.OTPEnabled,
+	}, nil
+}
+
+var _ identity.SecuritySettingsProvider = (*Service)(nil)
 
 // Enabled 实现 httpx.ModuleGate：未知模块键、读取失败、文档损坏或行缺失一律
 // fail-closed（返回 false 与错误，由网关在认证/限流前映射为统一 404）。

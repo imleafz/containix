@@ -13,6 +13,7 @@ import (
 
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/testutil/testdb"
@@ -125,9 +126,9 @@ func TestServiceDefaultDocumentAndPublicWhitelistBothDialects(t *testing.T) {
 			t.Fatalf("Get default: %v", appErr)
 		}
 		if view.Version != 1 || view.SystemName != "Containix" || view.LogoURL != "" || view.LogoPath != "" ||
-			view.DefaultLocale != "en" || !view.RegistrationEnabled ||
+			view.DefaultLocale != "en" || view.RegistrationEnabled ||
 			view.Theme != (settings.Theme{PrimaryLight: "", PrimaryDark: "", Radius: 6}) ||
-			view.Security != (settings.Security{RegistrationEnabled: true, SingleSession: false, OTPEnabled: false}) ||
+			view.Security != (settings.Security{RegistrationEnabled: false, SingleSession: false, OTPEnabled: false}) ||
 			view.Agent != (settings.Agent{}) ||
 			view.Modules != settings.DefaultModules() ||
 			view.UpdatedBy != nil || view.UpdatedAt != nil {
@@ -145,9 +146,13 @@ func TestServiceDefaultDocumentAndPublicWhitelistBothDialects(t *testing.T) {
 		if pubErr != nil {
 			t.Fatalf("Public default: %v", pubErr)
 		}
-		assertPublicWhitelist(t, pub, "Containix", "", "en", true)
+		assertPublicWhitelist(t, pub, "Containix", "", "en", false)
 		if countSettingsRows(t, st) != 0 {
 			t.Fatal("Public must not persist system_settings row")
+		}
+		sec, secErr := svc.SecuritySettings(ctx)
+		if secErr != nil || sec != (identity.SecuritySettings{}) {
+			t.Fatalf("default SecuritySettings = (%+v, %v), want zero", sec, secErr)
 		}
 	})
 }
@@ -209,7 +214,7 @@ func TestServiceUpdateRoundTripConflictAndAuditBothDialects(t *testing.T) {
 		patch := settings.Patch{
 			SystemName:          stringPtr("  Acme Platform  "),
 			DefaultLocale:       stringPtr("zh-cn"),
-			RegistrationEnabled: boolPtr(false),
+			RegistrationEnabled: boolPtr(true),
 			Theme: &settings.ThemePatch{
 				PrimaryLight: stringPtr("#AABBCC"),
 				PrimaryDark:  stringPtr("#112233"),
@@ -242,7 +247,7 @@ func TestServiceUpdateRoundTripConflictAndAuditBothDialects(t *testing.T) {
 			t.Fatalf("Update: %v", appErr)
 		}
 		if view.Version != 2 || view.SystemName != "Acme Platform" || view.DefaultLocale != "zh-CN" ||
-			view.RegistrationEnabled || view.Security.RegistrationEnabled ||
+			!view.RegistrationEnabled || !view.Security.RegistrationEnabled ||
 			!view.Security.SingleSession || !view.Security.OTPEnabled ||
 			view.Theme != (settings.Theme{PrimaryLight: "#aabbcc", PrimaryDark: "#112233", Radius: 12}) ||
 			view.Login.Title != "Sign in to Acme" || view.Login.Subtitle != "Line one\nLine two" || view.Login.Footer != "Acme Footer" ||
@@ -296,7 +301,7 @@ func TestServiceUpdateRoundTripConflictAndAuditBothDialects(t *testing.T) {
 			t.Fatalf("Get after update: %v", getErr)
 		}
 		if got.Version != 2 || got.SystemName != "Acme Platform" || got.DefaultLocale != "zh-CN" ||
-			got.RegistrationEnabled != false || got.Security != view.Security || got.Theme != view.Theme ||
+			!got.RegistrationEnabled || got.Security != view.Security || got.Theme != view.Theme ||
 			got.Login != view.Login || got.Modules != view.Modules ||
 			got.UpdatedBy == nil || *got.UpdatedBy != testActorID ||
 			got.UpdatedAt == nil || *got.UpdatedAt != *view.UpdatedAt {
@@ -311,11 +316,11 @@ func TestServiceUpdateRoundTripConflictAndAuditBothDialects(t *testing.T) {
 		if err := json.Unmarshal([]byte(rawDoc), &storedDoc); err != nil {
 			t.Fatalf("decode stored document: %v", err)
 		}
-		if storedDoc["registration_enabled"] != false {
+		if storedDoc["registration_enabled"] != true {
 			t.Fatalf("stored registration_enabled = %v", storedDoc["registration_enabled"])
 		}
 		sec := storedDoc["security"].(map[string]any)
-		if sec["registration_enabled"] != false || sec["single_session"] != true || sec["otp_enabled"] != true {
+		if sec["registration_enabled"] != true || sec["single_session"] != true || sec["otp_enabled"] != true {
 			t.Fatalf("stored security = %v", sec)
 		}
 		mods := storedDoc["modules"].(map[string]any)
@@ -331,7 +336,7 @@ func TestServiceUpdateRoundTripConflictAndAuditBothDialects(t *testing.T) {
 		if pubErr != nil {
 			t.Fatalf("Public after update: %v", pubErr)
 		}
-		assertPublicWhitelist(t, pub, "Acme Platform", "", "zh-CN", false)
+		assertPublicWhitelist(t, pub, "Acme Platform", "", "zh-CN", true)
 		if pub.Theme != view.Theme || pub.Login.Title != "Sign in to Acme" ||
 			pub.Login.Subtitle != "Line one\nLine two" || pub.Login.Footer != "Acme Footer" {
 			t.Fatalf("public projection = %+v", pub)
@@ -592,10 +597,10 @@ func TestServiceValidationBothDialectIndependent(t *testing.T) {
 		"system_name":          "Logo Test",
 		"logo_path":            logoKey,
 		"default_locale":       "en",
-		"registration_enabled": true,
+		"registration_enabled": false,
 		"theme":                settings.Theme{Radius: 6},
 		"login":                settings.Login{Title: "Hi", BackgroundPath: bgKey},
-		"security":             settings.Security{RegistrationEnabled: true},
+		"security":             settings.Security{RegistrationEnabled: false},
 		"agent":                settings.Agent{},
 		"modules":              settings.DefaultModules(),
 	})
@@ -613,7 +618,7 @@ func TestServiceValidationBothDialectIndependent(t *testing.T) {
 	if pubErr != nil {
 		t.Fatalf("Public logo: %v", pubErr)
 	}
-	assertPublicWhitelist(t, pub, "Logo Test", view.LogoURL, "en", true)
+	assertPublicWhitelist(t, pub, "Logo Test", view.LogoURL, "en", false)
 	if pub.Login.Title != "Hi" {
 		t.Fatalf("public login = %+v", pub.Login)
 	}
@@ -799,6 +804,102 @@ func TestDecodeStoredDocumentLegacyDefaultsAndNormalization(t *testing.T) {
 	if _, appErr := svc.Get(ctx); appErr == nil || appErr.Code != core.CodeInternalError {
 		t.Fatalf("mismatched registration doc = %v, want internal error", appErr)
 	}
+}
+
+func TestDecodeStoredDocumentRejectsExplicitNullAndInvalidTypes(t *testing.T) {
+	var mods settings.Modules
+	if err := json.Unmarshal([]byte(`{"helm":null}`), &mods); err == nil {
+		t.Fatal("Modules.UnmarshalJSON accepted explicit null")
+	}
+	if err := json.Unmarshal([]byte(`null`), &mods); err == nil {
+		t.Fatal("Modules.UnmarshalJSON accepted null object")
+	}
+	if err := json.Unmarshal([]byte(`{"bogus":true}`), &mods); err == nil {
+		t.Fatal("Modules.UnmarshalJSON accepted unknown key")
+	}
+
+	forEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc := newService(t, st)
+		ctx := context.Background()
+		badDocs := []string{
+			`{"system_name":null}`,
+			`{"default_locale":null}`,
+			`{"registration_enabled":null}`,
+			`{"logo_path":null}`,
+			`{"theme":{"primary_light":null}}`,
+			`{"theme":{"primary_dark":null}}`,
+			`{"theme":{"radius":null}}`,
+			`{"theme":null}`,
+			`{"login":{"title":null}}`,
+			`{"login":{"background_path":null}}`,
+			`{"login":null}`,
+			`{"security":{"registration_enabled":null}}`,
+			`{"security":{"single_session":null}}`,
+			`{"security":{"otp_enabled":null}}`,
+			`{"security":null}`,
+			`{"modules":{"helm":null}}`,
+			`{"modules":null}`,
+			`{"agent":null}`,
+			`{"system_name":123}`,
+			`{"theme":{"radius":"6"}}`,
+			`{"security":{"otp_enabled":1}}`,
+			`{"modules":{"helm":"true"}}`,
+			`{"modules":[true]}`,
+			`{"modules":{"bogus":true}}`,
+			`{"agent":{"bogus":true}}`,
+			`{"unknown":1}`,
+			`{"system_name":null,"default_locale":null,"registration_enabled":null,"theme":{"primary_light":null,"primary_dark":null,"radius":null},"login":{"title":null},"security":{"registration_enabled":null,"single_session":null,"otp_enabled":null},"modules":{"helm":null}}`,
+		}
+		const upsert = `INSERT INTO system_settings (id, version, document, updated_by, created_at, updated_at)
+			VALUES (1, 1, ?, 'test', 1, 1)
+			ON CONFLICT (id) DO UPDATE SET version = 1, document = excluded.document`
+		for i, doc := range badDocs {
+			if _, err := st.Exec(ctx, upsert, doc); err != nil {
+				t.Fatalf("case %d seed corrupt doc: %v", i, err)
+			}
+			if _, appErr := svc.Get(ctx); appErr == nil || appErr.Code != core.CodeInternalError {
+				t.Fatalf("case %d GET corrupt doc = %v, want INTERNAL_ERROR", i, appErr)
+			}
+			if _, appErr := svc.Public(ctx); appErr == nil || appErr.Code != core.CodeInternalError {
+				t.Fatalf("case %d Public corrupt doc = %v, want INTERNAL_ERROR", i, appErr)
+			}
+			if _, appErr := svc.Update(ctx, settings.UpdateInput{
+				ExpectedVersion: 1,
+				Patch:           settings.Patch{SystemName: stringPtr("Should Not Apply")},
+			}); appErr == nil || appErr.Code != core.CodeInternalError {
+				t.Fatalf("case %d Update corrupt doc = %v, want INTERNAL_ERROR", i, appErr)
+			}
+			if enabled, err := svc.Enabled(ctx, "modules.helm"); enabled || err == nil {
+				t.Fatalf("case %d ModuleGate corrupt doc = (%v, %v), want fail-closed", i, enabled, err)
+			}
+			if _, err := svc.SecuritySettings(ctx); err == nil {
+				t.Fatalf("case %d SecuritySettings corrupt doc = nil error", i)
+			}
+			var stored string
+			if err := st.QueryRow(ctx, `SELECT document FROM system_settings WHERE id = 1`).Scan(&stored); err != nil {
+				t.Fatalf("case %d read stored doc: %v", i, err)
+			}
+			if stored != doc {
+				t.Fatalf("case %d corrupt doc overwritten: got %q want %q", i, stored, doc)
+			}
+		}
+		// 字段缺失的旧文档仍兼容：缺失字段沿用 ADR 0016 fail-closed 默认值。
+		if _, err := st.Exec(ctx, upsert, `{"system_name":"Partial"}`); err != nil {
+			t.Fatalf("seed partial doc: %v", err)
+		}
+		view, appErr := svc.Get(ctx)
+		if appErr != nil {
+			t.Fatalf("Get partial doc: %v", appErr)
+		}
+		if view.SystemName != "Partial" || view.DefaultLocale != "en" || view.RegistrationEnabled ||
+			view.Security != (settings.Security{}) || view.Theme.Radius != settings.DefaultThemeRadius ||
+			view.Modules != settings.DefaultModules() {
+			t.Fatalf("partial view = %+v", view)
+		}
+		if sec, err := svc.SecuritySettings(ctx); err != nil || sec != (identity.SecuritySettings{}) {
+			t.Fatalf("partial SecuritySettings = (%+v, %v), want zero", sec, err)
+		}
+	})
 }
 
 func TestUpdateWithExplicitConditionalWriteRaceConflict(t *testing.T) {

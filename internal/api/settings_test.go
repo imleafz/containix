@@ -154,7 +154,7 @@ func TestSettingsHandlersContractResponsesAndConcurrency(t *testing.T) {
 	if err := json.Unmarshal(env.Data, &view); err != nil {
 		t.Fatalf("decode settings view: %v", err)
 	}
-	if view.Version != 1 || view.SystemName != "Containix" || view.DefaultLocale != "en" || !view.RegistrationEnabled ||
+	if view.Version != 1 || view.SystemName != "Containix" || view.DefaultLocale != "en" || view.RegistrationEnabled ||
 		view.Modules != settings.DefaultModules() || view.Theme.Radius != 6 || view.LogoURL != "" {
 		t.Fatalf("default view = %+v", view)
 	}
@@ -181,6 +181,13 @@ func TestSettingsHandlersContractResponsesAndConcurrency(t *testing.T) {
 		if strings.Contains(string(env.Data), `"`+forbidden+`"`) {
 			t.Fatalf("public data leaked %q: %s", forbidden, env.Data)
 		}
+	}
+	var defaultPublic settings.Public
+	if err := json.Unmarshal(env.Data, &defaultPublic); err != nil {
+		t.Fatalf("decode default public data: %v", err)
+	}
+	if defaultPublic.RegistrationEnabled {
+		t.Fatalf("default public registration_enabled = true, want false: %s", env.Data)
 	}
 
 	// 未知查询参数 -> 422 VALIDATION_ERROR（字段 unknown_parameter）。
@@ -284,7 +291,6 @@ func TestSettingsHandlersContractResponsesAndConcurrency(t *testing.T) {
 	body := `{
 		"system_name": "Acme",
 		"default_locale": "zh-CN",
-		"registration_enabled": false,
 		"theme": {"primary_light": "#112233", "primary_dark": "#445566", "radius": 4},
 		"login": {"title": "Acme Login", "subtitle": "Sub", "footer": "Foot"},
 		"security": {"single_session": true, "otp_enabled": true},
@@ -411,7 +417,7 @@ func TestSettingsSessionCSRFAndDenialAudit(t *testing.T) {
 	if err := json.Unmarshal(env.Data, &view); err != nil {
 		t.Fatal(err)
 	}
-	if view.Version != 2 || view.UpdatedBy == nil || *view.UpdatedBy != "u1" {
+	if view.Version != 2 || view.UpdatedBy == nil || *view.UpdatedBy != "u1" || view.RegistrationEnabled {
 		t.Fatalf("session update view = %+v", view)
 	}
 
@@ -563,6 +569,59 @@ func TestSettingsModuleGateBeforeAuthAndRateLimit(t *testing.T) {
 	}
 	if pre, principal := brokenRL.counts(); pre != 0 || principal != 0 {
 		t.Fatalf("closed-store gate rate limiter ran: %d/%d", pre, principal)
+	}
+}
+
+func TestSettingsCorruptDocumentFailsClosedAtAPI(t *testing.T) {
+	st := testdb.SQLite(t).Open(t)
+	svc, err := settings.NewService(st)
+	if err != nil {
+		t.Fatalf("settings.NewService: %v", err)
+	}
+	const corrupt = `{"system_name":null,"default_locale":null,"registration_enabled":null,"theme":{"primary_light":null,"primary_dark":null,"radius":null},"login":{"title":null},"security":{"registration_enabled":null,"single_session":null,"otp_enabled":null},"modules":{"helm":null}}`
+	if _, err := st.Exec(context.Background(), `INSERT INTO system_settings (id, version, document, updated_by, created_at, updated_at)
+		VALUES (1, 1, ?, 'test', 1, 1)`, corrupt); err != nil {
+		t.Fatalf("seed corrupt document: %v", err)
+	}
+	reg := httpx.NewRegistry(httpx.RegistryOptions{Services: httpx.GateServices{
+		Authenticator: validAPIKeyAuth(),
+		Authorizer:    allowAuthorizer(),
+		ModuleGate:    svc,
+		RateLimiter:   &countingRateLimiter{},
+	}})
+	if err := api.RegisterWithServices(reg, nil, svc); err != nil {
+		t.Fatalf("RegisterWithServices: %v", err)
+	}
+	h := httpx.New(httpx.Options{}).Wrap(reg)
+	doc := settingsDoc(t, reg)
+	auth := map[string]string{"Authorization": "Bearer cnx_test"}
+
+	checkInternalError := func(method, path, body string, headers map[string]string) {
+		t.Helper()
+		rec := doSettingsRequest(h, method, path, body, headers)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s corrupt document = %d, want 500 body=%s", method, path, rec.Code, rec.Body.String())
+		}
+		env := validateSettingsResponse(t, doc, method, path, rec)
+		if env.Code != core.CodeInternalError {
+			t.Fatalf("%s %s corrupt document envelope = %+v", method, path, env)
+		}
+	}
+	checkInternalError(http.MethodGet, "/api/v1/settings", "", auth)
+	checkInternalError(http.MethodGet, "/api/v1/settings/public", "", nil)
+	checkInternalError(http.MethodPatch, "/api/v1/settings", `{"system_name":"Should Not Apply"}`, map[string]string{
+		"Authorization": "Bearer cnx_test", "Content-Type": "application/json", "If-Match": `"1"`,
+	})
+
+	var stored string
+	if err := st.QueryRow(context.Background(), `SELECT document FROM system_settings WHERE id = 1`).Scan(&stored); err != nil {
+		t.Fatalf("read stored document: %v", err)
+	}
+	if stored != corrupt {
+		t.Fatalf("corrupt document overwritten: got %q want %q", stored, corrupt)
+	}
+	if enabled, err := svc.Enabled(context.Background(), "modules.helm"); enabled || err == nil {
+		t.Fatalf("ModuleGate corrupt document = (%v, %v), want fail-closed", enabled, err)
 	}
 }
 

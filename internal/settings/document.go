@@ -176,25 +176,18 @@ type Modules struct {
 // UnmarshalJSON 严格校验模块键：未知键或非布尔值均返回错误（fail-closed）。
 // 缺失键保留接收者当前值（默认全部 false）。
 func (m *Modules) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if raw == nil {
-		return errors.New("settings: modules must be a JSON object")
+	raw, err := decodeJSONObject(data)
+	if err != nil {
+		return fmt.Errorf("settings: modules must be a JSON object: %w", err)
 	}
 	out := *m
-	keys := make([]string, 0, len(raw))
-	for k := range raw {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := sortedRawKeys(raw)
 	for _, key := range keys {
 		if !isKnownModuleShortKey(key) {
 			return fmt.Errorf("settings: unknown module key %q", key)
 		}
-		var value bool
-		if err := json.Unmarshal(raw[key], &value); err != nil {
+		value, ok := parseJSONBool(raw[key])
+		if !ok {
 			return fmt.Errorf("settings: modules.%s must be a boolean", key)
 		}
 		setModuleShort(&out, key, value)
@@ -272,13 +265,14 @@ type Document struct {
 }
 
 // DefaultDocument 返回缺失 system_settings 行时使用的默认文档。
-// 所有 modules.* 默认关闭；registration_enabled 默认 true（与顶层/security 同步）。
+// 所有 modules.* 与 security.* 开关默认关闭（ADR 0016 fail-closed）；
+// registration_enabled 顶层字段与 security.registration_enabled 保持同步为 false。
 func DefaultDocument() Document {
 	return Document{
 		SystemName:          DefaultSystemName,
 		LogoPath:            "",
 		DefaultLocale:       i18n.DefaultLocale,
-		RegistrationEnabled: true,
+		RegistrationEnabled: false,
 		Theme: Theme{
 			PrimaryLight: "",
 			PrimaryDark:  "",
@@ -286,7 +280,7 @@ func DefaultDocument() Document {
 		},
 		Login: Login{},
 		Security: Security{
-			RegistrationEnabled: true,
+			RegistrationEnabled: false,
 			SingleSession:       false,
 			OTPEnabled:          false,
 		},
@@ -425,23 +419,74 @@ func hasDisallowedTextControl(s string) bool {
 	return false
 }
 
-// decodeDocument 严格解析持久化文档：允许缺失字段沿用默认值，但拒绝未知字段、
-// 未知模块键与非法类型/取值（fail-closed）。
+// decodeDocument 严格解析持久化文档：允许字段缺失（兼容旧文档沿用默认），
+// 但显式 JSON null、非法类型、未知字段、未知模块键与非法取值一律视为损坏文档
+// （fail-closed）。顶层与嵌套的显式 null 不再被 encoding/json 静默忽略。
 func decodeDocument(raw string) (Document, error) {
 	if strings.TrimSpace(raw) == "" {
 		return Document{}, errors.New("settings: empty document")
 	}
-	if hasDuplicateJSONKeys([]byte(raw)) {
-		return Document{}, errors.New("settings: duplicate JSON key in document")
+	top, err := decodeJSONObject([]byte(raw))
+	if err != nil {
+		return Document{}, fmt.Errorf("settings: invalid document: %w", err)
 	}
 	doc := DefaultDocument()
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil {
-		return Document{}, fmt.Errorf("settings: invalid document: %w", err)
-	}
-	if err := ensureNoTrailingJSON(dec); err != nil {
-		return Document{}, fmt.Errorf("settings: invalid document: %w", err)
+	for _, key := range sortedRawKeys(top) {
+		value := top[key]
+		switch key {
+		case "system_name":
+			s, ok := parseJSONString(value)
+			if !ok {
+				return Document{}, invalidDocumentField(key, "must be a string")
+			}
+			doc.SystemName = s
+		case "logo_path":
+			s, ok := parseJSONString(value)
+			if !ok {
+				return Document{}, invalidDocumentField(key, "must be a string")
+			}
+			doc.LogoPath = s
+		case "default_locale":
+			s, ok := parseJSONString(value)
+			if !ok {
+				return Document{}, invalidDocumentField(key, "must be a string")
+			}
+			doc.DefaultLocale = s
+		case "registration_enabled":
+			b, ok := parseJSONBool(value)
+			if !ok {
+				return Document{}, invalidDocumentField(key, "must be a boolean")
+			}
+			doc.RegistrationEnabled = b
+		case "theme":
+			if err := decodeThemeObject(&doc.Theme, value); err != nil {
+				return Document{}, err
+			}
+		case "login":
+			if err := decodeLoginObject(&doc.Login, value); err != nil {
+				return Document{}, err
+			}
+		case "security":
+			if err := decodeSecurityObject(&doc.Security, value); err != nil {
+				return Document{}, err
+			}
+		case "agent":
+			obj, err := decodeJSONObject(value)
+			if err != nil {
+				return Document{}, invalidDocumentField(key, "must be a JSON object")
+			}
+			if len(obj) != 0 {
+				keys := sortedRawKeys(obj)
+				return Document{}, invalidDocumentField("agent."+keys[0], "unknown field")
+			}
+			doc.Agent = Agent{}
+		case "modules":
+			if err := decodeModulesObject(&doc.Modules, value); err != nil {
+				return Document{}, err
+			}
+		default:
+			return Document{}, invalidDocumentField(key, "unknown field")
+		}
 	}
 	if err := reconcileRegistration(&doc, raw); err != nil {
 		return Document{}, err
@@ -451,6 +496,128 @@ func decodeDocument(raw string) (Document, error) {
 	}
 	normalizeDocument(&doc)
 	return doc, nil
+}
+
+func invalidDocumentField(field, reason string) error {
+	return fmt.Errorf("settings: invalid document field %s: %s", field, reason)
+}
+
+func decodeThemeObject(theme *Theme, raw json.RawMessage) error {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return invalidDocumentField("theme", "must be a JSON object")
+	}
+	for _, key := range sortedRawKeys(obj) {
+		value := obj[key]
+		field := "theme." + key
+		switch key {
+		case "primary_light":
+			s, ok := parseJSONString(value)
+			if !ok {
+				return invalidDocumentField(field, "must be a string")
+			}
+			theme.PrimaryLight = s
+		case "primary_dark":
+			s, ok := parseJSONString(value)
+			if !ok {
+				return invalidDocumentField(field, "must be a string")
+			}
+			theme.PrimaryDark = s
+		case "radius":
+			n, ok, code := parseJSONInt(value)
+			if !ok {
+				if code == core.FieldOutOfRange {
+					return invalidDocumentField(field, "must be between 0 and 32")
+				}
+				return invalidDocumentField(field, "must be an integer")
+			}
+			theme.Radius = int(n)
+		default:
+			return invalidDocumentField(field, "unknown field")
+		}
+	}
+	return nil
+}
+
+func decodeLoginObject(login *Login, raw json.RawMessage) error {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return invalidDocumentField("login", "must be a JSON object")
+	}
+	for _, key := range sortedRawKeys(obj) {
+		value := obj[key]
+		field := "login." + key
+		switch key {
+		case "title", "subtitle", "footer", "background_path":
+			s, ok := parseJSONString(value)
+			if !ok {
+				return invalidDocumentField(field, "must be a string")
+			}
+			switch key {
+			case "title":
+				login.Title = s
+			case "subtitle":
+				login.Subtitle = s
+			case "footer":
+				login.Footer = s
+			case "background_path":
+				login.BackgroundPath = s
+			}
+		default:
+			return invalidDocumentField(field, "unknown field")
+		}
+	}
+	return nil
+}
+
+func decodeSecurityObject(security *Security, raw json.RawMessage) error {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return invalidDocumentField("security", "must be a JSON object")
+	}
+	for _, key := range sortedRawKeys(obj) {
+		value := obj[key]
+		field := "security." + key
+		switch key {
+		case "registration_enabled", "single_session", "otp_enabled":
+			b, ok := parseJSONBool(value)
+			if !ok {
+				return invalidDocumentField(field, "must be a boolean")
+			}
+			switch key {
+			case "registration_enabled":
+				security.RegistrationEnabled = b
+			case "single_session":
+				security.SingleSession = b
+			case "otp_enabled":
+				security.OTPEnabled = b
+			}
+		default:
+			return invalidDocumentField(field, "unknown field")
+		}
+	}
+	return nil
+}
+
+func decodeModulesObject(modules *Modules, raw json.RawMessage) error {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return invalidDocumentField("modules", "must be a JSON object")
+	}
+	out := *modules
+	for _, key := range sortedRawKeys(obj) {
+		field := "modules." + key
+		if !isKnownModuleShortKey(key) {
+			return invalidDocumentField(field, "unknown module key")
+		}
+		b, ok := parseJSONBool(obj[key])
+		if !ok {
+			return invalidDocumentField(field, "must be a boolean")
+		}
+		setModuleShort(&out, key, b)
+	}
+	*modules = out
+	return nil
 }
 
 // reconcileRegistration 保证顶层 registration_enabled 与 security.registration_enabled

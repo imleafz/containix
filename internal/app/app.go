@@ -60,13 +60,15 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	if err != nil {
 		return nil, err
 	}
-	identitySvc, err := identity.New(st, cryptoSuite)
-	if err != nil {
-		return nil, err
-	}
 	// #66 合入 internal/audit 后在此注入 settings.WithAuditRecorder(...)（同事务
 	// settings.update 强制审计），并保持 WithSettingsService/默认 ModuleGate 接线。
 	settingsSvc, err := settings.NewService(st)
+	if err != nil {
+		return nil, err
+	}
+	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
+	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）。
+	identitySvc, err := identity.New(st, cryptoSuite, identity.WithSecuritySettingsProvider(settingsSvc))
 	if err != nil {
 		return nil, err
 	}
