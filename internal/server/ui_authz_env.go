@@ -81,15 +81,18 @@ func (p authzPage) buildEnvAccessVM(w http.ResponseWriter, r *http.Request, envI
 	allowed := p.d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeEnvironment, EnvID: envID})
 	now := time.Now().UTC().UnixMilli()
 	return page.EnvAccessViewModel{
-		Shell:      envAccessShell(p, w, r, envID),
-		EnvID:      envID,
-		Tags:       tags.Tags,
-		TagsText:   strings.Join(tags.Tags, ", "),
-		ETag:       etag,
-		Grants:     page.EnvGrantRows(grants.Items),
-		Exceptions: page.EnvExceptionRows(exceptions.Items, now, p.locale),
-		CanManage:  allowed[RouteIDEnvAccessTagsPut],
-		NowMillis:  now,
+		Shell:               envAccessShell(p, w, r, envID),
+		EnvID:               envID,
+		Tags:                tags.Tags,
+		TagsText:            strings.Join(tags.Tags, ", "),
+		ETag:                etag,
+		Grants:              page.EnvGrantRows(grants.Items),
+		Exceptions:          page.EnvExceptionRows(exceptions.Items, now, p.locale),
+		CanEditTags:         allowed[RouteIDEnvAccessTagsPut],
+		CanManageGrants:     allowed[RouteIDEnvAccessGrantsAdd],
+		CanBatchGrants:      allowed[RouteIDEnvAccessGrantsBatch],
+		CanManageExceptions: allowed[RouteIDEnvAccessExcAdd],
+		NowMillis:           now,
 	}, nil
 }
 
@@ -255,7 +258,7 @@ func uiEnvAccessGrantsDelHandler(d uiDeps, svc *authzadmin.Service, log *slog.Lo
 			return
 		}
 		envID, grantID := r.PathValue("envId"), r.PathValue("grantId")
-		formID := "env-grant-form"
+		formID := "env-grant-delete-" + page.SanitizeID(grantID)
 		if _, appErr := parseAuthzForm(w, r); appErr != nil {
 			p.writeEnvAccessError(w, r, envID, formID, appErr, nil)
 			return
@@ -308,7 +311,7 @@ func uiEnvAccessExceptionRevokeHandler(d uiDeps, svc *authzadmin.Service, log *s
 			return
 		}
 		envID, excID := r.PathValue("envId"), r.PathValue("exceptionId")
-		formID := "env-exception-form"
+		formID := "env-exception-delete-" + page.SanitizeID(excID)
 		if _, appErr := parseAuthzForm(w, r); appErr != nil {
 			p.writeEnvAccessError(w, r, envID, formID, appErr, nil)
 			return

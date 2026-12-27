@@ -25,6 +25,7 @@ type TableCell struct {
 	Href     string
 	Datetime string // 非空时以 <time datetime="..."> 输出（RFC 3339 UTC 等）
 	Badge    *BadgeProps
+	Content  templ.Component // 可选单元格子组件（如行内操作表单）；优先于 Text
 	Muted    bool
 }
 
@@ -85,7 +86,9 @@ templ Table(p TableProps) {
 						<tr id={ row.ID }>
 							for idx, cell := range row.Cells {
 								<td class={ cellClass(idx, p.Columns, cell) }>
-									if cell.Badge != nil {
+									if cell.Content != nil {
+										@cell.Content
+									} else if cell.Badge != nil {
 										@Badge(*cell.Badge)
 									} else if cell.Href != "" {
 										if u := SafePath(cell.Href); u != "" {

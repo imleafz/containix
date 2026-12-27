@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/authz"
@@ -243,6 +245,18 @@ func lockTeamTx(ctx context.Context, tx store.Tx, teamID string, suffix string) 
 
 // ListTeams 列出未删除团队（平台 team:list）。
 func (s *Service) ListTeams(ctx context.Context, actor httpx.Principal, limit, offset int) (TeamListData, *core.Error) {
+	return s.ListTeamsFiltered(ctx, actor, limit, offset, "")
+}
+
+// escapeLike 转义 SQL LIKE 通配符，避免用户输入改变匹配语义。
+func escapeLike(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}
+
+// ListTeamsFiltered 在平台 team:list 授权下按名称/描述大小写不敏感关键词过滤团队，
+// 供 #61 团队列表页面复用同一 service（JSON API 仍调用 ListTeams 不传 q）。
+func (s *Service) ListTeamsFiltered(ctx context.Context, actor httpx.Principal, limit, offset int, q string) (TeamListData, *core.Error) {
 	ac, appErr := s.contextFor(ctx, actor)
 	if appErr != nil {
 		return TeamListData{}, appErr
@@ -250,14 +264,25 @@ func (s *Service) ListTeams(ctx context.Context, actor httpx.Principal, limit, o
 	if appErr := s.requirePlatform(ctx, ac, "team:list"); appErr != nil {
 		return TeamListData{}, s.deny(ctx, actor, appErr, "team_list_forbidden", nil, nil)
 	}
+	q = strings.TrimSpace(q)
+	if utf8.RuneCountInString(q) > 200 {
+		return TeamListData{}, validationFrom([]core.FieldError{{Field: "q", Code: core.FieldTooLong}})
+	}
 	limit, offset = normalizePage(limit, offset)
+	where := "deleted_at IS NULL"
+	var args []any
+	if q != "" {
+		pattern := "%" + escapeLike(strings.ToLower(q)) + "%"
+		where += " AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(description) LIKE ? ESCAPE '\\')"
+		args = append(args, pattern, pattern)
+	}
 	var total int
-	if err := s.db.QueryRow(ctx, "SELECT COUNT(*) FROM teams WHERE deleted_at IS NULL").Scan(&total); err != nil {
+	if err := s.db.QueryRow(ctx, "SELECT COUNT(*) FROM teams WHERE "+where, args...).Scan(&total); err != nil {
 		return TeamListData{}, errInternal(err)
 	}
 	rows, err := s.db.Query(ctx,
-		"SELECT "+teamSelectColumns+" FROM teams WHERE deleted_at IS NULL ORDER BY name ASC, id ASC LIMIT ? OFFSET ?",
-		limit, offset)
+		"SELECT "+teamSelectColumns+" FROM teams WHERE "+where+" ORDER BY name ASC, id ASC LIMIT ? OFFSET ?",
+		append(append([]any(nil), args...), limit, offset)...)
 	if err != nil {
 		return TeamListData{}, errInternal(err)
 	}

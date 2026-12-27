@@ -43,11 +43,11 @@ const (
 	RouteIDEnvAccessExcDel      = "page.environments.access.exceptions.revoke"
 	RouteIDEnvAccessTagsPut     = "page.environments.access.tags.put"
 
-	RouteIDObjectClaimPost      = "page.objects.claim.post"
+	RouteIDObjectClaimPost      = "fragment.objects.claim.post"
 	RouteIDObjectAccessPage     = "page.objects.access.get"
 	RouteIDObjectAccessFragment = "fragment.objects.access.get"
-	RouteIDObjectSharesPost     = "page.objects.shares.post"
-	RouteIDObjectSharesDelete   = "page.objects.shares.delete"
+	RouteIDObjectSharesPost     = "fragment.objects.shares.post"
+	RouteIDObjectSharesDelete   = "fragment.objects.shares.delete"
 )
 
 // authzObjectKinds 是六类规范对象访问字面量路径（与 /api/v1 六类共享路由一致）。
@@ -140,6 +140,11 @@ func newAuthzPage(w http.ResponseWriter, r *http.Request, d uiDeps, svc *authzad
 
 // parseAuthzForm 严格校验表单 Content-Type、大小上限、未知字段与重复字段。
 func parseAuthzForm(w http.ResponseWriter, r *http.Request, allowed ...string) (url.Values, *core.Error) {
+	return parseAuthzMultiForm(w, r, nil, allowed...)
+}
+
+// parseAuthzMultiForm 在 parseAuthzForm 基础上允许指定字段出现多值（如权限复选框 permissions）。
+func parseAuthzMultiForm(w http.ResponseWriter, r *http.Request, multi []string, allowed ...string) (url.Values, *core.Error) {
 	ct, _, err := mime.ParseMediaType(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if err != nil || !strings.EqualFold(ct, "application/x-www-form-urlencoded") {
 		return nil, core.New(core.CodeUnsupportedMediaType)
@@ -156,6 +161,10 @@ func parseAuthzForm(w http.ResponseWriter, r *http.Request, allowed ...string) (
 	for _, key := range allowed {
 		allow[key] = true
 	}
+	multiSet := make(map[string]bool, len(multi))
+	for _, key := range multi {
+		multiSet[key] = true
+	}
 	keys := make([]string, 0, len(r.PostForm))
 	for key := range r.PostForm {
 		keys = append(keys, key)
@@ -167,7 +176,7 @@ func parseAuthzForm(w http.ResponseWriter, r *http.Request, allowed ...string) (
 			fields = append(fields, core.FieldError{Field: key, Code: core.FieldUnknownField})
 			continue
 		}
-		if len(r.PostForm[key]) > 1 {
+		if !multiSet[key] && len(r.PostForm[key]) > 1 {
 			fields = append(fields, core.FieldError{Field: key, Code: core.FieldDuplicate})
 		}
 	}

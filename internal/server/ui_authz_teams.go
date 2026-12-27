@@ -78,9 +78,13 @@ func uiTeamsListHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) htt
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
 		}
-		limit := page.ParseAuthzPageInt(values.Get("limit"), core.DefaultLimit)
-		offset := page.ParseAuthzPageInt(values.Get("offset"), 0)
-		data, appErr := p.svc.ListTeams(p.ctx, p.principal, limit, offset)
+		pg, pageErrs := core.ParseOffsetPage(values.Get("limit"), values.Get("offset"))
+		if len(pageErrs) > 0 {
+			httpx.WriteError(w, r, core.ValidationError(pageErrs...), httpx.RequestID(p.ctx))
+			return
+		}
+		limit, offset := pg.Limit, pg.Offset
+		data, appErr := p.svc.ListTeamsFiltered(p.ctx, p.principal, limit, offset, values.Get("q"))
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
@@ -90,7 +94,7 @@ func uiTeamsListHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) htt
 			Shell:      teamsShell(p, w, r, i18n.TFor(p.locale, "teams.title"), i18n.TFor(p.locale, "authz.breadcrumb")),
 			Query:      values.Get("q"),
 			Items:      page.TeamRows(data.Items, p.locale),
-			Pagination: page.FormatAuthzPagination(page.TeamsPath, data.Pagination, limit, offset),
+			Pagination: page.FormatAuthzPaginationQuery(page.TeamsPath, data.Pagination, limit, offset, values),
 			CanCreate:  allowed[RouteIDTeamsCreate],
 		})
 		renderAuthzDual(p.ctx, w, r, log, "page.render_failed", page.TeamsDocument(vm), page.TeamsResultsFragment(vm))
@@ -117,7 +121,7 @@ func uiTeamsCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 			return
 		}
 		allowed := p.d.allowedRoutes(r)
-		fresh, listErr := p.svc.ListTeams(p.ctx, p.principal, core.DefaultLimit, 0)
+		fresh, listErr := p.svc.ListTeamsFiltered(p.ctx, p.principal, core.DefaultLimit, 0, "")
 		if listErr != nil {
 			httpx.WriteError(w, r, listErr, httpx.RequestID(p.ctx))
 			return
@@ -176,8 +180,13 @@ func (p *authzPage) buildTeamDetailVM(w http.ResponseWriter, r *http.Request, id
 		return page.TeamDetailViewModel{}, rolesErr
 	}
 	allowed := p.d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: id})
+	roleOptions := make([]primitive.SelectOption, 0, len(roleRows))
+	for _, role := range roleRows {
+		roleOptions = append(roleOptions, primitive.SelectOption{Value: role.ID, Label: role.Name})
+	}
 	return page.TeamDetailViewModel{
 		Shell:            teamsShell(p, w, r, i18n.TFor(p.locale, "teams.detail.title"), detail.Name),
+		TeamRoleOptions:  roleOptions,
 		Team:             authzadmin.Team{ID: detail.ID, Name: detail.Name, Description: detail.Description, CreatedAt: detail.CreatedAt, UpdatedAt: detail.UpdatedAt, DeletedAt: detail.DeletedAt},
 		ETag:             etag,
 		Members:          page.TeamMemberRows(detail.Members, p.locale),
@@ -330,7 +339,7 @@ func uiTeamMembersAddHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger
 		userID, role := form.Get("user_id"), form.Get("role")
 		var roleIDs *[]string
 		if raw := strings.TrimSpace(form.Get("role_ids")); raw != "" {
-			parsed := authzSplitCSV(raw)
+			parsed := []string{raw}
 			roleIDs = &parsed
 		}
 		_, appErr = p.svc.AddTeamMember(p.ctx, p.principal, id, authzadmin.AddTeamMemberInput{
@@ -363,7 +372,7 @@ func uiTeamMembersUpdateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Log
 		role := form.Get("role")
 		var roleIDs *[]string
 		if raw := strings.TrimSpace(form.Get("role_ids")); raw != "" {
-			parsed := authzSplitCSV(raw)
+			parsed := []string{raw}
 			roleIDs = &parsed
 		}
 		_, appErr = p.svc.UpdateTeamMember(p.ctx, p.principal, id, userID, authzadmin.UpdateTeamMemberInput{

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/a-h/templ"
 	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
@@ -15,7 +16,7 @@ import (
 	"github.com/imleafz/containix/internal/ui/primitive"
 )
 
-var objectClaimUIRouteMeta = authzUIRouteMeta(RouteIDObjectClaimPost, http.MethodPost,
+var objectClaimUIRouteMeta = authzUIFragmentMeta(RouteIDObjectClaimPost, http.MethodPost,
 	"/partials/objects/{kind}/{objectId}/claim", "environment:claim", httpx.MetaScopeObject,
 	httpx.MetaCSRFRequired, authzUIWriteAudit)
 
@@ -24,12 +25,12 @@ func objectAccessFragmentMetas() []httpx.RouteMeta {
 	for _, kind := range authzObjectKinds {
 		metas = append(metas,
 			authzUIFragmentMeta(RouteIDObjectAccessFragment+"."+kind, http.MethodGet,
-				"/partials/objects/"+kind+"/{objectId}/access", kind+":share", httpx.MetaScopeObject,
+				"/partials/objects/"+kind+"/{objectId}/access", kind+":list", httpx.MetaScopeObject,
 				httpx.MetaCSRFNone, authzUIDenyAudit),
-			authzUIRouteMeta(RouteIDObjectSharesPost+"."+kind, http.MethodPost,
+			authzUIFragmentMeta(RouteIDObjectSharesPost+"."+kind, http.MethodPost,
 				"/partials/objects/"+kind+"/{objectId}/shares", kind+":share", httpx.MetaScopeObject,
 				httpx.MetaCSRFRequired, authzUIWriteAudit),
-			authzUIRouteMeta(RouteIDObjectSharesDelete+"."+kind, http.MethodPost,
+			authzUIFragmentMeta(RouteIDObjectSharesDelete+"."+kind, http.MethodPost,
 				"/partials/objects/"+kind+"/{objectId}/shares/{shareId}/delete", kind+":share", httpx.MetaScopeObject,
 				httpx.MetaCSRFRequired, authzUIWriteAudit),
 		)
@@ -41,7 +42,7 @@ func objectAccessPageMetas() []httpx.RouteMeta {
 	metas := make([]httpx.RouteMeta, 0, len(authzObjectKinds))
 	for _, kind := range authzObjectKinds {
 		metas = append(metas, authzUIRouteMeta(RouteIDObjectAccessPage+"."+kind, http.MethodGet,
-			"/environments/{envId}/objects/"+kind+"/{objectId}/access", kind+":share",
+			"/environments/{envId}/objects/"+kind+"/{objectId}/access", kind+":list",
 			httpx.MetaScopeObject, httpx.MetaCSRFNone, authzUIDenyAudit))
 	}
 	return metas
@@ -91,36 +92,41 @@ func objectEnvID(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("env_id"))
 }
 
+func objectFullPageURL(kind, envID, objectID string) string {
+	return "/environments/" + envID + "/objects/" + kind + "/" + objectID + "/access"
+}
+
+func (p authzPage) objectAccessShell(w http.ResponseWriter, r *http.Request) layout.ShellProps {
+	shell := p.d.shellProps(w, r.WithContext(p.ctx), p.locale, i18n.TFor(p.locale, "objectaccess.title"), []layout.BreadcrumbItem{
+		{Label: i18n.TFor(p.locale, "nav.home"), Href: "/"},
+		{Label: i18n.TFor(p.locale, "objectaccess.title")},
+	})
+	shell.CSRF = p.csrf
+	return shell
+}
+
 func (p authzPage) buildObjectAccessCard(w http.ResponseWriter, r *http.Request, kind, envID, objectID string) (page.ObjectAccessCardProps, *core.Error) {
-	ownership, found, appErr := p.svc.GetObjectOwnership(p.ctx, p.principal, envID, kind, objectID)
+	view, appErr := p.svc.GetObjectAccess(p.ctx, p.principal, envID, kind, objectID)
 	if appErr != nil {
 		return page.ObjectAccessCardProps{}, appErr
-	}
-	shares, appErr := p.svc.ListObjectShares(p.ctx, p.principal, envID, kind, objectID, 200, 0)
-	if appErr != nil {
-		return page.ObjectAccessCardProps{}, appErr
-	}
-	data := p.d.accessSurfaceDataFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeEnvironment, EnvID: envID})
-	canClaim := false
-	if data != nil {
-		for _, perm := range data.Permissions {
-			if perm == "environment:claim" || perm == "*" {
-				canClaim = true
-				break
-			}
-		}
 	}
 	card := page.ObjectAccessCardProps{
 		EnvID:    envID,
 		Kind:     kind,
 		ObjectID: objectID,
 		CSRF:     p.csrf,
-		Shares:   page.ObjectShareViews(shares.Items, p.locale),
-		CanClaim: canClaim,
-		CanShare: true,
+		CanClaim: view.CanClaim,
+		CanShare: view.CanShare,
 	}
-	if found {
-		card.Ownership = page.ObjectOwnershipViewFrom(ownership, p.locale)
+	if view.Found {
+		card.Ownership = page.ObjectOwnershipViewFrom(view.Ownership, p.locale)
+	}
+	if view.CanShare {
+		shares, appErr := p.svc.ListObjectShares(p.ctx, p.principal, envID, kind, objectID, 200, 0)
+		if appErr != nil {
+			return page.ObjectAccessCardProps{}, appErr
+		}
+		card.Shares = page.ObjectShareViews(shares.Items, p.locale)
 	}
 	return card, nil
 }
@@ -148,12 +154,7 @@ func uiObjectAccessPageHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logg
 		}
 		node := page.ObjectAccessCard(card)
 		if !htmxresp.IsPartial(r) {
-			shell := p.d.shellProps(w, r.WithContext(p.ctx), p.locale, i18n.TFor(p.locale, "objectaccess.title"), []layout.BreadcrumbItem{
-				{Label: i18n.TFor(p.locale, "nav.home"), Href: "/"},
-				{Label: i18n.TFor(p.locale, "objectaccess.title")},
-			})
-			shell.CSRF = p.csrf
-			node = layout.AppShell(shell, node)
+			node = layout.AppShell(p.objectAccessShell(w, r), node)
 		}
 		if err := htmxresp.Render(p.ctx, w, http.StatusOK, node); err != nil {
 			p.writeRenderFailure(w, r, core.New(core.CodeInternalError))
@@ -204,7 +205,11 @@ func (p authzPage) writeObjectAccessError(w http.ResponseWriter, r *http.Request
 				card.ShareErr = summary
 			}
 		}
-		if err := htmxresp.Render(p.ctx, w, status, page.ObjectAccessCard(card)); err != nil {
+		node := templ.Component(page.ObjectAccessCard(card))
+		if !htmxresp.IsPartial(r) {
+			node = layout.AppShell(p.objectAccessShell(w, r), node)
+		}
+		if err := htmxresp.Render(p.ctx, w, status, node); err != nil {
 			p.writeRenderFailure(w, r, appErr)
 		}
 	}
@@ -244,9 +249,8 @@ func (p authzPage) writeObjectAccessSuccess(w http.ResponseWriter, r *http.Reque
 	}
 	card.Notice = i18n.TFor(p.locale, noticeKey)
 	target := "#" + page.ObjectAccessCardID(kind, objectID)
-	getURL, _, _, _ := page.ObjectAccessRoutes(kind, objectID, envID)
 	if !htmxresp.IsPartial(r) {
-		if err := htmxresp.WriteSuccessRedirect(w, r, getURL, htmxresp.RedirectFull); err != nil {
+		if err := htmxresp.WriteSuccessRedirect(w, r, objectFullPageURL(kind, envID, objectID), htmxresp.RedirectFull); err != nil {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(p.ctx))
 		}
 		return

@@ -351,7 +351,7 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		{server.RouteIDEnvAccessExcAdd, "/environments/{envId}/access/exceptions", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
 		{server.RouteIDEnvAccessExcDel, "/environments/{envId}/access/exceptions/{exceptionId}/delete", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
 		{server.RouteIDEnvAccessTagsPut, "/environments/{envId}/access/tags", "environment:update", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
-		{server.RouteIDObjectClaimPost, "/partials/objects/{kind}/{objectId}/claim", "environment:claim", httpx.MetaScopeObject, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDObjectClaimPost, "/partials/objects/{kind}/{objectId}/claim", "environment:claim", httpx.MetaScopeObject, httpx.MetaSurfaceFragment, httpx.MetaCSRFRequired},
 	}
 	for _, want := range authzPages {
 		meta, ok := byID[want.id]
@@ -367,23 +367,23 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 	}
 	for _, kind := range []string{"container", "image", "volume", "network", "config", "secret"} {
 		objPage := byID[server.RouteIDObjectAccessPage+"."+kind]
-		if objPage.Path != "/environments/{envId}/objects/"+kind+"/{objectId}/access" || objPage.Permission != kind+":share" ||
+		if objPage.Path != "/environments/{envId}/objects/"+kind+"/{objectId}/access" || objPage.Permission != kind+":list" ||
 			objPage.Scope != httpx.MetaScopeObject || objPage.Surface != httpx.MetaSurfacePage || objPage.InOpenAPI() {
 			t.Errorf("#61 object access page meta drifted for %s: %+v", kind, objPage)
 		}
 		fragment := byID[server.RouteIDObjectAccessFragment+"."+kind]
-		if fragment.Path != "/partials/objects/"+kind+"/{objectId}/access" || fragment.Permission != kind+":share" ||
+		if fragment.Path != "/partials/objects/"+kind+"/{objectId}/access" || fragment.Permission != kind+":list" ||
 			fragment.Scope != httpx.MetaScopeObject || fragment.Surface != httpx.MetaSurfaceFragment || fragment.InOpenAPI() {
 			t.Errorf("#61 object access fragment meta drifted for %s: %+v", kind, fragment)
 		}
 		post := byID[server.RouteIDObjectSharesPost+"."+kind]
 		if post.Path != "/partials/objects/"+kind+"/{objectId}/shares" || post.Permission != kind+":share" ||
-			post.CSRF != httpx.MetaCSRFRequired || post.InOpenAPI() {
+			post.Surface != httpx.MetaSurfaceFragment || post.CSRF != httpx.MetaCSRFRequired || post.InOpenAPI() {
 			t.Errorf("#61 object share post meta drifted for %s: %+v", kind, post)
 		}
 		del := byID[server.RouteIDObjectSharesDelete+"."+kind]
 		if del.Path != "/partials/objects/"+kind+"/{objectId}/shares/{shareId}/delete" || del.Permission != kind+":share" ||
-			del.CSRF != httpx.MetaCSRFRequired || del.InOpenAPI() {
+			del.Surface != httpx.MetaSurfaceFragment || del.CSRF != httpx.MetaCSRFRequired || del.InOpenAPI() {
 			t.Errorf("#61 object share delete meta drifted for %s: %+v", kind, del)
 		}
 	}

@@ -3,6 +3,7 @@ package server
 import (
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/imleafz/containix/internal/authzadmin"
@@ -51,23 +52,45 @@ func rolesShell(p authzPage, w http.ResponseWriter, r *http.Request) layout.Shel
 	})
 }
 
-func (p authzPage) buildRolesVM(w http.ResponseWriter, r *http.Request, limit, offset int, teamID *string) (page.RolesViewModel, *core.Error) {
+// canManageRoles 从同一访问面服务按平台/团队作用域计算角色治理能力：
+// 平台管理员由平台作用域解析；团队 owner 由团队作用域解析（不复制权限表达式）。
+func (p authzPage) canManageRoles(r *http.Request, teamID *string, roles []authzadmin.Role) bool {
+	if p.d.allowedRoutes(r)[RouteIDRolesCreate] {
+		return true
+	}
+	if teamID != nil {
+		return p.d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: *teamID})[RouteIDRolesCreate]
+	}
+	seen := map[string]bool{}
+	for _, role := range roles {
+		if role.TeamID == nil || seen[*role.TeamID] {
+			continue
+		}
+		seen[*role.TeamID] = true
+		if p.d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: *role.TeamID})[RouteIDRolesCreate] {
+			return true
+		}
+	}
+	return false
+}
+
+func (p authzPage) buildRolesVM(w http.ResponseWriter, r *http.Request, limit, offset int, teamID *string, query url.Values) (page.RolesViewModel, *core.Error) {
 	data, appErr := p.svc.ListRoles(p.ctx, p.principal, teamID, limit, offset)
 	if appErr != nil {
 		return page.RolesViewModel{}, appErr
 	}
-	allowed := p.d.allowedRoutes(r)
 	teamFilter := ""
 	if teamID != nil {
 		teamFilter = *teamID
 	}
 	return page.RolesViewModel{
-		Shell:        rolesShell(p, w, r),
-		Roles:        page.RoleRows(data.Items, p.locale),
-		Catalog:      page.CatalogActionViews(),
-		Pagination:   page.FormatAuthzPagination(page.RolesPath, data.Pagination, limit, offset),
-		CanManage:    allowed[RouteIDRolesCreate],
-		CreateTeamID: teamFilter,
+		Shell:          rolesShell(p, w, r),
+		Roles:          page.RoleRows(data.Items, p.locale),
+		Catalog:        page.CatalogActionViews(),
+		Pagination:     page.FormatAuthzPaginationQuery(page.RolesPath, data.Pagination, limit, offset, query),
+		CanManage:      p.canManageRoles(r, teamID, data.Items),
+		CreateTeamID:   teamFilter,
+		CreateTeamRole: teamFilter != "",
 	}, nil
 }
 
@@ -83,8 +106,11 @@ func uiRolesListHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) htt
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
 		}
-		limit := page.ParseAuthzPageInt(values.Get("limit"), core.DefaultLimit)
-		offset := page.ParseAuthzPageInt(values.Get("offset"), 0)
+		pg, pageErrs := core.ParseOffsetPage(values.Get("limit"), values.Get("offset"))
+		if len(pageErrs) > 0 {
+			httpx.WriteError(w, r, core.ValidationError(pageErrs...), httpx.RequestID(p.ctx))
+			return
+		}
 		var teamID *string
 		if raw := strings.TrimSpace(values.Get("team_id")); raw != "" {
 			if !core.ValidateUUIDv7(raw) {
@@ -95,7 +121,7 @@ func uiRolesListHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) htt
 			}
 			teamID = &raw
 		}
-		vm, appErr := p.buildRolesVM(w, r, limit, offset, teamID)
+		vm, appErr := p.buildRolesVM(w, r, pg.Limit, pg.Offset, teamID, values)
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
@@ -104,13 +130,9 @@ func uiRolesListHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) htt
 	}
 }
 
-func parseRolePermissions(raw string) []string {
-	return authzSplitCSV(strings.NewReplacer("\n", ",", "\r", ",", ";", ",", "\t", ",").Replace(raw))
-}
-
-func (p authzPage) writeRolesError(w http.ResponseWriter, r *http.Request, formID string, appErr *core.Error, mutate func(*page.RolesViewModel)) {
+func (p authzPage) writeRolesError(w http.ResponseWriter, r *http.Request, formID string, appErr *core.Error, teamID *string, mutate func(*page.RolesViewModel)) {
 	p.writeAuthzRequestError(w, r, formID, appErr, func(status int, pageErr *primitive.FormErrorsProps) {
-		vm, reloadErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, nil)
+		vm, reloadErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, teamID, teamQuery(teamID))
 		if reloadErr != nil {
 			httpx.WriteError(w, r, reloadErr, httpx.RequestID(p.ctx))
 			return
@@ -142,6 +164,14 @@ func (p authzPage) writeRolesError(w http.ResponseWriter, r *http.Request, formI
 	})
 }
 
+func teamQuery(teamID *string) url.Values {
+	q := url.Values{}
+	if teamID != nil {
+		q.Set("team_id", *teamID)
+	}
+	return q
+}
+
 func uiRolesCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, appErr := newAuthzPage(w, r, d, svc, log)
@@ -149,9 +179,9 @@ func uiRolesCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 			httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
 			return
 		}
-		form, appErr := parseAuthzForm(w, r, "name", "description", "team_id", "permissions")
+		form, appErr := parseAuthzMultiForm(w, r, []string{"permissions"}, "name", "description", "team_id", "permissions")
 		if appErr != nil {
-			p.writeRolesError(w, r, page.RoleCreateFormID, appErr, nil)
+			p.writeRolesError(w, r, page.RoleCreateFormID, appErr, nil, nil)
 			return
 		}
 		name, description := form.Get("name"), form.Get("description")
@@ -159,19 +189,20 @@ func uiRolesCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 		if raw := strings.TrimSpace(form.Get("team_id")); raw != "" {
 			teamID = &raw
 		}
-		_, appErr = p.svc.CreateRole(p.ctx, p.principal, authzadmin.CreateRoleInput{
-			TeamID: teamID, Name: name, Description: description,
-			Permissions: parseRolePermissions(form.Get("permissions")),
+		selected := append([]string(nil), form["permissions"]...)
+		role, appErr := p.svc.CreateRole(p.ctx, p.principal, authzadmin.CreateRoleInput{
+			TeamID: teamID, Name: name, Description: description, Permissions: selected,
 		})
 		if appErr != nil {
-			p.writeRolesError(w, r, page.RoleCreateFormID, appErr, func(vm *page.RolesViewModel) {
+			p.writeRolesError(w, r, page.RoleCreateFormID, appErr, teamID, func(vm *page.RolesViewModel) {
 				vm.CreateName = name
 				vm.CreateDesc = description
 				vm.CreateTeamID = form.Get("team_id")
+				vm.SelectedPermissions = selected
 			})
 			return
 		}
-		vm, appErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, nil)
+		vm, appErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, role.TeamID, teamQuery(role.TeamID))
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
@@ -179,8 +210,15 @@ func uiRolesCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 		p.writeSuccess(w, r, "roles.saved", []htmxresp.Partial{
 			{Target: "#" + page.RolesListID, Swap: "outerHTML", Content: page.RolesResultsFragment(vm)},
 			{Target: "#" + page.RoleCreateFormID, Swap: "outerHTML", Content: page.RoleCreateForm(vm)},
-		}, page.RolesPath)
+		}, rolesRedirectURL(role.TeamID))
 	}
+}
+
+func rolesRedirectURL(teamID *string) string {
+	if teamID != nil {
+		return page.RolesPath + "?team_id=" + *teamID
+	}
+	return page.RolesPath
 }
 
 func uiRolesUpdateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) http.HandlerFunc {
@@ -192,28 +230,28 @@ func uiRolesUpdateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 		}
 		id := r.PathValue("id")
 		formID := "role-edit-" + page.SanitizeID(id)
-		form, appErr := parseAuthzForm(w, r, "_etag", "name", "description", "permissions")
+		form, appErr := parseAuthzMultiForm(w, r, []string{"permissions"}, "_etag", "name", "description", "permissions")
 		if appErr != nil {
-			p.writeRolesError(w, r, formID, appErr, nil)
+			p.writeRolesError(w, r, formID, appErr, nil, nil)
 			return
 		}
 		name, description := form.Get("name"), form.Get("description")
-		perms := parseRolePermissions(form.Get("permissions"))
-		_, _, appErr = p.svc.UpdateRole(p.ctx, p.principal, id, authzadmin.UpdateRoleInput{
+		perms := append([]string(nil), form["permissions"]...)
+		role, _, appErr := p.svc.UpdateRole(p.ctx, p.principal, id, authzadmin.UpdateRoleInput{
 			Name: &name, Description: &description, Permissions: &perms, IfMatch: authzIfMatch(form),
 		})
 		if appErr != nil {
-			p.writeRolesError(w, r, formID, appErr, nil)
+			p.writeRolesError(w, r, formID, appErr, nil, nil)
 			return
 		}
-		vm, appErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, nil)
+		vm, appErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, role.TeamID, teamQuery(role.TeamID))
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
 		}
 		p.writeSuccess(w, r, "roles.saved", []htmxresp.Partial{
 			{Target: "#" + page.RolesListID, Swap: "outerHTML", Content: page.RolesResultsFragment(vm)},
-		}, page.RolesPath)
+		}, rolesRedirectURL(role.TeamID))
 	}
 }
 
@@ -227,20 +265,24 @@ func uiRolesDeleteHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 		id := r.PathValue("id")
 		formID := "role-delete-" + page.SanitizeID(id) + "-dialog-form"
 		if _, appErr := parseAuthzForm(w, r); appErr != nil {
-			p.writeRolesError(w, r, formID, appErr, nil)
+			p.writeRolesError(w, r, formID, appErr, nil, nil)
 			return
 		}
 		if appErr := p.svc.DeleteRole(p.ctx, p.principal, id, nil); appErr != nil {
-			p.writeRolesError(w, r, formID, appErr, nil)
+			p.writeRolesError(w, r, formID, appErr, nil, nil)
 			return
 		}
-		vm, appErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, nil)
+		var teamID *string
+		if raw := strings.TrimSpace(r.URL.Query().Get("team_id")); core.ValidateUUIDv7(raw) {
+			teamID = &raw
+		}
+		vm, appErr := p.buildRolesVM(w, r, core.DefaultLimit, 0, teamID, r.URL.Query())
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
 		}
 		p.writeSuccess(w, r, "roles.saved", []htmxresp.Partial{
 			{Target: "#" + page.RolesListID, Swap: "outerHTML", Content: page.RolesResultsFragment(vm)},
-		}, page.RolesPath)
+		}, rolesRedirectURL(teamID))
 	}
 }

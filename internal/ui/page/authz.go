@@ -1,6 +1,7 @@
 package page
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -233,6 +234,7 @@ type TeamDetailViewModel struct {
 	EditDesc         string
 	AddMemberState   AuthzFormState
 	MemberErrors     map[string]*primitive.FormErrorsProps
+	TeamRoleOptions  []primitive.SelectOption
 	AddUserID        string
 	AddRole          string
 	PageErrors       *primitive.FormErrorsProps
@@ -241,16 +243,18 @@ type TeamDetailViewModel struct {
 // ---- 角色页面 ViewModel ----
 
 type RoleRowView struct {
-	ID            string
-	Name          string
-	Description   string
-	TeamID        string
-	ScopeLabel    string
-	TemplateLabel string
-	Permissions   string
-	IsBuiltin     bool
-	EditHref      string
-	DeleteFormID  string
+	ID              string
+	Name            string
+	Description     string
+	TeamID          string
+	ScopeLabel      string
+	TemplateLabel   string
+	Permissions     string
+	PermissionsList []string
+	ETag            string
+	IsBuiltin       bool
+	EditHref        string
+	DeleteFormID    string
 }
 
 type CatalogActionView struct {
@@ -260,17 +264,19 @@ type CatalogActionView struct {
 }
 
 type RolesViewModel struct {
-	Shell        layout.ShellProps
-	Roles        []RoleRowView
-	Catalog      []CatalogActionView
-	Pagination   primitive.PaginationProps
-	CanManage    bool
-	CreateState  AuthzFormState
-	RoleErrors   map[string]*primitive.FormErrorsProps
-	CreateName   string
-	CreateDesc   string
-	CreateTeamID string
-	PageErrors   *primitive.FormErrorsProps
+	Shell               layout.ShellProps
+	Roles               []RoleRowView
+	Catalog             []CatalogActionView
+	Pagination          primitive.PaginationProps
+	CanManage           bool
+	CreateState         AuthzFormState
+	RoleErrors          map[string]*primitive.FormErrorsProps
+	CreateName          string
+	CreateDesc          string
+	CreateTeamID        string
+	SelectedPermissions []string
+	CreateTeamRole      bool
+	PageErrors          *primitive.FormErrorsProps
 }
 
 func RoleRows(items []authzadmin.Role, locale string) []RoleRowView {
@@ -291,16 +297,18 @@ func RoleRows(items []authzadmin.Role, locale string) []RoleRowView {
 			}
 		}
 		out = append(out, RoleRowView{
-			ID:            item.ID,
-			Name:          item.Name,
-			Description:   item.Description,
-			TeamID:        teamID,
-			ScopeLabel:    i18n.TFor(locale, scopeKey),
-			TemplateLabel: tmplLabel,
-			Permissions:   strings.Join(item.Permissions, ", "),
-			IsBuiltin:     item.IsBuiltin,
-			EditHref:      "#" + RoleEditFormID,
-			DeleteFormID:  RoleDeleteFormID + "-" + SanitizeID(item.ID),
+			ID:              item.ID,
+			Name:            item.Name,
+			Description:     item.Description,
+			TeamID:          teamID,
+			ScopeLabel:      i18n.TFor(locale, scopeKey),
+			TemplateLabel:   tmplLabel,
+			Permissions:     strings.Join(item.Permissions, ", "),
+			PermissionsList: item.Permissions,
+			ETag:            authzadmin.RoleETag(item),
+			IsBuiltin:       item.IsBuiltin,
+			EditHref:        "#" + RoleEditFormID,
+			DeleteFormID:    RoleDeleteFormID + "-" + SanitizeID(item.ID),
 		})
 	}
 	return out
@@ -343,22 +351,25 @@ type EnvExceptionView struct {
 }
 
 type EnvAccessViewModel struct {
-	Shell          layout.ShellProps
-	EnvID          string
-	Tags           []string
-	TagsText       string
-	ETag           string
-	Grants         []EnvGrantView
-	Exceptions     []EnvExceptionView
-	CanManage      bool
-	NowMillis      int64
-	TagsState      AuthzFormState
-	GrantState     AuthzFormState
-	BatchState     AuthzFormState
-	ExceptionState AuthzFormState
-	Notice         string
-	BatchSummary   string
-	PageErrors     *primitive.FormErrorsProps
+	Shell               layout.ShellProps
+	EnvID               string
+	Tags                []string
+	TagsText            string
+	ETag                string
+	Grants              []EnvGrantView
+	Exceptions          []EnvExceptionView
+	CanEditTags         bool
+	CanManageGrants     bool
+	CanBatchGrants      bool
+	CanManageExceptions bool
+	NowMillis           int64
+	TagsState           AuthzFormState
+	GrantState          AuthzFormState
+	BatchState          AuthzFormState
+	ExceptionState      AuthzFormState
+	Notice              string
+	BatchSummary        string
+	PageErrors          *primitive.FormErrorsProps
 }
 
 func EnvGrantRows(items []authzadmin.EnvironmentGrant) []EnvGrantView {
@@ -485,9 +496,15 @@ func formatAuthzDisplay(m core.Millis, locale string) string {
 }
 
 func FormatAuthzPagination(base string, pagination core.OffsetPagination, limit, offset int) primitive.PaginationProps {
+	return FormatAuthzPaginationQuery(base, pagination, limit, offset, nil)
+}
+
+// FormatAuthzPaginationQuery 保留筛选参数（team_id、q、limit 等）于分页链接。
+func FormatAuthzPaginationQuery(base string, pagination core.OffsetPagination, limit, offset int, query url.Values) primitive.PaginationProps {
 	return primitive.PaginationProps{
 		Mode:     primitive.PaginationOffset,
 		BasePath: base,
+		Query:    query,
 		Limit:    limit,
 		Offset:   offset,
 		Total:    int64(pagination.Total),

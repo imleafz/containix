@@ -290,18 +290,51 @@ func loadShare(ctx context.Context, q querier, envID, kind, objectID, shareID st
 	return share, true, nil
 }
 
-// GetObjectOwnership 在共享管理授权通过后返回对象归属唯一事实源行（无归属行返回 found=false）。
-// 供 #61 对象访问卡片复用，与 ListObjectShares 共用 authorizeObjectShare 判定。
-func (s *Service) GetObjectOwnership(ctx context.Context, actor httpx.Principal, envID, kindRaw, objectID string) (ObjectOwnership, bool, *core.Error) {
-	_, kind, appErr := s.authorizeObjectShare(ctx, actor, envID, kindRaw, objectID)
+// ObjectAccessView 是对象访问卡片的只读视图：归属行（可为空）、共享管理能力与认领能力。
+type ObjectAccessView struct {
+	Ownership ObjectOwnership
+	Found     bool
+	CanShare  bool
+	CanClaim  bool
+}
+
+// GetObjectAccess 为 #61 对象访问卡片提供与引擎授权一致的能力判定：
+//   - 读卡片要求对象 <kind>:list 目录动作 + 环境 read 范围（读类动作不按归属隐藏，
+//     允许未认领对象返回 Found=false，以便展示认领表单）；
+//   - CanShare 由 <kind>:share 的 AuthorizeObject 判定（归属者/管理者且平台专属通道）；
+//   - CanClaim 由平台专属 environment:claim + 环境 manage 范围与对象认领规则判定。
+//
+// 环境不存在/软删除与对象层无权限统一返回 404 防枚举；范围/动作不足返回 403。
+func (s *Service) GetObjectAccess(ctx context.Context, actor httpx.Principal, envID, kindRaw, objectID string) (ObjectAccessView, *core.Error) {
+	ac, appErr := s.contextFor(ctx, actor)
 	if appErr != nil {
-		return ObjectOwnership{}, false, appErr
+		return ObjectAccessView{}, appErr
+	}
+	kind, ok := NormalizeObjectKind(kindRaw)
+	if !ok || objectID == "" {
+		if appErr := ac.AuthorizeEnvironment(ctx, envID, "", authz.ScopeLevelRead); appErr != nil {
+			return ObjectAccessView{}, asCoreError(appErr)
+		}
+		return ObjectAccessView{}, s.deny(ctx, actor, errNotFound(), "object_denied", nil, &envID)
+	}
+	if err := ac.AuthorizeObject(ctx, envID, kind, objectID, kind+":list"); err != nil {
+		mapped := asCoreError(err)
+		if mapped.Code == core.CodeForbidden {
+			return ObjectAccessView{}, s.deny(ctx, actor, mapped, "object_access_forbidden", nil, &envID)
+		}
+		return ObjectAccessView{}, s.deny(ctx, actor, mapped, "object_denied", nil, &envID)
 	}
 	ownership, found, err := loadOwnership(ctx, s.db, envID, kind, objectID)
 	if err != nil {
-		return ObjectOwnership{}, false, errInternal(err)
+		return ObjectAccessView{}, errInternal(err)
 	}
-	return ownership, found, nil
+	view := ObjectAccessView{Ownership: ownership, Found: found}
+	view.CanShare = ac.AuthorizeObject(ctx, envID, kind, objectID, kind+":share") == nil
+	if ac.AuthorizeEnvironment(ctx, envID, "environment:claim", authz.ScopeLevelManage) == nil &&
+		(!found || ac.AuthorizeObject(ctx, envID, kind, objectID, "environment:claim") == nil) {
+		view.CanClaim = true
+	}
+	return view, nil
 }
 
 // ListObjectShares 列出对象引用共享（仅归属者/管理者且具备资源 :share 动作可读）。

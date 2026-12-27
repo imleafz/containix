@@ -115,4 +115,80 @@ func TestObjectAccessCardPlatformOnlyAndA11y(t *testing.T) {
 	if strings.Contains(html, `style="`) || strings.Contains(html, "<script") || strings.Contains(html, "hx-on") {
 		t.Errorf("unsafe inline construct in object card")
 	}
+	if !strings.Contains(html, `id="object-access-secret-secret-1-share-delete-share-1"`) ||
+		!strings.Contains(html, "Revoke") || strings.Contains(html, "revoke|") || strings.Contains(html, "objectaccess.revoke") {
+		t.Errorf("object share revoke control missing or unlocalized")
+	}
+}
+
+func TestAuthzActionControlsAndLocalizedLabels(t *testing.T) {
+	ctx := authzTestContext("en")
+	shell := layout.ShellProps{CSRF: "tok"}
+	teamID := "019bf3d0-7c8a-7b2e-9a41-000000000020"
+	grantID := "019bf3d0-7c8a-7b2e-9a41-000000000021"
+	excID := "019bf3d0-7c8a-7b2e-9a41-000000000022"
+	roleID := "019bf3d0-7c8a-7b2e-9a41-000000000023"
+
+	var teams bytes.Buffer
+	if err := TeamsPage(TeamsViewModel{
+		Shell: shell, CanCreate: true,
+		Items:      TeamRows([]authzadmin.Team{{ID: teamID, Name: "Ops"}}, "en"),
+		Pagination: FormatAuthzPagination(TeamsPath, core.OffsetPagination{}, 50, 0),
+	}).Render(ctx, &teams); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(teams.String(), ">Open</a>") || strings.Contains(teams.String(), "teams.table.view") {
+		t.Errorf("team list view action not localized")
+	}
+
+	var detail bytes.Buffer
+	if err := TeamDetailPage(TeamDetailViewModel{
+		Shell: shell, CanManageMembers: true,
+		Members:         TeamMemberRows([]authzadmin.TeamMember{{UserID: teamID, Email: "u@example.com", DisplayName: "U", Role: "owner"}}, "en"),
+		TeamRoleOptions: []primitive.SelectOption{{Value: roleID, Label: "Custom Team Role"}},
+	}).Render(ctx, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail.String(), `name="role_ids"`) || !strings.Contains(detail.String(), "Custom Team Role") ||
+		!strings.Contains(detail.String(), "team-member-remove-") || strings.Contains(detail.String(), "update|") {
+		t.Errorf("member role selector or remove control missing")
+	}
+
+	var roles bytes.Buffer
+	if err := RolesPage(RolesViewModel{
+		Shell: shell, CanManage: true, Catalog: CatalogActionViews(),
+		Roles:      RoleRows([]authzadmin.Role{{ID: roleID, Name: "Custom", Permissions: []string{"team:read"}}}, "en"),
+		Pagination: FormatAuthzPagination(RolesPath, core.OffsetPagination{}, 50, 0),
+	}).Render(ctx, &roles); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(roles.String(), `name="permissions"`) ||
+		!strings.Contains(roles.String(), `name="_etag"`) ||
+		!strings.Contains(roles.String(), "role-delete-"+SanitizeID(roleID)+"-dialog") ||
+		strings.Contains(roles.String(), "<details>") {
+		t.Errorf("role catalog checkboxes, ETag or delete dialog missing")
+	}
+
+	var env bytes.Buffer
+	if err := EnvAccessPage(EnvAccessViewModel{
+		Shell: shell, EnvID: shell.Locale + "-env",
+		CanEditTags: true, CanManageGrants: true, CanBatchGrants: true, CanManageExceptions: true,
+		Grants:     []EnvGrantView{{ID: grantID, SubjectID: teamID, SubjectType: "user", Permission: "environment:read", DeleteHref: "/grants/" + grantID + "/delete"}},
+		Exceptions: []EnvExceptionView{{ID: excID, SubjectID: teamID, SubjectType: "user", Permission: "environment:read", Status: "Active", StatusKey: "envaccess.exception.active", DeleteHref: "/exceptions/" + excID + "/delete"}},
+	}).Render(ctx, &env); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`id="env-grant-delete-` + SanitizeID(grantID) + `"`,
+		`id="env-exception-delete-` + SanitizeID(excID) + `"`,
+		">Revoke</button>",
+		`name="_csrf" value="tok"`,
+	} {
+		if !strings.Contains(env.String(), want) {
+			t.Errorf("env access action control missing %q", want)
+		}
+	}
+	if strings.Contains(env.String(), "revoke|") || strings.Contains(env.String(), "envaccess.revoke") {
+		t.Errorf("env access placeholder or raw i18n key rendered")
+	}
 }

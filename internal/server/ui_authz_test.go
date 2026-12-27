@@ -184,6 +184,14 @@ func authzUIForm(pairs ...string) url.Values {
 	return v
 }
 
+func authzUIMultiForm(pairs ...string) url.Values {
+	v := url.Values{}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		v.Add(pairs[i], pairs[i+1])
+	}
+	return v
+}
+
 func authzUIExpectHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
@@ -341,19 +349,19 @@ func TestAuthzUITeamsMembersAndLastOwnerConflict(t *testing.T) {
 
 func TestAuthzUIRolesAntiEscalationAndInUse(t *testing.T) {
 	f := newAuthzUIFixture(t)
-	// 防提权：非 platform_admin 持有 `*` 被拒（422）。
+	// 防提权：团队角色包含平台专属动作（environment:manage）被静态目录拒绝（422）。
 	esc := authzUIDo(f.h, http.MethodPost, page.RolesPath, f.admin,
-		authzUIForm("name", "Escalation", "permissions", "*"), true, nil)
+		authzUIMultiForm("name", "Escalation", "team_id", f.teamID, "permissions", "environment:manage"), true, nil)
 	if esc.Code != http.StatusUnprocessableEntity {
 		t.Errorf("escalation = %d body=%s", esc.Code, esc.Body.String())
 	}
 	unknown := authzUIDo(f.h, http.MethodPost, page.RolesPath, f.admin,
-		authzUIForm("name", "Unknown", "permissions", "nope:action"), true, nil)
+		authzUIMultiForm("name", "Unknown", "permissions", "nope:action"), true, nil)
 	if unknown.Code != http.StatusUnprocessableEntity {
 		t.Errorf("unknown action = %d body=%s", unknown.Code, unknown.Body.String())
 	}
 	created := authzUIDo(f.h, http.MethodPost, page.RolesPath, f.admin,
-		authzUIForm("name", "Custom Readers", "permissions", "team:read,role:list"), true, nil)
+		authzUIMultiForm("name", "Custom Readers", "permissions", "team:read", "permissions", "role:list"), true, nil)
 	if created.Code != http.StatusOK || !strings.Contains(created.Body.String(), `<hx-partial hx-target="#roles-list"`) {
 		t.Fatalf("create role = %d body=%s", created.Code, created.Body.String())
 	}
@@ -372,7 +380,7 @@ func TestAuthzUIRolesAntiEscalationAndInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated := authzUIDo(f.h, http.MethodPost, page.RolesPath+"/"+roleID+"/update", f.admin,
-		authzUIForm("name", "Custom Readers v2", "permissions", "team:read,role:list"), true, nil)
+		authzUIMultiForm("name", "Custom Readers v2", "permissions", "team:read", "permissions", "role:list"), true, nil)
 	if updated.Code != http.StatusOK {
 		t.Errorf("update role = %d body=%s", updated.Code, updated.Body.String())
 	}

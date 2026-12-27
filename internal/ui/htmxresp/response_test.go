@@ -110,6 +110,25 @@ func TestRenderDualAndFragmentSafety(t *testing.T) {
 			t.Fatalf("unsafe fragment accepted: %s", bad)
 		}
 	}
+	// 已转义的用户输入（含 on*=/style= 字样）只是属性值文本，不应误报 500。
+	for _, safe := range []string{
+		`<input type="text" value="&lt;img src=x onerror=alert(1)&gt;">`,
+		`<input value="style=&quot;color:red&quot; onclick=alert(1)">`,
+	} {
+		if err := AssertHTMLSafe([]byte(safe)); err != nil {
+			t.Fatalf("escaped attribute text rejected: %s: %v", safe, err)
+		}
+	}
+	// 真实未转义内联处理器仍须拒绝。
+	for _, bad := range []string{
+		`<input value="ok" onclick="alert(1)">`,
+		`<div style="color:red">x</div>`,
+		`<a hx-on:click="alert(1)">x</a>`,
+	} {
+		if err := AssertHTMLSafe([]byte(bad)); !errors.Is(err, ErrFragmentUnsafe) {
+			t.Fatalf("real inline handler accepted: %s", bad)
+		}
+	}
 }
 
 func TestWriteValidation422Contract(t *testing.T) {

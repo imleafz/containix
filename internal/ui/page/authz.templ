@@ -130,7 +130,7 @@ templ TeamsResultsFragment(vm TeamsViewModel) {
 			Caption:     i18n.T(ctx, "teams.table.caption"),
 			State:       authzTableState(len(vm.Items)),
 			Columns:     authzColumns(ctx, []string{"teams.column.name", "teams.column.description", "teams.column.created_at", "teams.column.actions"}),
-			Rows:        teamTableRows(vm.Items),
+			Rows:        teamTableRows(ctx, vm.Items),
 			Empty: &primitive.EmptyStateProps{
 				Title:       i18n.T(ctx, "teams.empty.title"),
 				Description: i18n.T(ctx, "teams.empty.description"),
@@ -142,7 +142,7 @@ templ TeamsResultsFragment(vm TeamsViewModel) {
 	</div>
 }
 
-func teamTableRows(items []TeamRowView) []primitive.TableRow {
+func teamTableRows(ctx context.Context, items []TeamRowView) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(items))
 	for _, item := range items {
 		rows = append(rows, primitive.TableRow{
@@ -151,7 +151,7 @@ func teamTableRows(items []TeamRowView) []primitive.TableRow {
 				{Text: item.Name, Href: item.Href},
 				{Text: item.Description, Muted: true},
 				{Text: item.CreatedText, Datetime: item.CreatedAt},
-				{Text: "teams.table.view"},
+				{Text: i18n.T(ctx, "teams.table.view"), Href: item.Href},
 			},
 		})
 	}
@@ -287,7 +287,7 @@ templ TeamMembersFragment(vm TeamDetailViewModel) {
 		if vm.CanManageMembers {
 			@TeamAddMemberForm(vm)
 			for _, member := range vm.Members {
-				@teamMemberRoleForm(vm, member)
+				@teamMemberRoleDialog(vm, member)
 				@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
 					ID:          "team-member-remove-" + SanitizeID(member.UserID) + "-dialog",
 					Title:       i18n.T(ctx, "teams.member.remove_title"),
@@ -312,35 +312,51 @@ func teamMemberTableRows(vm TeamDetailViewModel, items []TeamMemberView) []primi
 			{Text: item.RoleLabel},
 			{Text: item.TeamRoles, Muted: true},
 		}
-		actions := ""
 		if vm.CanManageMembers {
-			actions = "update|" + item.UserID + "|remove"
+			cells = append(cells, primitive.TableCell{Content: teamMemberRowActions(vm, item)})
+		} else {
+			cells = append(cells, primitive.TableCell{Text: ""})
 		}
-		cells = append(cells, primitive.TableCell{Text: actions})
 		rows = append(rows, primitive.TableRow{ID: item.UserID, Cells: cells})
 	}
 	return rows
 }
 
-templ teamMemberRoleForm(vm TeamDetailViewModel, member TeamMemberView) {
-	<section class="cx-panel" aria-labelledby={ "team-member-role-" + SanitizeID(member.UserID) + "-title" }>
-		<h3 id={ "team-member-role-" + SanitizeID(member.UserID) + "-title" }>{ i18n.T(ctx, "teams.member.update_title") }: { member.DisplayName }</h3>
-		@primitive.Form(primitive.FormProps{
-			ID:        "team-member-role-" + SanitizeID(member.UserID),
-			Action:    TeamsAction(vm.Team.ID) + "/members/" + member.UserID + "/update",
-			CSRF:      vm.Shell.CSRF,
-			Status4xx: authzErrorsTarget("team-member-role-" + SanitizeID(member.UserID)),
-			Errors:    vm.MemberErrors[member.UserID],
-		}, teamMemberRoleFields(member))
+templ teamMemberRowActions(vm TeamDetailViewModel, member TeamMemberView) {
+	<div class="cx-inline-form cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{
+			Variant:    primitive.VariantSecondary,
+			Label:      i18n.T(ctx, "common.edit"),
+			DialogOpen: "team-member-role-" + SanitizeID(member.UserID) + "-dialog",
+		})
 		@primitive.Button(primitive.ButtonProps{
 			Variant:    primitive.VariantDanger,
-			Label:      i18n.T(ctx, "teams.member.remove_title"),
+			Label:      i18n.T(ctx, "common.remove"),
 			DialogOpen: "team-member-remove-" + SanitizeID(member.UserID) + "-dialog",
 		})
-	</section>
+	</div>
 }
 
-templ teamMemberRoleFields(member TeamMemberView) {
+templ teamMemberRoleDialog(vm TeamDetailViewModel, member TeamMemberView) {
+	@primitive.Modal(primitive.ModalProps{
+		ID:          "team-member-role-" + SanitizeID(member.UserID) + "-dialog",
+		Title:       i18n.T(ctx, "teams.member.update_title"),
+		Description: member.DisplayName,
+		CloseLabel:  i18n.T(ctx, "common.cancel"),
+	}, teamMemberRoleForm(vm, member), nil)
+}
+
+templ teamMemberRoleForm(vm TeamDetailViewModel, member TeamMemberView) {
+	@primitive.Form(primitive.FormProps{
+		ID:        "team-member-role-" + SanitizeID(member.UserID),
+		Action:    TeamsAction(vm.Team.ID) + "/members/" + member.UserID + "/update",
+		CSRF:      vm.Shell.CSRF,
+		Status4xx: authzErrorsTarget("team-member-role-" + SanitizeID(member.UserID)),
+		Errors:    vm.MemberErrors[member.UserID],
+	}, teamMemberRoleFields(vm, member))
+}
+
+templ teamMemberRoleFields(vm TeamDetailViewModel, member TeamMemberView) {
 	@primitive.SelectField(primitive.SelectProps{
 		ID:       "team-member-role-" + SanitizeID(member.UserID) + "-role",
 		Name:     "role",
@@ -351,16 +367,27 @@ templ teamMemberRoleFields(member TeamMemberView) {
 			{Value: "owner", Label: i18n.T(ctx, "teams.member.role.owner"), Selected: member.Role == "owner"},
 		},
 	})
-	@primitive.InputField(primitive.InputProps{
+	@primitive.SelectField(primitive.SelectProps{
 		ID:    "team-member-role-" + SanitizeID(member.UserID) + "-role_ids",
 		Name:  "role_ids",
 		Label: i18n.T(ctx, "authz.field.role_ids"),
-		Value: member.TeamRoleIDs,
 		Help:  i18n.T(ctx, "teams.roles.readonly_hint"),
+		Options: append([]primitive.SelectOption{
+			{Value: "", Label: i18n.T(ctx, "teams.member.no_team_role"), Selected: member.TeamRoleIDs == ""},
+		}, teamRoleOptionsFor(vm.TeamRoleOptions, member.TeamRoleIDs)...),
 	})
 	<div class="cx-form-actions">
 		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "common.save")})
 	</div>
+}
+
+func teamRoleOptionsFor(options []primitive.SelectOption, selected string) []primitive.SelectOption {
+	out := make([]primitive.SelectOption, 0, len(options))
+	for _, opt := range options {
+		opt.Selected = opt.Value == selected
+		out = append(out, opt)
+	}
+	return out
 }
 
 templ TeamAddMemberForm(vm TeamDetailViewModel) {
@@ -398,11 +425,14 @@ templ teamAddMemberFields(vm TeamDetailViewModel) {
 			{Value: "owner", Label: i18n.T(ctx, "teams.member.role.owner")},
 		},
 	})
-	@primitive.InputField(primitive.InputProps{
+	@primitive.SelectField(primitive.SelectProps{
 		ID:    TeamMemberAddFormID + "-role_ids",
 		Name:  "role_ids",
 		Label: i18n.T(ctx, "authz.field.role_ids"),
 		Help:  i18n.T(ctx, "teams.roles.readonly_hint"),
+		Options: append([]primitive.SelectOption{
+			{Value: "", Label: i18n.T(ctx, "teams.member.no_team_role"), Selected: true},
+		}, vm.TeamRoleOptions...),
 	})
 	<div class="cx-form-actions">
 		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "teams.member.add_title")})
@@ -427,19 +457,6 @@ templ RolesPage(vm RolesViewModel) {
 			<h2 id="roles-catalog-title">{ i18n.T(ctx, "roles.catalog_title") }</h2>
 			<p class="cx-muted">{ i18n.T(ctx, "roles.catalog_hint") }</p>
 			<p class="cx-muted">{ i18n.T(ctx, "roles.builtin_notice") }</p>
-			<details>
-				<summary>{ i18n.T(ctx, "roles.catalog_title") }</summary>
-				<ul>
-					for _, action := range vm.Catalog {
-						<li>
-							<code>{ action.Expression }</code>
-							if action.TeamForbidden {
-								<span class="cx-badge">{ i18n.T(ctx, "authz.scope.platform") }</span>
-							}
-						</li>
-					}
-				</ul>
-			</details>
 		</section>
 		@RolesResultsFragment(vm)
 	</div>
@@ -482,18 +499,44 @@ templ roleCreateFields(vm RolesViewModel) {
 		Value: vm.CreateTeamID,
 		Help:  i18n.T(ctx, "roles.scope.platform"),
 	})
-	@primitive.InputField(primitive.InputProps{
-		ID:       RoleCreateFormID + "-permissions",
-		Name:     "permissions",
-		Label:    i18n.T(ctx, "authz.field.permissions"),
-		Type:     "textarea",
-		Rows:     3,
-		Required: true,
-		Help:     i18n.T(ctx, "roles.catalog_hint"),
-	})
+	@permissionCatalogCheckboxes(RoleCreateFormID, vm.SelectedPermissions, vm.CreateTeamID != "", vm.Catalog)
 	<div class="cx-form-actions">
 		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "roles.submit")})
 	</div>
+}
+
+templ permissionCatalogCheckboxes(formID string, selected []string, teamRole bool, catalog []CatalogActionView) {
+	<fieldset class="cx-field">
+		<legend class="cx-label">{ i18n.T(ctx, "roles.catalog_select") }</legend>
+		<p class="cx-help">{ i18n.T(ctx, "roles.catalog_hint") }</p>
+		<div class="cx-checkbox-grid">
+			for _, action := range catalog {
+				<label class="cx-checkbox-field" for={ formID + "-perm-" + SanitizeID(action.Expression) }>
+					<input
+						type="checkbox"
+						id={ formID + "-perm-" + SanitizeID(action.Expression) }
+						name="permissions"
+						value={ action.Expression }
+						checked?={ containsPermission(selected, action.Expression) }
+						disabled?={ teamRole && action.TeamForbidden }
+					/>
+					<code>{ action.Expression }</code>
+					if action.TeamForbidden {
+						<span class="cx-badge">{ i18n.T(ctx, "authz.scope.platform") }</span>
+					}
+				</label>
+			}
+		</div>
+	</fieldset>
+}
+
+func containsPermission(selected []string, expression string) bool {
+	for _, s := range selected {
+		if s == expression {
+			return true
+		}
+	}
+	return false
 }
 
 templ RolesResultsFragment(vm RolesViewModel) {
@@ -519,57 +562,82 @@ templ RolesResultsFragment(vm RolesViewModel) {
 func roleTableRows(locale string, vm RolesViewModel) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(vm.Roles))
 	for _, item := range vm.Roles {
-		action := ""
+		var content templ.Component
 		if vm.CanManage {
-			if item.IsBuiltin {
-				action = i18n.TFor(locale, "authz.common.readonly")
-			} else {
-				action = i18n.TFor(locale, "common.actions")
-			}
+			content = roleRowActions(locale, item)
 		}
 		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
 			{Text: item.Name},
 			{Text: item.ScopeLabel},
 			{Text: item.TemplateLabel, Muted: true},
 			{Text: item.Permissions},
-			{Text: action},
+			{Content: content, Text: ConditionalText(vm.CanManage && item.IsBuiltin, i18n.TFor(locale, "authz.common.readonly"))},
 		}})
 	}
 	return rows
 }
 
+func ConditionalText(cond bool, value string) string {
+	if cond {
+		return value
+	}
+	return ""
+}
+
+templ roleRowActions(locale string, item RoleRowView) {
+	if item.IsBuiltin {
+		<span class="cx-muted">{ i18n.TFor(locale, "authz.common.readonly") }</span>
+	} else {
+		<div class="cx-inline-form cx-form-actions">
+			@primitive.Button(primitive.ButtonProps{
+				Variant:    primitive.VariantSecondary,
+				Label:      i18n.T(ctx, "common.edit"),
+				DialogOpen: "role-edit-" + SanitizeID(item.ID) + "-dialog",
+			})
+			@primitive.Button(primitive.ButtonProps{
+				Variant:    primitive.VariantDanger,
+				Label:      i18n.T(ctx, "common.remove"),
+				DialogOpen: "role-delete-" + SanitizeID(item.ID) + "-dialog",
+			})
+		</div>
+	}
+}
+
 templ roleManageForms(vm RolesViewModel) {
 	for _, item := range vm.Roles {
 		if !item.IsBuiltin && vm.CanManage {
-			<section class="cx-panel" aria-labelledby={ "role-edit-" + SanitizeID(item.ID) + "-title" }>
-				<h3 id={ "role-edit-" + SanitizeID(item.ID) + "-title" }>{ i18n.T(ctx, "roles.edit_title") }: { item.Name }</h3>
-				@primitive.Form(primitive.FormProps{
-					ID:        "role-edit-" + SanitizeID(item.ID),
-					Action:    RolesPath + "/" + item.ID + "/update",
-					CSRF:      vm.Shell.CSRF,
-					Status4xx: authzErrorsTarget("role-edit-" + SanitizeID(item.ID)),
-					Errors:    vm.RoleErrors[item.ID],
-				}, roleEditFields(item))
-				@primitive.Button(primitive.ButtonProps{
-					Variant:    primitive.VariantDanger,
-					Label:      i18n.T(ctx, "roles.delete_title"),
-					DialogOpen: "role-delete-" + SanitizeID(item.ID) + "-dialog",
-				})
-				@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
-					ID:          "role-delete-" + SanitizeID(item.ID) + "-dialog",
-					Title:       i18n.T(ctx, "roles.delete_title"),
-					Description: i18n.T(ctx, "roles.delete_desc"),
-					Action:      RolesPath + "/" + item.ID + "/delete",
-					CSRF:        vm.Shell.CSRF,
-					SubmitLabel: i18n.T(ctx, "roles.delete_submit"),
-					CancelLabel: i18n.T(ctx, "common.cancel"),
-				})
-			</section>
+			@primitive.Modal(primitive.ModalProps{
+				ID:         "role-edit-" + SanitizeID(item.ID) + "-dialog",
+				Title:      i18n.T(ctx, "roles.edit_title"),
+				Description: item.Name,
+				CloseLabel: i18n.T(ctx, "common.cancel"),
+			}, roleEditForm(vm, item), nil)
+			@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
+				ID:          "role-delete-" + SanitizeID(item.ID) + "-dialog",
+				Title:       i18n.T(ctx, "roles.delete_title"),
+				Description: i18n.T(ctx, "roles.delete_desc"),
+				Action:      RolesPath + "/" + item.ID + "/delete",
+				CSRF:        vm.Shell.CSRF,
+				SubmitLabel: i18n.T(ctx, "roles.delete_submit"),
+				CancelLabel: i18n.T(ctx, "common.cancel"),
+			})
 		}
 	}
 }
 
-templ roleEditFields(item RoleRowView) {
+templ roleEditForm(vm RolesViewModel, item RoleRowView) {
+	@primitive.Form(primitive.FormProps{
+		ID:        "role-edit-" + SanitizeID(item.ID),
+		Action:    RolesPath + "/" + item.ID + "/update",
+		CSRF:      vm.Shell.CSRF,
+		Status412: authzErrorsTarget("role-edit-" + SanitizeID(item.ID)),
+		Status4xx: authzErrorsTarget("role-edit-" + SanitizeID(item.ID)),
+		Errors:    vm.RoleErrors[item.ID],
+	}, roleEditFields(vm, item))
+}
+
+templ roleEditFields(vm RolesViewModel, item RoleRowView) {
+	<input type="hidden" name="_etag" value={ item.ETag }/>
 	@primitive.InputField(primitive.InputProps{
 		ID:       "role-edit-" + SanitizeID(item.ID) + "-name",
 		Name:     "name",
@@ -586,16 +654,7 @@ templ roleEditFields(item RoleRowView) {
 		Rows:     2,
 		Value:    item.Description,
 	})
-	@primitive.InputField(primitive.InputProps{
-		ID:       "role-edit-" + SanitizeID(item.ID) + "-permissions",
-		Name:     "permissions",
-		Label:    i18n.T(ctx, "authz.field.permissions"),
-		Type:     "textarea",
-		Rows:     3,
-		Value:    item.Permissions,
-		Required: true,
-		Help:     i18n.T(ctx, "roles.catalog_hint"),
-	})
+	@permissionCatalogCheckboxes("role-edit-" + SanitizeID(item.ID), item.PermissionsList, item.TeamID != "", vm.Catalog)
 	<div class="cx-form-actions">
 		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "roles.save")})
 	</div>
@@ -611,7 +670,7 @@ templ EnvAccessPage(vm EnvAccessViewModel) {
 		<header class="cx-page-header">
 			<h1>{ i18n.T(ctx, "envaccess.title") }</h1>
 			<p class="cx-muted">{ i18n.T(ctx, "envaccess.subtitle") }</p>
-			if !vm.CanManage {
+			if !vm.CanEditTags && !vm.CanManageGrants && !vm.CanBatchGrants && !vm.CanManageExceptions {
 				<p class="cx-muted" role="status">{ i18n.T(ctx, "envaccess.readonly_hint") }</p>
 			}
 			if vm.Notice != "" {
@@ -627,7 +686,7 @@ templ EnvAccessPage(vm EnvAccessViewModel) {
 templ EnvTagsForm(vm EnvAccessViewModel) {
 	<section class="cx-panel" aria-labelledby="env-tags-title">
 		<h2 id="env-tags-title">{ i18n.T(ctx, "envaccess.tags_title") }</h2>
-		if vm.CanManage {
+		if vm.CanEditTags {
 			@primitive.Form(primitive.FormProps{
 				ID:        EnvTagsFormID,
 				Action:    EnvironmentAccessPath(vm.EnvID) + "/tags",
@@ -681,28 +740,52 @@ templ EnvGrantsFragment(vm EnvAccessViewModel) {
 				Caption: i18n.T(ctx, "envaccess.grants_title"),
 				State:   authzTableState(len(vm.Grants)),
 				Columns: authzColumns(ctx, []string{"envaccess.grants_column.subject", "envaccess.grants_column.permission", "envaccess.grants_column.actions"}),
-				Rows:    envGrantTableRows(vm),
+				Rows:    envGrantTableRows(ctx, vm),
 				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "envaccess.grants_empty")},
 			})
 		</section>
-		if vm.CanManage {
+		if vm.CanManageGrants {
 			@EnvGrantForm(vm)
+		}
+		if vm.CanBatchGrants {
 			@EnvGrantBatchForm(vm)
 		}
 	</div>
 }
 
-func envGrantTableRows(vm EnvAccessViewModel) []primitive.TableRow {
+// authzRowActionForm 为表格行内操作渲染真实 POST 表单（CSRF、htmx/整页回退、错误容器与确认）。
+templ authzRowActionForm(id, action, target, label, csrf string, variant primitive.ButtonVariant) {
+	<form
+		id={ id }
+		method="post"
+		action={ action }
+		class="cx-inline-form"
+		hx-post={ action }
+		hx-target={ target }
+		hx-swap="outerHTML"
+		hx-status:422={ authzErrorsTarget(id) }
+		hx-status:4xx={ authzErrorsTarget(id) }
+		hx-disable="findAll button[type=submit]"
+		hx-sync="this:drop"
+	>
+		@primitive.HiddenCSRF(csrf)
+		<div id={ id + "-errors" } class="cx-form-errors" role="alert" aria-live="assertive" aria-atomic="true"></div>
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: variant, Label: label})
+	</form>
+}
+
+func envGrantTableRows(ctx context.Context, vm EnvAccessViewModel) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(vm.Grants))
 	for _, item := range vm.Grants {
-		action := ""
-		if vm.CanManage {
-			action = "revoke|" + item.DeleteHref
+		var content templ.Component
+		if vm.CanManageGrants {
+			content = authzRowActionForm("env-grant-delete-"+SanitizeID(item.ID), item.DeleteHref,
+				"#"+EnvGrantsID, i18n.TFor(i18n.LocaleFromContext(ctx), "envaccess.revoke"), vm.Shell.CSRF, primitive.VariantDanger)
 		}
 		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
 			{Text: item.SubjectType + ":" + item.SubjectID},
 			{Text: item.Permission},
-			{Text: action},
+			{Content: content},
 		}})
 	}
 	return rows
@@ -834,22 +917,23 @@ templ EnvExceptionsFragment(vm EnvAccessViewModel) {
 				Caption: i18n.T(ctx, "envaccess.exceptions_title"),
 				State:   authzTableState(len(vm.Exceptions)),
 				Columns: authzColumns(ctx, []string{"envaccess.exceptions_column.subject", "envaccess.exceptions_column.permission", "envaccess.exceptions_column.reason", "envaccess.exceptions_column.expires_at", "envaccess.exceptions_column.status", "envaccess.exceptions_column.actions"}),
-				Rows:    envExceptionTableRows(vm),
+				Rows:    envExceptionTableRows(ctx, vm),
 				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "envaccess.exceptions_empty")},
 			})
 		</section>
-		if vm.CanManage {
+		if vm.CanManageExceptions {
 			@EnvExceptionForm(vm)
 		}
 	</div>
 }
 
-func envExceptionTableRows(vm EnvAccessViewModel) []primitive.TableRow {
+func envExceptionTableRows(ctx context.Context, vm EnvAccessViewModel) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(vm.Exceptions))
 	for _, item := range vm.Exceptions {
-		action := ""
-		if vm.CanManage && item.StatusKey == "envaccess.exception.active" {
-			action = "revoke|" + item.DeleteHref
+		var content templ.Component
+		if vm.CanManageExceptions && item.StatusKey == "envaccess.exception.active" {
+			content = authzRowActionForm("env-exception-delete-"+SanitizeID(item.ID), item.DeleteHref,
+				"#"+EnvExceptionsID, i18n.TFor(i18n.LocaleFromContext(ctx), "envaccess.exception.revoke"), vm.Shell.CSRF, primitive.VariantDanger)
 		}
 		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
 			{Text: item.SubjectType + ":" + item.SubjectID},
@@ -857,7 +941,7 @@ func envExceptionTableRows(vm EnvAccessViewModel) []primitive.TableRow {
 			{Text: item.Reason},
 			{Text: item.ExpiresText, Datetime: item.ExpiresAt},
 			{Text: item.Status},
-			{Text: action},
+			{Content: content},
 		}})
 	}
 	return rows
@@ -970,7 +1054,7 @@ templ ObjectAccessCard(p ObjectAccessCardProps) {
 				Caption: i18n.T(ctx, "objectaccess.shares_title"),
 				State:   authzTableState(len(p.Shares)),
 				Columns: authzColumns(ctx, []string{"objectaccess.shares_column.grantee", "objectaccess.shares_column.permission", "objectaccess.shares_column.actions"}),
-				Rows:    objectShareTableRows(p),
+				Rows:    objectShareTableRows(ctx, p),
 				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "objectaccess.shares_empty")},
 			})
 			if p.CanShare {
@@ -1049,17 +1133,19 @@ templ objectShareFields(p ObjectAccessCardProps) {
 	</div>
 }
 
-func objectShareTableRows(p ObjectAccessCardProps) []primitive.TableRow {
+func objectShareTableRows(ctx context.Context, p ObjectAccessCardProps) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(p.Shares))
 	for _, item := range p.Shares {
-		action := ""
+		var content templ.Component
 		if p.CanShare {
-			action = "revoke|" + item.DeleteHref
+			content = authzRowActionForm(ObjectAccessCardID(p.Kind, p.ObjectID)+"-share-delete-"+SanitizeID(item.ID),
+				item.DeleteHref, "#"+ObjectAccessCardID(p.Kind, p.ObjectID),
+				i18n.TFor(i18n.LocaleFromContext(ctx), "objectaccess.revoke"), p.CSRF, primitive.VariantDanger)
 		}
 		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
 			{Text: item.GranteeType + ":" + item.GranteeID},
 			{Text: item.Permission},
-			{Text: action},
+			{Content: content},
 		}})
 	}
 	return rows
