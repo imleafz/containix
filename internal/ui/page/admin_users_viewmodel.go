@@ -65,6 +65,7 @@ type AdminUsersRowView struct {
 	IsSelf            bool
 	DisableDialogID   string
 	DeleteDialogID    string
+	EnableFormID      string
 	ResetPassDialogID string
 }
 

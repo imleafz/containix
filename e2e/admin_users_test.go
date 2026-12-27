@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
@@ -17,6 +18,7 @@ import (
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/settings"
+	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/testutil/testdb"
 	"github.com/imleafz/containix/internal/testutil/testkeys"
 	"github.com/imleafz/containix/internal/ui/page"
@@ -24,6 +26,7 @@ import (
 
 type adminUsersBrowserFixture struct {
 	Fixture              *Fixture
+	Store                *store.Store
 	Identity             *identity.Service
 	AuthzAdmin           *authzadmin.Service
 	AdminID              string
@@ -71,7 +74,10 @@ func newAdminUsersBrowserFixture(t *testing.T) adminUsersBrowserFixture {
 	yes := true
 	if _, appErr := settingsSvc.Update(context.Background(), settings.UpdateInput{
 		ExpectedVersion: 1,
-		Patch:           settings.Patch{RegistrationEnabled: &yes},
+		Patch: settings.Patch{
+			RegistrationEnabled: &yes,
+			Security:            &settings.SecurityPatch{OTPEnabled: &yes},
+		},
 	}); appErr != nil {
 		view, getErr := settingsSvc.Get(context.Background())
 		if getErr != nil {
@@ -79,7 +85,10 @@ func newAdminUsersBrowserFixture(t *testing.T) adminUsersBrowserFixture {
 		}
 		if _, appErr := settingsSvc.Update(context.Background(), settings.UpdateInput{
 			ExpectedVersion: view.Version,
-			Patch:           settings.Patch{RegistrationEnabled: &yes},
+			Patch: settings.Patch{
+				RegistrationEnabled: &yes,
+				Security:            &settings.SecurityPatch{OTPEnabled: &yes},
+			},
 		}); appErr != nil {
 			t.Fatal(appErr)
 		}
@@ -147,7 +156,7 @@ func newAdminUsersBrowserFixture(t *testing.T) adminUsersBrowserFixture {
 		t.Fatalf("viewer login: %v", appErr)
 	}
 	return adminUsersBrowserFixture{
-		Fixture: f, Identity: idSvc, AuthzAdmin: authzSvc,
+		Fixture: f, Store: st, Identity: idSvc, AuthzAdmin: authzSvc,
 		AdminID:      adminReg.User.ID,
 		AdminSession: adminLogin.Session.Token, AdminCSRF: identity.SessionCSRFToken(adminLogin.Session.Token),
 		ViewerSession: viewerLogin.Session.Token, ViewerCSRF: identity.SessionCSRFToken(viewerLogin.Session.Token),
@@ -174,8 +183,29 @@ func (e adminUsersBrowserFixture) loginViewer(b *Browser) {
 	e.setCookies(b, e.ViewerSession, e.ViewerCSRF)
 }
 
+// browserHTMXProbe 在真实浏览器上下文发起同源 htmx 写请求，用于断言错误片段根与目标对齐。
+func (b *Browser) browserHTMXProbe(path, body string) (int, string) {
+	expr := `(() => {
+		window.__probe = null;
+		(async () => {
+			const token = JSON.parse(document.body.getAttribute('hx-headers:inherited') || '{}')['X-CSRF-Token'] || '';
+			const r = await fetch(` + quoteJS(path) + `, {
+				method: 'POST', credentials: 'same-origin',
+				headers: {'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': token, 'HX-Request': 'true', 'HX-Request-Type': 'partial'},
+				body: '` + body + `&_csrf=' + encodeURIComponent(token)
+			});
+			window.__probe = {status: r.status, body: await r.text()};
+		})();
+		return true;
+	})()`
+	b.EvalBool(expr)
+	b.WaitPredicate(`window.__probe !== null`)
+	return b.EvalInt(`window.__probe.status`), b.EvalString(`window.__probe.body || ''`)
+}
+
 // TestAdminUsersBrowserFlow 用真实 Chrome 覆盖管理后台用户列表筛选/分页、创建与 422/409、
-// 详情 ETag 412/刷新、编辑、启停、重置密码、角色分配/最后管理员 409、TOTP 解绑与删除确认，
+// 详情 ETag 412/428 冲突与唯一 detail 根、编辑、启停（含列表行启用成功/失败）、
+// 重置密码、角色分配/最后管理员 409、真实 TOTP 启用后解绑与删除确认，
 // 并断言严格 CSP 零违规、零控制台错误与无内联样式。
 func TestAdminUsersBrowserFlow(t *testing.T) {
 	env := newAdminUsersBrowserFixture(t)
@@ -234,7 +264,7 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 		t.Fatal("created user missing from list")
 	}
 
-	// 4) 列表筛选（htmx 片段）与分页/空态。
+	// 4) 列表筛选（htmx 片段）与分页（真实点击 Next）。
 	b.SetValue("#admin-users-filter-q", "alice")
 	b.Click(`#admin-users-filter button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-panel')?.textContent.includes('alice@example.com') === true && !document.querySelector('#admin-users-panel')?.textContent.includes('admin@example.com')`)
@@ -244,10 +274,26 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 	b.Click(`#admin-users-filter a[href="/admin/users"]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-panel')?.textContent.includes('alice@example.com') === true`)
 
+	for i := 0; i < 12; i++ {
+		_, appErr := env.Identity.CreateUser(context.Background(), env.AdminID, identity.CreateUserInput{
+			Email: "page" + string(rune('a'+i)) + "@example.com", Password: "correct horse battery staple", DisplayName: "Page User",
+		})
+		if appErr != nil {
+			t.Fatalf("seed page user: %v", appErr)
+		}
+	}
+	b.Navigate(env.Fixture.URL + page.AdminUsersListPath + "?limit=10&sort=email")
+	b.WaitVisible("#admin-users-panel")
+	firstPage := b.Text("#admin-users-panel")
+	b.Click(`nav.cx-pagination a:last-of-type`)
+	b.WaitPredicate(`location.search.includes('offset=10')`)
+	if b.Text("#admin-users-panel") == firstPage {
+		t.Fatal("pagination Next did not change rows")
+	}
+	b.Navigate(env.Fixture.URL + page.AdminUsersListPath + "?q=alice")
+	b.WaitVisible("#admin-users-panel")
+
 	// 进入 Alice 详情页。
-	aliceDetail, appErr := env.Identity.GetUser(context.Background(), env.AdminID, "")
-	_ = aliceDetail
-	_ = appErr
 	b.Click(`a[href^="/admin/users/"][href$="#admin-users-password-form"]`)
 	b.WaitVisible("#admin-users-detail")
 	detailPath := b.EvalString(`location.pathname`)
@@ -260,14 +306,18 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 		b.EvalString(`document.querySelector('#admin-users-edit-form input[name=_etag]')?.value || ''`) == "" {
 		t.Fatal("detail leaks secret or lacks ETag")
 	}
-	originalETag := b.EvalString(`document.querySelector('#admin-users-edit-form input[name=_etag]').value`)
+	if b.EvalBool(`document.querySelector('[data-dialog-open="admin-users-totp-dialog"]') !== null`) ||
+		!b.EvalBool(`document.querySelector('#admin-users-totp-title')?.textContent.includes('TOTP') === true`) {
+		t.Fatal("TOTP unbind dialog must be hidden for user without TOTP")
+	}
 
-	// 5) 编辑 422 → 412 ETag 冲突（外部更新）→ 显式刷新 → 成功保存。
+	// 5) 编辑 422 → 412 ETag 冲突 → 428 缺少 ETag → 唯一 detail 根与表单状态正确 → 显式刷新 → 成功。
 	b.SetValue("#admin-users-edit-form-display_name", strings.Repeat("B", 101))
 	b.Click(`#admin-users-edit-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-edit-form-errors')?.textContent.includes('Please correct the following errors') === true`)
-	if b.EvalString(`document.activeElement?.id || ''`) != "admin-users-edit-form-errors" {
-		t.Fatal("edit 422 did not focus error summary")
+	if b.EvalString(`document.activeElement?.id || ''`) != "admin-users-edit-form-errors" ||
+		b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 {
+		t.Fatal("edit 422 focus or unique detail root wrong")
 	}
 	b.SetValue("#admin-users-edit-form-display_name", "Alice Local")
 
@@ -278,26 +328,83 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 		t.Fatalf("external edit: %v", appErr)
 	}
 	b.Click(`#admin-users-edit-form button[type=submit]`)
-	b.WaitPredicate(`document.querySelector('#admin-users-conflict')?.dataset.currentEtag !== undefined`)
+	b.WaitPredicate(`document.querySelector('#admin-users-conflict-inline')?.dataset.currentEtag !== undefined`)
 	if b.EvalString(`document.querySelector('#admin-users-edit-form-display_name')?.value || ''`) != "Alice Local" ||
+		b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 ||
 		b.EvalInt(`window.__adminToasts || 0`) != 0 {
-		t.Fatal("412 conflict lost user input or emitted toast")
+		t.Fatal("412 conflict lost user input, nested detail or emitted toast")
 	}
-	b.Click(`#admin-users-conflict a`)
-	b.WaitPredicate(`document.querySelector('#admin-users-edit-form input[name=_etag]')?.value !== ` + quoteJS(originalETag))
+	// 428：缺少 _etag 前置条件，同样只替换编辑表单片段，detail 根唯一。
+	b.EvalBool(`(() => { document.querySelector('#admin-users-edit-form input[name=_etag]')?.remove(); return true; })()`)
+	b.Click(`#admin-users-edit-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#admin-users-edit-form')?.textContent.includes('out of date') === true`)
+	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 {
+		t.Fatal("428 conflict nested duplicate #admin-users-detail")
+	}
+	b.Navigate(env.Fixture.URL + detailPath)
+	b.WaitVisible("#admin-users-detail")
+	_extName2 := "Alice External 2"
+	if _, appErr := env.Identity.UpdateUser(context.Background(), env.AdminID, targetID, identity.UpdateUserInput{
+		DisplayName: &_extName2,
+	}); appErr != nil {
+		t.Fatalf("second external edit: %v", appErr)
+	}
+	b.SetValue("#admin-users-edit-form-display_name", "Alice Local")
+	b.Click(`#admin-users-edit-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#admin-users-conflict-inline')?.dataset.currentEtag !== undefined`)
+	b.Click(`#admin-users-conflict-inline a`)
+	b.WaitPredicate(`document.querySelector('#admin-users-conflict-inline') === null && document.querySelector('#admin-users-edit-form-display_name')?.value === 'Alice External 2'`)
 	b.SetValue("#admin-users-edit-form-display_name", "Alice Saved")
 	b.Click(`#admin-users-edit-form button[type=submit]`)
-	b.WaitPredicate(`document.querySelector('#toast-region')?.textContent.includes('User updated.') === true`)
+	b.WaitPredicate(`document.querySelector('#admin-users-notice')?.textContent.includes('User updated.') === true`)
 
-	// 6) 停用（确认对话框）→ 启用。
+	// 6) 详情页停用 → 启用。
 	b.Click(`[data-dialog-open="admin-users-disable-dialog"]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-disable-dialog')?.open === true`)
 	b.Click(`#admin-users-disable-dialog-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-status-title') !== null && document.querySelector('#admin-users-enable-form') !== null`)
 	b.Click(`#admin-users-enable-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('[data-dialog-open="admin-users-disable-dialog"]') !== null`)
+	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 {
+		t.Fatal("enable/disable nested duplicate #admin-users-detail")
+	}
 
-	// 7) 角色分配与移除；最后活跃平台管理员角色移除返回 409。
+	// 6b) 列表行启用成功与失败：_source=list、行变 Active、按钮消失、无嵌套 detail。
+	if _, appErr := env.Identity.DisableUser(context.Background(), env.AdminID, targetID); appErr != nil {
+		t.Fatal(appErr)
+	}
+	b.Navigate(env.Fixture.URL + page.AdminUsersListPath + "?status=disabled&q=alice")
+	b.WaitPredicate(`document.querySelector('#admin-users-enable-` + targetID + `-form input[name=_source]')?.value === 'list'`)
+	b.Click(`#admin-users-enable-` + targetID + `-form button[type=submit]`)
+	b.WaitPredicate(`location.pathname === '/admin/users' && document.querySelector('#admin-users-notice')?.textContent.includes('User enabled.') === true`)
+	if b.EvalBool(`document.querySelector('#admin-users-enable-`+targetID+`-form') !== null`) ||
+		b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 0 {
+		t.Fatal("list row enable did not refresh row or produced nested detail")
+	}
+	disposable, appErr := env.Identity.CreateUser(context.Background(), env.AdminID, identity.CreateUserInput{
+		Email: "stale-enable@example.com", Password: "correct horse battery staple", DisplayName: "Stale Enable",
+	})
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	if _, appErr := env.Identity.DisableUser(context.Background(), env.AdminID, disposable.ID); appErr != nil {
+		t.Fatal(appErr)
+	}
+	b.Navigate(env.Fixture.URL + page.AdminUsersListPath + "?status=disabled&q=stale-enable")
+	b.WaitPredicate(`document.querySelector('#admin-users-enable-` + disposable.ID + `-form') !== null`)
+	if appErr := env.Identity.DeleteUser(context.Background(), env.AdminID, disposable.ID, nil); appErr != nil {
+		t.Fatal(appErr)
+	}
+	b.Click(`#admin-users-enable-` + disposable.ID + `-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#admin-users-panel')?.textContent.includes('The user or role was not found.') === true`)
+	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 0 ||
+		b.EvalString(`document.querySelector('#admin-users-filter-q')?.value || ''`) != "stale-enable" {
+		t.Fatal("list enable error nested #admin-users-detail or lost filter state")
+	}
+
+	// 7) 角色分配与移除；最后活跃平台管理员角色移除返回 409 且 detail 根唯一。
+	b.Navigate(env.Fixture.URL + detailPath)
+	b.WaitVisible("#admin-users-detail")
 	b.SetValue("#admin-users-role-assign-form-role_id", env.PlatformViewerRoleID)
 	b.Click(`#admin-users-role-assign-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-user-role-` + env.PlatformViewerRoleID + `') !== null`)
@@ -308,8 +415,25 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 	b.WaitVisible("#admin-users-detail")
 	b.Click(`#admin-user-role-` + env.PlatformAdminRoleID + ` button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-detail')?.textContent.includes('last active platform administrator') === true`)
-	if strings.Contains(b.Text("#toast-region"), "Platform role") {
-		t.Fatal("409 last_platform_admin must not emit toast")
+	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 ||
+		strings.Contains(b.Text("#toast-region"), "Platform role") {
+		t.Fatal("409 last_platform_admin nested detail or emitted toast")
+	}
+
+	// 7b) disable/TOTP/delete 409 错误片段目标对齐，无嵌套 detail。
+	status, disableBody := b.browserHTMXProbe(page.AdminUsersListPath+"/"+env.AdminID+"/disable", "_source=detail")
+	if status != http.StatusConflict || !strings.Contains(disableBody, `id="admin-users-disable-dialog-form"`) ||
+		strings.Contains(disableBody, `id="admin-users-detail"`) {
+		t.Fatalf("disable 409 error target mismatch: status=%d body=%s", status, disableBody)
+	}
+	status, deleteBody := b.browserHTMXProbe(page.AdminUsersListPath+"/"+env.AdminID+"/delete", "_source=detail")
+	if status != http.StatusConflict || !strings.Contains(deleteBody, `id="admin-users-delete-dialog-form"`) ||
+		strings.Contains(deleteBody, `id="admin-users-detail"`) {
+		t.Fatalf("delete 409 error target mismatch: status=%d body=%s", status, deleteBody)
+	}
+	status, totpBody := b.browserHTMXProbe(page.AdminUsersListPath+"/019bf3d0-7c8a-7b2e-9a41-000000000999/totp/revoke", "_source=detail")
+	if status != http.StatusNotFound || strings.Contains(totpBody, `id="admin-users-detail"`) {
+		t.Fatalf("TOTP 404 fragment = %d body=%s", status, totpBody)
 	}
 
 	// 8) 重置密码（确认不一致 422 → 成功），口令不回显。
@@ -326,11 +450,65 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 		t.Fatal("password echoed in page")
 	}
 
-	// 9) TOTP 管理员解绑（确认对话框）。
+	// 9) 真实 TOTP 解绑：先由 Alice 服务端启用 TOTP，记录旧会话，再经浏览器确认对话框解绑。
+	aliceLogin, appErr := env.Identity.Login(context.Background(), "alice@example.com", "a-new-correct-horse-battery")
+	if appErr != nil || aliceLogin.Session == nil {
+		t.Fatalf("alice login: %v", appErr)
+	}
+	setup, appErr := env.Identity.SetupTOTP(context.Background(), targetID)
+	if appErr != nil {
+		t.Fatalf("alice SetupTOTP: %v", appErr)
+	}
+	code, err := identity.GenerateTOTPCode(setup.Secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, appErr := env.Identity.EnableTOTP(context.Background(), targetID, aliceLogin.Session.ID, code); appErr != nil {
+		t.Fatalf("alice EnableTOTP: %v", appErr)
+	}
+	b.Navigate(env.Fixture.URL + detailPath)
+	b.WaitPredicate(`document.querySelector('[data-dialog-open="admin-users-totp-dialog"]') !== null`)
 	b.Click(`[data-dialog-open="admin-users-totp-dialog"]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-totp-dialog')?.open === true`)
 	b.Click(`#admin-users-totp-dialog-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-notice')?.textContent.includes('TOTP unbound') === true`)
+	if status, appErr := env.Identity.TOTPStatus(context.Background(), targetID); appErr != nil || status.Enabled {
+		t.Fatalf("TOTP still enabled after admin unbind: %+v err=%v", status, appErr)
+	}
+	aliceProbe, err := http.NewRequestWithContext(context.Background(), http.MethodGet, env.Fixture.URL+"/profile", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceProbe.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: aliceLogin.Session.Token})
+	aliceProbe.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: identity.SessionCSRFToken(aliceLogin.Session.Token)})
+	aliceResp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(aliceProbe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = aliceResp.Body.Close()
+	if aliceResp.StatusCode != http.StatusSeeOther && aliceResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("alice old session alive after TOTP unbind: %d", aliceResp.StatusCode)
+	}
+	auditRows, err := env.Store.Query(context.Background(),
+		"SELECT action FROM audit_logs WHERE action = 'auth.totp.admin_reset' AND resource_id = ?", targetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasAdminReset := false
+	for auditRows.Next() {
+		var action string
+		if err := auditRows.Scan(&action); err != nil {
+			_ = auditRows.Close()
+			t.Fatal(err)
+		}
+		if action == "auth.totp.admin_reset" {
+			hasAdminReset = true
+		}
+	}
+	_ = auditRows.Close()
+	if !hasAdminReset {
+		t.Fatal("missing auth.totp.admin_reset audit after browser TOTP unbind")
+	}
 
 	// 10) 删除确认：整页跳转回列表并显示提示。
 	b.Click(`[data-dialog-open="admin-users-delete-dialog"]`)

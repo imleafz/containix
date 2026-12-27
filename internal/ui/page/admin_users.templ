@@ -82,6 +82,15 @@ func adminUsersLimitOptions(locale, selected string) []primitive.SelectOption {
 	return opts
 }
 
+func adminUsersFilterFieldError(views []primitive.FieldErrorView, field string) string {
+	for _, v := range views {
+		if v.Field == field {
+			return v.Message
+		}
+	}
+	return ""
+}
+
 templ adminUsersFilterBar(vm AdminUsersListView) {
 	@primitive.FilterBar(primitive.FilterBarProps{
 		ID:          AdminUsersFilterFormID,
@@ -99,22 +108,32 @@ templ adminUsersFilterBar(vm AdminUsersListView) {
 			{
 				Name: "q", Label: i18n.T(ctx, "admin_users.filter.q"), Type: "text",
 				Value: vm.Filter.Q, Width: "cx-field-md",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "q"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "q") != "",
 			},
 			{
 				Name: "status", Label: i18n.T(ctx, "admin_users.filter.status"), Type: "select",
 				Value: vm.Filter.Status, Options: adminUsersFilterStatusOptions(i18n.LocaleFromContext(ctx), vm.Filter.Status), Width: "cx-field-sm",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "status"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "status") != "",
 			},
 			{
 				Name: "role_id", Label: i18n.T(ctx, "admin_users.filter.role_id"), Type: "select",
 				Value: vm.Filter.RoleID, Options: adminUsersRoleFilterOptions(i18n.LocaleFromContext(ctx), vm.Filter.RoleID, vm.RoleOptions), Width: "cx-field-md",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "role_id"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "role_id") != "",
 			},
 			{
 				Name: "sort", Label: i18n.T(ctx, "admin_users.filter.sort"), Type: "select",
 				Value: vm.Filter.Sort, Options: adminUsersSortOptions(i18n.LocaleFromContext(ctx), vm.Filter.Sort), Width: "cx-field-md",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "sort"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "sort") != "",
 			},
 			{
 				Name: "limit", Label: i18n.T(ctx, "admin_users.filter.limit"), Type: "select",
 				Value: vm.Filter.Limit, Options: adminUsersLimitOptions(i18n.LocaleFromContext(ctx), vm.Filter.Limit), Width: "cx-field-sm",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "limit"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "limit") != "",
 			},
 		},
 	})
@@ -156,7 +175,13 @@ templ AdminUsersListPanel(vm AdminUsersListView) {
 					<tbody>
 						for _, row := range vm.Rows {
 							<tr id={ "admin-user-row-" + row.ID }>
-								<td><a href={ primitive.SafePath(row.DetailHref) }>{ row.Email }</a></td>
+								<td>
+									if vm.CanRead {
+										<a href={ primitive.SafePath(row.DetailHref) }>{ row.Email }</a>
+									} else {
+										{ row.Email }
+									}
+								</td>
 								<td>{ row.DisplayName }</td>
 								<td>
 									if row.IsActive {
@@ -234,7 +259,9 @@ templ AdminUsersListPanel(vm AdminUsersListView) {
 
 templ adminUsersRowActions(vm AdminUsersListView, row AdminUsersRowView) {
 	<div class="cx-gallery-row">
-		<a class="cx-btn cx-btn-secondary cx-btn-sm" href={ primitive.SafePath(row.DetailHref) }>{ i18n.T(ctx, "admin_users.action.detail") }</a>
+		if vm.CanRead {
+			<a class="cx-btn cx-btn-secondary cx-btn-sm" href={ primitive.SafePath(row.DetailHref) }>{ i18n.T(ctx, "admin_users.action.detail") }</a>
+		}
 		if vm.CanUpdate {
 			if row.IsActive {
 				if !row.IsSelf {
@@ -243,17 +270,27 @@ templ adminUsersRowActions(vm AdminUsersListView, row AdminUsersRowView) {
 					</button>
 				}
 			} else {
-				<form method="post" action={ primitive.SafePath(row.EnableAction) } class="cx-inline-form"
-					hx-post={ primitive.SafePath(row.EnableAction) } hx-target={ "#" + AdminUsersPanelID } hx-swap="outerHTML">
+				<form
+					id={ row.EnableFormID }
+					method="post"
+					action={ primitive.SafePath(row.EnableAction) }
+					class="cx-inline-form"
+					hx-post={ primitive.SafePath(row.EnableAction) }
+					hx-target={ "#" + AdminUsersPanelID }
+					hx-swap="outerHTML"
+				>
 					@primitive.HiddenCSRF(vm.Shell.CSRF)
+					<input type="hidden" name="_source" value="list"/>
 					<button type="submit" class="cx-btn cx-btn-secondary cx-btn-sm">
 						{ i18n.T(ctx, "admin_users.action.enable") }
 					</button>
 				</form>
 			}
-			<a class="cx-btn cx-btn-secondary cx-btn-sm" href={ primitive.SafePath(row.DetailHref) + "#admin-users-password-form" }>
-				{ i18n.T(ctx, "admin_users.action.reset_password") }
-			</a>
+			if vm.CanRead {
+				<a class="cx-btn cx-btn-secondary cx-btn-sm" href={ primitive.SafePath(row.DetailHref) + "#admin-users-password-form" }>
+					{ i18n.T(ctx, "admin_users.action.reset_password") }
+				</a>
+			}
 		}
 		if vm.CanDelete && !row.IsSelf {
 			<button type="button" class="cx-btn cx-btn-danger cx-btn-sm" data-dialog-open={ row.DeleteDialogID }>
@@ -325,7 +362,14 @@ templ AdminUsersCreateFormFragment(vm AdminUsersListView) {
 }
 
 templ adminUsersRoleCheckboxes(formID, name, label string, options []AdminUsersRoleOption, selected []string, fieldError string) {
-	<fieldset class="cx-field">
+	<fieldset
+		id={ formID + "-" + name }
+		class="cx-field"
+		if fieldError != "" {
+			aria-invalid="true"
+			aria-describedby={ formID + "-" + name + "-error" }
+		}
+	>
 		<legend class="cx-label">{ label }</legend>
 		for _, opt := range options {
 			<label class="cx-checkbox-field" for={ formID + "-" + name + "-" + opt.ID }>
@@ -335,6 +379,10 @@ templ adminUsersRoleCheckboxes(formID, name, label string, options []AdminUsersR
 					name={ name }
 					value={ opt.ID }
 					checked?={ adminUsersContains(selected, opt.ID) }
+					if fieldError != "" {
+						aria-invalid="true"
+						aria-describedby={ formID + "-" + name + "-error" }
+					}
 				/>
 				<span>{ opt.Name }</span>
 			</label>
@@ -598,6 +646,10 @@ func adminUsersRoleNames(roles []AdminUsersPlatformRoleView) []string {
 	return out
 }
 
+templ AdminUsersEditFormFragment(vm AdminUsersDetailView) {
+	@adminUsersEditForm(vm)
+}
+
 templ adminUsersEditForm(vm AdminUsersDetailView) {
 	<section class="cx-panel" aria-labelledby="admin-users-edit-title">
 		<h2 id="admin-users-edit-title">{ i18n.T(ctx, "admin_users.edit.title") }</h2>
@@ -610,6 +662,9 @@ templ adminUsersEditForm(vm AdminUsersDetailView) {
 			hx-target={ "#" + AdminUsersEditFormID }
 			hx-swap="outerHTML"
 			hx-status:422={ "swap:outerHTML target:#" + AdminUsersEditFormID + "-errors" }
+			hx-status:409={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+			hx-status:412={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+			hx-status:428={ "swap:outerHTML target:#" + AdminUsersEditFormID }
 			hx-disable="findAll button[type=submit], findAll input[type=submit]"
 			hx-sync="this:drop"
 			hx-indicator={ "#" + AdminUsersEditFormID + "-indicator" }
@@ -617,6 +672,15 @@ templ adminUsersEditForm(vm AdminUsersDetailView) {
 			@primitive.HiddenCSRF(vm.EditCSRF)
 			<input type="hidden" name="_etag" value={ vm.EditEcho.ETag }/>
 			@adminUsersFormErrors(AdminUsersEditFormID, vm.EditErrors, vm.Alert)
+			if vm.Conflict {
+				<div id={ AdminUsersConflictID + "-inline" } class="cx-panel" role="alert" aria-live="assertive" data-current-etag={ vm.CurrentETag }>
+					<p>{ i18n.T(ctx, "admin_users.conflict.body") }</p>
+					<a class="cx-btn cx-btn-secondary" href={ AdminUsersListPath + "/" + vm.User.ID }
+						hx-get={ AdminUsersListPath + "/" + vm.User.ID } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
+						{ i18n.T(ctx, "admin_users.conflict.refresh") }
+					</a>
+				</div>
+			}
 			<div class="cx-form-grid">
 				@primitive.InputField(primitive.InputProps{
 					ID: AdminUsersEditFormID + "-display_name", Name: "display_name",
@@ -821,23 +885,24 @@ templ adminUsersTOTPRevokeForm(vm AdminUsersDetailView) {
 		<p class="cx-muted">{ i18n.T(ctx, "admin_users.totp.help") }</p>
 		if vm.User.TOTPEnabled {
 			<p>@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.enabled"), Tone: primitive.ToneInfo})</p>
+			<button type="button" class="cx-btn cx-btn-secondary" data-dialog-open="admin-users-totp-dialog">
+				{ i18n.T(ctx, "admin_users.totp.revoke") }
+			</button>
+			@adminUsersConfirmDialog(
+				"admin-users-totp-dialog",
+				i18n.T(ctx, "admin_users.totp.revoke_title"),
+				i18n.T(ctx, "admin_users.totp.revoke_description", i18n.Vars{"email": vm.User.Email}),
+				AdminUsersListPath + "/" + vm.User.ID + "/totp/revoke",
+				vm.EditCSRF,
+				i18n.T(ctx, "admin_users.totp.revoke_submit"),
+				i18n.T(ctx, "common.cancel"),
+				"detail",
+				true,
+			)
 		} else {
 			<p>@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.disabled"), Tone: primitive.ToneNeutral})</p>
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.totp.not_enabled") }</p>
 		}
-		<button type="button" class="cx-btn cx-btn-secondary" data-dialog-open="admin-users-totp-dialog">
-			{ i18n.T(ctx, "admin_users.totp.revoke") }
-		</button>
-		@adminUsersConfirmDialog(
-			"admin-users-totp-dialog",
-			i18n.T(ctx, "admin_users.totp.revoke_title"),
-			i18n.T(ctx, "admin_users.totp.revoke_description", i18n.Vars{"email": vm.User.Email}),
-			AdminUsersListPath + "/" + vm.User.ID + "/totp/revoke",
-			vm.EditCSRF,
-			i18n.T(ctx, "admin_users.totp.revoke_submit"),
-			i18n.T(ctx, "common.cancel"),
-			"detail",
-			true,
-		)
 	</section>
 }
 

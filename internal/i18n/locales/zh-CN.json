@@ -627,5 +627,6 @@
   "auth.notice.self_deleted": "您的账号已被删除，全部会话已吊销。",
   "auth.notice.totp_admin_unbound": "管理员已解绑您的 TOTP，请重新登录。",
   "common.delete": "删除",
-  "admin_users.table.caption": "用户列表"
+  "admin_users.table.caption": "用户列表",
+  "admin_users.totp.not_enabled": "该用户未启用 TOTP，无需解绑。"
 }

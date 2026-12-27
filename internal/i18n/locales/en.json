@@ -627,5 +627,6 @@
   "auth.notice.self_deleted": "Your account was deleted. All sessions have been revoked.",
   "auth.notice.totp_admin_unbound": "Your TOTP was unbound by an administrator. Please sign in again.",
   "common.delete": "Delete",
-  "admin_users.table.caption": "Users"
+  "admin_users.table.caption": "Users",
+  "admin_users.totp.not_enabled": "This user has no active TOTP authenticator to unbind."
 }

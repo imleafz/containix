@@ -31,6 +31,7 @@ type adminUsersFixture struct {
 	authzAdmin          *authzadmin.Service
 	auditWriter         *audit.Writer
 	queryAudit          func(string) ([]string, error)
+	execAuditTrigger    func(bool) (bool, error)
 	adminID             string
 	adminSess           string
 	adminCSRF           string
@@ -121,6 +122,15 @@ func newAdminUsersFixture(t *testing.T) adminUsersFixture {
 				out = append(out, action)
 			}
 			return out, rows.Err()
+		},
+		execAuditTrigger: func(enable bool) (bool, error) {
+			if enable {
+				_, err := st.Exec(context.Background(),
+					"CREATE TRIGGER IF NOT EXISTS fail_admin_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit failure'); END")
+				return true, err
+			}
+			_, err := st.Exec(context.Background(), "DROP TRIGGER IF EXISTS fail_admin_audit")
+			return false, err
 		},
 		adminID: reg.User.ID, adminSess: login.Session.Token,
 		adminCSRF:           identity.SessionCSRFToken(login.Session.Token),
@@ -317,7 +327,7 @@ func TestAdminUsersDetailEditETagPasswordRolesTOTPDeleteAndAudit(t *testing.T) {
 	}
 	body := html.UnescapeString(rec.Body.String())
 	for _, want := range []string{`id="admin-users-detail"`, `name="_etag"`, target.ETag(), "target@example.com",
-		"admin-users-edit-form", "admin-users-password-form", "admin-users-totp-dialog", "admin-users-delete-dialog"} {
+		"admin-users-edit-form", "admin-users-password-form", "admin-users-delete-dialog"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("detail missing %q", want)
 		}
@@ -328,6 +338,9 @@ func TestAdminUsersDetailEditETagPasswordRolesTOTPDeleteAndAudit(t *testing.T) {
 		}
 	}
 	assertNoForbiddenConstructs(t, body)
+	if strings.Contains(body, `id="admin-users-totp-dialog"`) || !strings.Contains(body, "该用户未启用 TOTP") {
+		t.Fatal("TOTP unbind dialog must be hidden when TOTP is disabled")
+	}
 
 	// 编辑 422 字段错误。
 	badEdit := c.form(detailPath+"/edit", url.Values{
@@ -348,8 +361,10 @@ func TestAdminUsersDetailEditETagPasswordRolesTOTPDeleteAndAudit(t *testing.T) {
 		"display_name": {"Local Stale"}, "email": {"target@example.com"}, "_etag": {target.ETag()},
 	}, true)
 	if stale.Code != http.StatusPreconditionFailed ||
-		!strings.Contains(stale.Body.String(), `id="admin-users-conflict"`) ||
+		!strings.Contains(stale.Body.String(), `id="admin-users-edit-form"`) ||
+		!strings.Contains(stale.Body.String(), `id="admin-users-conflict-inline"`) ||
 		!strings.Contains(html.UnescapeString(stale.Body.String()), `data-current-etag="`+external.ETag()+`"`) ||
+		strings.Contains(stale.Body.String(), `id="admin-users-detail"`) ||
 		stale.Header().Get("HX-Trigger") != "" {
 		t.Fatalf("stale edit = %d headers=%v body=%s", stale.Code, stale.Header(), stale.Body.String())
 	}

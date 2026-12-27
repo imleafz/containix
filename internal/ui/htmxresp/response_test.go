@@ -103,8 +103,10 @@ func TestRenderDualAndFragmentSafety(t *testing.T) {
 		`<button onclick="alert(1)">x</button>`,
 		`<a hx-on::after-request="alert(1)">x</a>`,
 		`<a href="javascript:alert(1)">x</a>`,
+		`<img src='  JaVaScRiPt:alert(1)'>`,
 		`<div><script>alert(1)</script></div>`,
 		`<style nonce="abc">a{}</style>`,
+		`<input value="ok" onerror="alert(1)">`,
 	} {
 		if err := AssertFragmentSafe([]byte(bad)); !errors.Is(err, ErrFragmentUnsafe) {
 			t.Fatalf("unsafe fragment accepted: %s", bad)
@@ -151,6 +153,26 @@ func TestRenderDualAndFragmentSafety(t *testing.T) {
 	} {
 		if err := AssertHTMLSafe([]byte(safe)); err != nil {
 			t.Fatalf("safe URL rejected: %s: %v", safe, err)
+		}
+	}
+}
+
+func TestAssertHTMLSafeIgnoresEscapedPayloads(t *testing.T) {
+	// 合法显示名/团队名中含 " onerror=" 等危险字样，经 templ 转义后只是文本或属性值，必须放行。
+	for _, safe := range []string{
+		`<input id="x" name="display_name" type="text" value="' onerror=&#39;alert(1)&#39;">`,
+		`<input id="x" name="display_name" type="text" value="&#39; onerror=&#39;alert(1)&quot;">`,
+		`<td>&#39; onerror=&#39;alert(1)</td>`,
+		`<p>a &lt;img src=x onerror=alert(1)&gt; style=none</p>`,
+		`<div data-note="a < b style=none onclick=noop">text</div>`,
+		`<!-- <button onclick="x"> --> <p>ok</p>`,
+		`<p>1 < 2 and 3 > 2</p>`,
+	} {
+		if err := AssertHTMLSafe([]byte(safe)); err != nil {
+			t.Fatalf("safe escaped HTML rejected: %s: %v", safe, err)
+		}
+		if err := AssertFragmentSafe([]byte(safe)); err != nil {
+			t.Fatalf("safe escaped fragment rejected: %s: %v", safe, err)
 		}
 	}
 }
