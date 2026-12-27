@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/opsbaseline"
 )
 
@@ -114,7 +115,6 @@ var (
 	routeIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$`)
 	operationIDPattern  = regexp.MustCompile(`^[a-z][a-zA-Z0-9]*$`)
 	pathParamPattern    = regexp.MustCompile(`^\{([a-zA-Z][a-zA-Z0-9_]*)\}$`)
-	permissionPattern   = regexp.MustCompile(`^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$`)
 	allowedRouteMethods = map[string]bool{
 		"GET": true, "HEAD": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true,
 	}
@@ -128,43 +128,12 @@ var (
 		"modules.image_scan":        true,
 		"modules.notifications":     true,
 	}
-	allowedPermissions = buildPermissionCatalog()
 )
 
-func buildPermissionCatalog() map[string]bool {
-	catalog := map[string]bool{}
-	add := func(resource string, actions ...string) {
-		for _, action := range actions {
-			catalog[resource+":"+action] = true
-		}
-	}
-	// 安全基线 §5.4 静态权限目录（#57 后续会以正式目录包固化/替换校验来源）。
-	add("user", "list", "read", "create", "update", "delete")
-	add("team", "list", "create", "delete", "read", "update")
-	add("membership", "manage")
-	add("role", "list")
-	add("settings", "read", "update")
-	add("audit", "read", "manage")
-	add("identity", "list", "read", "manage", "use")
-	add("notification", "read", "manage")
-	add("environment", "list", "read", "update", "create", "delete", "manage", "claim")
-	add("node", "list", "read", "update", "manage")
-	add("node_file", "list", "read", "update")
-	add("container", "list", "read", "use", "create", "update", "delete", "logs", "exec", "share")
-	add("image", "list", "read", "create", "update", "delete", "scan", "cancel", "share")
-	add("volume", "list", "read", "create", "delete", "use", "share")
-	add("network", "list", "read", "create", "delete", "use", "share")
-	add("project", "list", "read", "create", "update", "delete", "use", "logs")
-	add("service", "list", "read", "create", "update", "delete", "logs")
-	add("config", "list", "read", "create", "update", "delete", "share")
-	add("secret", "list", "create", "update", "delete", "share")
-	add("registry", "list", "read", "create", "update", "delete")
-	return catalog
-}
-
-// IsKnownPermission 报告表达式是否属于安全基线 §5.4 权限目录。
+// IsKnownPermission 报告表达式是否属于安全基线 §5.4 权限目录
+// （单一事实源为 internal/authz，路由级权限不接受 `*` 或范围级别表达式）。
 func IsKnownPermission(expression string) bool {
-	return allowedPermissions[expression]
+	return authz.IsCatalogAction(expression)
 }
 
 // RouteMeta 是注册路由的完整访问面元数据（API 契约 §8.1）。
@@ -314,7 +283,7 @@ func (m RouteMeta) Validate() error {
 		return err
 	}
 	if m.Permission != "" {
-		if !permissionPattern.MatchString(m.Permission) || !allowedPermissions[m.Permission] {
+		if !authz.IsCatalogAction(m.Permission) {
 			return metaErr(m, "unknown permission %q", m.Permission)
 		}
 		switch m.Auth {

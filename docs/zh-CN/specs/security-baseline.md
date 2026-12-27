@@ -143,7 +143,7 @@
 
 ### 5.3 通道与判定规则
 
-- **命名空间隔离（目录动作 vs 环境范围级别）**：`role_permissions.permission` 与 `api_keys.permissions` 的 `resource:action` 是**权限目录动作**（能力）；`environment_grants.permission` 与 `environment_grant_exceptions.permission` 的 `environment:read`/`environment:use`/`environment:manage` 是**环境范围级别（scope level）**，只表示环境可见范围与页面/路由入口的最小级别，**不授予任何角色动作**。两者即使字符串相同也按存储位置与校验上下文隔离：范围级别值不能作为动作被隐式展开，校验目录时不接受“范围级别=动作”的推导；持有 `environment:read` 等角色动作也不等于拥有环境范围，必须同时通过范围检查。用户与团队均可被授予 `environment:manage` 范围级别（与 #31 schema `permission` 取值一致），它只扩大可见范围/页面入口，不授予平台专属的 `environment:manage` 动作；目录中的 `environment:manage` 动作仍仅平台角色可持有。
+- **命名空间隔离（目录动作 vs 环境范围级别）**：`role_permissions.permission` 与 `api_keys.permissions` 的 `resource:action` 是**权限目录动作**（能力）；`environment_grants.permission` 与 `environment_grant_exceptions.permission` 的 `environment:read`/`environment:use`/`environment:manage` 是**环境范围级别（scope level）**，只表示环境可见范围与页面/路由入口的最小级别，**不授予任何角色动作**。两者即使字符串相同也按存储位置与校验上下文隔离：范围级别值不能作为动作被隐式展开，校验目录时不接受“范围级别=动作”的推导；持有 `environment:read` 等角色动作也不等于拥有环境范围，必须同时通过范围检查。用户与团队均可被授予 `environment:manage` 范围级别（与 #31 schema `permission` 取值一致），它只扩大可见范围/页面入口，不授予平台专属的 `environment:manage` 动作；目录中的 `environment:manage` 动作仍仅平台角色可持有。实现上由 `internal/authz` 的独立 `Action` 与 `ScopeLevel` 类型及解析入口隔离（无跨命名空间转换；`ScopeLevel.Satisfies` 按 read < use < manage 判定且任一方非法 fail-closed）。
 - **平台通道**：平台角色动作在平台范围生效。内置平台角色 `platform_admin`、`platform_operator`、`platform_viewer` 对其**全部未删除环境**自动拥有全局环境范围（无需显式 `environment_grants` 行）：`platform_viewer` 按只读动作、`platform_operator` 按运维动作、`platform_admin` 按 `*`；`platform_admin` 不受环境授权边约束，但仍受环境安全策略（`allow_*` 对平台管理员同样生效）、模块门控、break-glass、对象/专项策略与审计约束。平台通道写操作的环境范围来源即该隐式全局范围（不再区分“仅读可见”），集合订阅/跨环境访问按第 5.6 节写一条 allow 审计。自定义平台角色（非上述 3 个内置模板）不自动拥有全局范围，需 `environment_grants.subject_type=user` 的显式授权边（或有效例外）提供环境范围。
 - **团队通道**：对每个团队 T 单独求值：用户必须是 T 的有效成员；能力来自 T 的团队角色动作（内置模板或自定义角色）；环境范围来自 `environment_grants.subject_type=team` 与有效期内 `environment_grant_exceptions`。`environment_tags` 不参与运行时求值（仅作为批量操作选择器物化/撤销授权边）。直接授予用户（`subject_type=user`）的授权边只与接收者的平台通道动作组合（自定义平台角色场景），不借用其任一团队角色能力；**不得把多个团队的权限、环境授权或角色能力并集**：每个候选通道独立判断是否满足所需权限与范围；任一单一通道完整满足即通过。
 - **环境范围级别与最小级别**：`environment:read` < `environment:use` < `environment:manage`（高级别隐含低级别）。`environment_grants`/有效例外只存这三个级别表达式。环境范围检查失败（对环境不可见/级别不足）属范围层，返回 `403`。所需最小级别（同时仍须通过角色动作、模块门控与专项策略/break-glass）：
@@ -159,7 +159,7 @@
 
 ### 5.4 权限目录（静态，无权限表）
 
-表达式语法：`resource:action`（小写 ASCII 字母/数字与下划线，冒号分隔）或仅 `platform_admin` 可持有的 `*`；不接受其他通配符、别名或隐式动作。静态目录如下（未列出的表达式在角色/API Key 写入时拒绝 `422`）：
+表达式语法：`resource:action`（小写 ASCII 字母/数字与下划线，冒号分隔）或仅 `platform_admin` 可持有的 `*`；不接受其他通配符、别名或隐式动作。静态目录如下（未列出的表达式在角色/API Key 写入时拒绝 `422`；#57 已在 `internal/authz` 固化为静态常量与校验入口 `AllActions`/`LookupAction`/`ParseAction`/`IsCatalogAction`/`IsPlatformOnly`/`IsTeamForbidden`，不设权限表）：
 
 | 资源 | 动作 | 范围/说明 |
 | --- | --- | --- |
@@ -191,7 +191,7 @@
 
 ### 5.5 六个内置角色模板
 
-除 `platform_admin` 外模板不包含 `*`。以下为精确动作集合（动作均来自第 5.4 节目录；按资源列出）；由 #57 编码为静态常量与测试固化，任何增删动作或模板差异必须同步修订本表与 ADR 0017；不得隐式扩展或使用未列动作。
+除 `platform_admin` 外模板不包含 `*`。以下为精确动作集合（动作均来自第 5.4 节目录；按资源列出）；已由 #57 在 `internal/authz` 编码为静态常量与表驱动测试固化（`AllTemplates`/`LookupTemplate`/`ExpandTemplate`/`ValidateBuiltinTemplatePermissions`），任何增删动作或模板差异必须同步修订本表与 ADR 0017；不得隐式扩展或使用未列动作。
 
 | 模板 | 精确动作集合 |
 | --- | --- |
@@ -202,7 +202,7 @@
 | `team_operator` | `role:list`；`environment:list` `environment:read`；`node:list` `node:read`；`node_file:list` `node_file:read` <br>`container:list/read/use/create/update/delete/logs/exec` <br>`image:list/read/create/update/delete/scan/cancel` <br>`volume:list/read/create/delete/use` <br>`network:list/read/create/delete/use` <br>`project:list/read/create/update/delete/use/logs` <br>`service:list/read/create/update/delete/logs` <br>`config:list/read/create/update/delete` <br>`secret:list/create/update/delete` <br>`registry:list/read/create/update/delete`（不含任何 `:share`、`environment:update`、`membership:manage`、`team:*`） |
 | `team_viewer` | `role:list`；`environment:list` `environment:read`；`node:list` `node:read`；`node_file:list` `node_file:read` <br>`container:list` `container:read` `container:logs`；`image:list` `image:read`；`volume:list` `volume:read`；`network:list` `network:read`；`project:list` `project:read` `project:logs`；`service:list` `service:read` `service:logs`；`config:list` `config:read`；`secret:list`；`registry:list` `registry:read` |
 
-防提权与保护规则：任何角色/团队角色/API Key 写入时校验表达式属于静态目录、无重复、无 `*`（除内置 `platform_admin` 角色）；团队角色与团队密钥不得超过签发人在该团队的有效权限且不得包含平台专属动作；平台角色分配、平台管理员停用/删除/降级前校验至少保留一个活跃 `platform_admin`；团队 owner 移除/降级前校验至少保留一个团队 owner；拒绝自我授予高于当前权限的角色。角色/团队/环境授权变更立即在下一次请求生效（无跨请求授权缓存）。
+防提权与保护规则：任何角色/团队角色/API Key 写入时校验表达式属于静态目录、无重复、无 `*`（除内置 `platform_admin` 角色）；团队角色与团队密钥不得超过签发人在该团队的有效权限且不得包含平台专属动作；平台角色分配、平台管理员停用/删除/降级前校验至少保留一个活跃 `platform_admin`；团队 owner 移除/降级前校验至少保留一个团队 owner；拒绝自我授予高于当前权限的角色。角色/团队/环境授权变更立即在下一次请求生效（无跨请求授权缓存）。#57 提供 `ValidatePermissionList`/`ValidateTeamRolePermissions`/`ValidateTeamAPIKeyPermissions`/`ValidateAPIKeyPermissions`/`ValidatePermissionGrant`/`ValidateRoleAssignment` 与可映射 422 字段错误的结构化 `ValidationError`；数据库事务内的最后管理员/最后 owner 保护仍由 #54/#59 落地。
 
 ### 5.6 访问面元数据与拒绝语义
 
