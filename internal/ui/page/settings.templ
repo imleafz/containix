@@ -1,0 +1,170 @@
+package page
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+templ settingsContent(vm SettingsViewModel) {
+	<div id={ SettingsContentID } class="cx-stack">
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "settings.heading") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "settings.subtitle") }</p>
+		</header>
+		@settingsConflictContainer(vm.Conflict)
+		@settingsForm(vm)
+	</div>
+}
+
+templ settingsConflictContainer(conflict *SettingsConflictView) {
+	<div
+		id={ SettingsConflictID }
+		class="cx-panel"
+		role="alert"
+		aria-live="assertive"
+		aria-atomic="true"
+		tabindex="-1"
+		if conflict != nil {
+			data-conflict-kind={ string(conflict.Kind) }
+			data-current-version={ strconv.FormatInt(conflict.CurrentVersion, 10) }
+		}
+	>
+		if conflict != nil {
+			@settingsConflictBody(*conflict)
+		}
+	</div>
+}
+
+templ settingsConflictBody(conflict SettingsConflictView) {
+	<h2 id="settings-conflict-title">{ i18n.T(ctx, conflictTitleKey(conflict.Kind)) }</h2>
+	<p>{ i18n.T(ctx, conflictBodyKey(conflict.Kind), i18n.Vars{"submitted": strconv.FormatInt(conflict.SubmittedVersion, 10), "current": strconv.FormatInt(conflict.CurrentVersion, 10)}) }</p>
+	<div class="cx-gallery-row">
+		@primitive.Button(primitive.ButtonProps{
+			ID:       "settings-conflict-refresh",
+			Label:    i18n.T(ctx, "settings.conflict_refresh"),
+			Variant:  primitive.VariantPrimary,
+			HXGet:    SettingsRefreshPath,
+			HXTarget: "#" + SettingsFormID,
+			HXSwap:   "outerHTML",
+		})
+		@primitive.Button(primitive.ButtonProps{
+			ID:      "settings-conflict-reload",
+			Label:   i18n.T(ctx, "settings.conflict_reload"),
+			Variant: primitive.VariantSecondary,
+			Href:    SettingsAction,
+		})
+	</div>
+}
+
+func conflictTitleKey(kind SettingsConflictKind) string {
+	if kind == SettingsConflictPrecondition {
+		return "settings.precondition_title"
+	}
+	return "settings.conflict_title"
+}
+
+func conflictBodyKey(kind SettingsConflictKind) string {
+	if kind == SettingsConflictPrecondition {
+		return "settings.precondition_body"
+	}
+	return "settings.conflict_body"
+}
+
+templ settingsForm(vm SettingsViewModel) {
+	@primitive.Form(primitive.FormProps{
+		ID:        SettingsFormID,
+		Action:    SettingsAction,
+		CSRF:      vm.Shell.CSRF,
+		Errors:    vm.FormErrors,
+		Status409: "swap:outerHTML target:#" + SettingsConflictID,
+		Status428: "swap:outerHTML target:#" + SettingsConflictID,
+	}, settingsFormFields(vm))
+}
+
+templ settingsFormFields(vm SettingsViewModel) {
+	<input type="hidden" name="version" value={ strconv.FormatInt(vm.Values.Version, 10) }/>
+	<div id={ SettingsNoticeID } class="cx-panel" role="status" aria-live="polite" tabindex="-1">
+		if vm.Notice != "" {
+			<p>{ vm.Notice }</p>
+		}
+	</div>
+	<section class="cx-panel" aria-labelledby="settings-general-title">
+		<h2 id="settings-general-title">{ i18n.T(ctx, "settings.section.general") }</h2>
+		<div class="cx-form-grid">
+			@primitive.InputField(vm.SystemNameField)
+			@primitive.SelectField(vm.DefaultLocaleField)
+			@settingsCheckbox(vm.RegistrationField)
+		</div>
+	</section>
+	<section class="cx-panel" aria-labelledby="settings-security-title">
+		<h2 id="settings-security-title">{ i18n.T(ctx, "settings.section.security") }</h2>
+		<div class="cx-form-grid">
+			@settingsCheckbox(vm.SingleSessionField)
+			@settingsCheckbox(vm.OTPField)
+		</div>
+	</section>
+	<section class="cx-panel" aria-labelledby="settings-modules-title">
+		<h2 id="settings-modules-title">{ i18n.T(ctx, "settings.section.modules") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "settings.module_help") }</p>
+		<div class="cx-form-grid">
+			for _, field := range vm.ModuleFields {
+				@settingsCheckbox(field)
+			}
+		</div>
+	</section>
+	<p class="cx-muted">
+		{ i18n.T(ctx, "settings.version", i18n.Vars{"version": strconv.FormatInt(vm.Values.Version, 10)}) }
+		· { i18n.T(ctx, "settings.etag", i18n.Vars{"etag": vm.Values.ETag}) }
+	</p>
+	<div class="cx-gallery-row">
+		@primitive.Button(primitive.ButtonProps{
+			ID:      "settings-save",
+			Label:   i18n.T(ctx, "settings.save"),
+			Type:    "submit",
+			Variant: primitive.VariantPrimary,
+		})
+	</div>
+}
+
+// settingsCheckbox 先渲染复选框再渲染同名隐藏 false 值：
+// 勾选提交 ["true","false"]，未勾选提交 ["false"]，保证未勾选开关也能以 PATCH 语义关闭；
+// 同名首个元素为复选框，便于 422 错误聚焦与 aria-invalid 关联。
+templ settingsCheckbox(p primitive.CheckboxProps) {
+	<div class="cx-field cx-checkbox-field">
+		<input
+			id={ p.ID }
+			name={ p.Name }
+			type="checkbox"
+			value="true"
+			checked?={ p.Checked }
+			if p.Error != "" {
+				aria-invalid="true"
+			}
+			if p.Help != "" || p.Error != "" {
+				aria-describedby={ settingsDescribedBy(p.ID, p.Help != "", p.Error != "") }
+			}
+		/>
+		<input type="hidden" name={ p.Name } value="false"/>
+		<label class="cx-label" for={ p.ID }>{ p.Label }</label>
+		if p.Help != "" {
+			<p id={ p.ID + "-help" } class="cx-help">{ p.Help }</p>
+		}
+		if p.Error != "" {
+			<p id={ p.ID + "-error" } class="cx-field-error">{ p.Error }</p>
+		}
+	</div>
+}
+
+func settingsDescribedBy(id string, hasHelp, hasError bool) string {
+	var parts []string
+	if hasHelp {
+		parts = append(parts, id+"-help")
+	}
+	if hasError {
+		parts = append(parts, id+"-error")
+	}
+	return strings.Join(parts, " ")
+}

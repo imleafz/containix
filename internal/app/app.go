@@ -83,9 +83,18 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 			_ = avatarStore.Close()
 		}
 	}
-	// #66 合入 internal/audit 后在此注入 settings.WithAuditRecorder(...)（同事务
-	// settings.update 强制审计），并保持 WithSettingsService/默认 ModuleGate 接线。
-	settingsSvc, err := settings.NewService(st)
+	// #66 审计写入器接入 settings.Service 强制审计钩子（同事务 settings.updated），
+	// 页面与 JSON API 共用同一 service/审计路径；保持 WithSettingsService/默认 ModuleGate 接线。
+	replicaID, err := os.Hostname()
+	if err != nil || strings.TrimSpace(replicaID) == "" {
+		replicaID = "replica-local"
+	}
+	auditWriter, err := audit.NewWriter(st, audit.WriterOptions{ReplicaID: replicaID, Logger: log})
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
+	settingsSvc, err := settings.NewService(st, settings.WithAuditRecorder(settingsAuditRecorder{writer: auditWriter}))
 	if err != nil {
 		closeAvatar()
 		return nil, err

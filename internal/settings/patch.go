@@ -437,6 +437,29 @@ func parseModulesPatch(raw json.RawMessage, add func(string, core.FieldErrorCode
 	return modules
 }
 
+// ValidatePatch 对补丁执行与 Update 完全相同的字段校验（不写库、不做版本比较），
+// 返回与 JSON API 422 一致的规范化 FieldError 集合。
+// HTML 表单 handler 用它合并传输层错误与业务字段错误，不在 handler 复制校验规则。
+func ValidatePatch(current View, patch Patch) []core.FieldError {
+	_, fields, _ := applyPatch(documentFromView(current), patch)
+	return fields
+}
+
+// documentFromView 从 View 重建等价 Document（用于只读校验，不参与持久化）。
+func documentFromView(view View) Document {
+	return Document{
+		SystemName:          view.SystemName,
+		LogoPath:            view.LogoPath,
+		DefaultLocale:       view.DefaultLocale,
+		RegistrationEnabled: view.RegistrationEnabled,
+		Theme:               view.Theme,
+		Login:               view.Login,
+		Security:            view.Security,
+		Agent:               view.Agent,
+		Modules:             view.Modules,
+	}
+}
+
 // applyPatch 将补丁合并进当前文档副本并返回更新后的文档、变更字段路径与字段错误。
 // 字段错误使用相对于设置文档的路径（如 theme.primary_dark）。
 func applyPatch(current Document, patch Patch) (Document, []core.FieldError, []string) {

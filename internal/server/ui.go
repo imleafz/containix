@@ -13,6 +13,7 @@ import (
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/i18n"
 	"github.com/imleafz/containix/internal/identity"
+	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/ui"
 	uicsrf "github.com/imleafz/containix/internal/ui/csrf"
 	"github.com/imleafz/containix/internal/ui/errorpage"
@@ -28,6 +29,7 @@ type uiDeps struct {
 	assets       ui.Assets
 	csrfResolver *identity.CSRFResolver
 	registry     *httpx.Registry
+	settings     *settings.Service
 }
 
 func (d uiDeps) locale(r *http.Request) string {
@@ -39,6 +41,13 @@ func (d uiDeps) locale(r *http.Request) string {
 		}
 		if loc, ok := i18n.ParseAcceptLanguage(r.Header.Get("Accept-Language")); ok {
 			return loc
+		}
+		if d.settings != nil {
+			if pub, appErr := d.settings.Public(r.Context()); appErr == nil {
+				if loc, ok := i18n.NormalizeLocale(pub.DefaultLocale); ok {
+					return loc
+				}
+			}
 		}
 	}
 	if loc, ok := i18n.NormalizeLocale(d.brand.DefaultLocale); ok {
@@ -87,15 +96,26 @@ func (d uiDeps) navSectionsFor(r *http.Request, locale, currentPath string) []la
 		path = path[:idx]
 	}
 	sections := make([]layout.NavSection, 0, 2)
-	if allowed["page.home"] {
-		sections = append(sections, layout.NavSection{
+	if allowed["page.home"] || allowed[RouteIDSettingsPageGet] {
+		sysSection := layout.NavSection{
 			ID:    "system",
 			Title: i18n.TFor(locale, "nav.system"),
-			Items: []layout.NavItem{
-				{ID: "page.home", Label: i18n.TFor(locale, "system.nav_overview"), Href: "/", Active: path == "/"},
-				{ID: "nav.components", Label: i18n.TFor(locale, "nav.components"), Href: "/#components"},
-			},
-		})
+		}
+		if allowed["page.home"] {
+			sysSection.Items = append(sysSection.Items,
+				layout.NavItem{ID: "page.home", Label: i18n.TFor(locale, "system.nav_overview"), Href: "/", Active: path == "/"},
+				layout.NavItem{ID: "nav.components", Label: i18n.TFor(locale, "nav.components"), Href: "/#components"},
+			)
+		}
+		if allowed[RouteIDSettingsPageGet] {
+			sysSection.Items = append(sysSection.Items, layout.NavItem{
+				ID:     RouteIDSettingsPageGet,
+				Label:  i18n.TFor(locale, "nav.settings"),
+				Href:   page.SettingsAction,
+				Active: path == page.SettingsAction,
+			})
+		}
+		sections = append(sections, sysSection)
 	}
 	if allowed[RouteIDAuditLogsPage] {
 		sections = append(sections, layout.NavSection{
@@ -132,6 +152,37 @@ func (d uiDeps) navMenuAllowed(r *http.Request) map[string]bool {
 	// fail-closed：未认证、授权器缺失/失败或非平台作用域时只展示公开首页入口。
 	allowed["page.home"] = true
 	return allowed
+}
+
+// allowedRoutes 从同一注册表与访问面决策返回当前主体可访问的全部路由 id（含页面写路由，fail-closed 返回 nil）。
+func (d uiDeps) allowedRoutes(r *http.Request) map[string]bool {
+	if r == nil || d.registry == nil {
+		return nil
+	}
+	ctx := r.Context()
+	principal, ok := httpx.PrincipalFromContext(ctx)
+	services := httpx.ServicesFromContext(ctx)
+	if !ok || !principal.Authenticated() || services.Authorizer == nil {
+		return nil
+	}
+	sel := httpx.ScopeSelection{Kind: httpx.AccessScopePlatform}
+	decision, err := services.Authorizer.AccessSurface(ctx, r, sel, principal)
+	if err != nil || !decision.HasPlatformRole {
+		return nil
+	}
+	data, appErr := (accesssurface.Service{Registry: d.registry, Modules: services.ModuleGate}).Resolve(ctx, principal, sel, decision)
+	if appErr != nil {
+		return nil
+	}
+	out := make(map[string]bool, len(data.Allowed))
+	for _, id := range data.Allowed {
+		out[id] = true
+	}
+	return out
+}
+
+func (d uiDeps) canUpdateSettings(r *http.Request) bool {
+	return d.allowedRoutes(r)[RouteIDSettingsPagePost]
 }
 
 func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title string) layout.ShellProps {
@@ -171,7 +222,7 @@ func currentRelativePath(r *http.Request) string {
 	return "/"
 }
 
-func registerUIRoutes(reg *httpx.Registry, d uiDeps, auditSvc api.AuditService, log *slog.Logger) error {
+func registerUIRoutes(reg *httpx.Registry, d uiDeps, svc *settings.Service, auditSvc api.AuditService, log *slog.Logger) error {
 	routes := []struct {
 		meta    httpx.RouteMeta
 		handler http.HandlerFunc
@@ -212,6 +263,9 @@ func registerUIRoutes(reg *httpx.Registry, d uiDeps, auditSvc api.AuditService, 
 		if err := reg.Register(rt.meta, rt.handler); err != nil {
 			return err
 		}
+	}
+	if err := registerSettingsUIRoutes(reg, d, svc, log); err != nil {
+		return err
 	}
 	return registerAuditUIPages(reg, d, auditSvc, log)
 }
