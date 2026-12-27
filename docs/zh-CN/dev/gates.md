@@ -42,7 +42,14 @@
 
 - 唯一注册入口 `internal/httpx.Registry`：`RouteMeta.Validate()` 在注册时同步校验全部字段/枚举/路径/组合约束与固定探针元数据（含 `probe.*` id/operation_id、唯一 `/debug/pprof/` 固定前缀白名单、`ops_token` 仅限固定探针 GET、尾斜杠/catch-all 拒绝、根路径 `/` 仅 page/fragment GET/HEAD），非法/重复 `id`/`operation_id`/`(method,path)` 或空 handler 导致启动 fail-closed（`server.NewHandler` 返回错误，不监听端口）；`Snapshot`/`Lookup` 只读深拷贝供 `/access-surface`、测试与 #62 OpenAPI 生成使用。
 - 已注册路由覆盖断言随 `mise run test`/`mise run verify` 运行（`internal/server/registry_test.go`、`internal/httpx/routemeta_test.go`、`internal/httpx/registry_test.go`、`internal/api/accesssurface_test.go`）：当前 server 注册 7 条元数据（4 固定探针 + `api.version.get` + `api.access_surface.get` + `page.home`；worker 仅 4 探针），全部元数据完整且与 `internal/opsbaseline` 一致；`/api/v1/version` 匿名统一外壳；`/access-surface` 互斥作用域 422（字段 `team_id`，`code=required`/`conflict`）、未知/非法参数 422、不可访问作用域 403、同源校验 403、过滤与菜单输出稳定；网关门禁顺序（模块门控认证前 404 与未注册同体、阶段一/二限流 429 与限流器错误 fail-open、混合凭据 401、CSRF/Origin 403/默认 fail-closed、授权 403/防枚举 404、elevation 规则、审计 token 钩子）与 HTML/htmx/API/探针错误响应面、405 Allow、尾斜杠 404 不重定向、静态资源豁免与现有安全头/日志/指标回归均由测试固化；另覆盖 HEAD 隐式映射与 Allow、探针混合凭据 401、路径归一化冲突与字面/方法优先级、认证失败审计分类、可复用 `internal/accesssurface` service、并发注册/服务/快照 race 压力与限流/SSE/WS 校验反例。
-- 真实认证/授权/限流/CSRF/审计落库与 OpenAPI 生成分别由 #49/#54/#57/#58/#63/#66/#62 注入或实现；在它们落地前，默认认证/授权/模块门控/CSRF fail-closed、限流器缺省不计数，不宣称这些下游能力已实现。
+- 真实认证/授权/限流/CSRF/审计落库由 #49/#54/#57/#58/#63/#66 注入；在它们落地前，默认认证/授权/模块门控/CSRF fail-closed、限流器缺省不计数，不宣称这些下游能力已实现。
+
+## OpenAPI 3.2.1 契约门禁（#62，已落地）
+
+- Go 事实源与生成物：`internal/contract` 持有响应外壳/错误模型/分页/批量公共 Schema、路由契约描述符 `OperationDescriptor` 与 `reflect` + 显式约束的 DTO 注册；`internal/server.RegisterAPIRoutes` 是公开路由（`api`/`sse`/`ws`/`machine`）的唯一注册入口，`tools/openapigen` 生成确定性提交的 `docs/openapi/openapi-v1.json`（两空格缩进、末尾换行、UTF-8、无时间戳），禁止手改。`mise run openapi-generate` 更新产物，`mise run openapi-check` 纳入 `mise run verify` 与 CI `go` job（`ci.yml` `go` 路径矩阵含 `docs/openapi/`，由 `ci-ok` 汇总）。
+- `tools/openapicheck`（纯 Go 标准库，无新依赖）覆盖 API 契约 §7.2 全部失败条件：内存生成物与文件字节漂移（定位首个差异行）、重复 JSON 键、OpenAPI 3.2 版本/方言/`info.version`/`operationId` 唯一性/路径参数双向声明/文档内 `$ref` 解析/有响应体状态码的 content 与媒体类型/`text/event-stream` `itemSchema`/OAS 3.0 `nullable` 等遗留关键字、路由注册表与操作双向一一对应、`security` 与全部 `x-containix-*` 扩展逐字段一致（含 SCIM 列表 `x-containix-pagination: "scim"`）、非 SCIM 错误响应引用 `ErrorEnvelope`/`ValidationErrorData` 与 SCIM RFC 7644 例外，以及 handler 依赖边界。
+- 已登记与扩展机制：当前公开操作 `GET /api/v1/version`（`VersionData`）与 `GET /api/v1/access-surface`（`AccessSurfaceData`/`AccessSurfaceMenuItem`）；#49/#66/#68 等后续新增路由时，route owner 在包内 `contract.MustRegisterDTO`/`contract.MustRegister` 注册描述符并运行 `mise run openapi-generate`，未提供描述符的 API 路由或孤立描述符使 `openapi-check` 失败（fail-closed）。
+- 测试：`internal/contract` 通用外壳/错误码/分页/批量黄金测试与最小响应校验器（必填字段/类型/枚举/错误码/响应头）、描述符覆盖与 DTO 绑定测试；`tools/openapicheck` 对 §7.2 各失败条件的负向单测与确定性生成测试；`internal/api/contract_test.go` 对已注册端点的实际响应契约校验；`contract.CheckHandlerBoundaries` 静态 AST 扫描 `internal/api` 与 `internal/web`（若存在）非测试文件禁止直接导入 `database/sql`/驱动/`internal/store` 与内联 SQL，随 `mise run test` 与 `mise run openapi-check` 执行。响应校验器是最小实现（未覆盖 `oneOf`/`not` 等完整 JSON Schema 关键字）；真实认证/授权/限流/CSRF/审计落库与业务领域路由仍由下游注入。
 
 ## Crypto 与 no-SM 门禁（#37 草案，待评审）
 

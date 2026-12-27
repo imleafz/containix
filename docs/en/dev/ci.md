@@ -4,7 +4,7 @@
 
 Workflows live in `.github/workflows/`. Every check job calls the same `mise run` tasks used locally; mise and tool versions come only from `mise.toml` and `mise.lock`.
 
-- `ci.yml`: change detection, web asset build (`web`), Go checks (`go`, including `mise run fmt-check`, `lint`, `crypto-check`, `test` and the `build` binary no-SM check), docs check (`docs`), workflow lint (`actionlint`), critical E2E (`e2e`) and the `ci-ok` aggregator.
+- `ci.yml`: change detection, web asset build (`web`), Go checks (`go`, including `mise run fmt-check`, `lint`, `crypto-check`, `openapi-check`, `test` and the `build` binary no-SM check), docs check (`docs`), workflow lint (`actionlint`), critical E2E (`e2e`) and the `ci-ok` aggregator.
 - `release.yml`: tag-triggered `mise run verify`, migration gate, multi-arch image and release notes.
 - `nightly.yml`: `mise run audit-deps` (Go module verification and pnpm audit), `mise run vulncheck` (govulncheck 1.11.0), `mise run test-race` and `mise run test-e2e`.
 - Renovate updates Go modules, npm packages, mise tools, Actions and base images in grouped PRs.
@@ -15,7 +15,7 @@ The `changes` job emits `go`, `web`, `docs`, `actions` and `e2e`; jobs whose pat
 
 | Output | Matching paths | Triggered job |
 | --- | --- | --- |
-| `go` | `cmd/`, `internal/`, `tools/`, `e2e/`, `schema/`, `deploy/`, `Dockerfile`, `go.mod`, `go.sum`, `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `go` (downloads reused web assets when `web` changed, otherwise installs deps and builds assets locally, then uploads binaries after building) |
+| `go` | `cmd/`, `internal/`, `tools/`, `e2e/`, `schema/`, `deploy/`, `docs/openapi/`, `Dockerfile`, `go.mod`, `go.sum`, `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `go` (downloads reused web assets when `web` changed, otherwise installs deps and builds assets locally; runs `mise run openapi-check`, then builds and uploads binaries) |
 | `web` | `web/`, `mise.toml`, `mise.lock`, `.github/workflows/` | `web` |
 | `e2e` | `cmd/`, `internal/`, `e2e/`, `schema/`, `web/`, `go.mod`, `go.sum`, `mise.toml`, `mise.lock`, `.github/workflows/` | `e2e` |
 | `docs` | `docs/`, `README*`, `AGENTS.md`, `tools/docscheck/` | `docs` |

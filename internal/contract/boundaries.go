@@ -1,0 +1,91 @@
+package contract
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var forbiddenHandlerImports = []string{
+	"database/sql",
+	"modernc.org/sqlite",
+	"github.com/jackc/pgx/v5",
+	"github.com/imleafz/containix/internal/store",
+}
+
+var sqlLiteralPattern = regexp.MustCompile(`(?i)\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b`)
+
+// CheckHandlerBoundaries 静态检查 handler 包（internal/api、internal/web）不直接导入
+// database/sql、数据库驱动或 internal/store 具体实现，也不内联 SQL（API 契约 §7.3/§8.3）。
+// root 为仓库根目录；不存在的 handler 包目录自动跳过。返回可定位的问题列表。
+func CheckHandlerBoundaries(root string) []string {
+	var problems []string
+	for _, dir := range []string{"internal/api", "internal/web"} {
+		abs := filepath.Join(root, dir)
+		if _, err := os.Stat(abs); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			fset := token.NewFileSet()
+			file, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly|parser.ParseComments)
+			if parseErr != nil {
+				problems = append(problems, fmt.Sprintf("%s: parse error: %v", rel, parseErr))
+				return nil
+			}
+			for _, imp := range file.Imports {
+				importPath, unquoteErr := strconv.Unquote(imp.Path.Value)
+				if unquoteErr != nil {
+					continue
+				}
+				for _, forbidden := range forbiddenHandlerImports {
+					if importPath == forbidden || strings.HasPrefix(importPath, forbidden+"/") {
+						problems = append(problems, fmt.Sprintf("%s: handler must not import %s", rel, importPath))
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: walk error: %v", dir, err))
+		}
+		// SQL 字面量检查（非测试文件）。
+		_ = filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			fset := token.NewFileSet()
+			file, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				return nil
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				val, unquoteErr := strconv.Unquote(lit.Value)
+				if unquoteErr == nil && sqlLiteralPattern.MatchString(val) {
+					rel, _ := filepath.Rel(root, path)
+					problems = append(problems, fmt.Sprintf("%s: handler must not contain SQL: %q", rel, val))
+				}
+				return true
+			})
+			return nil
+		})
+	}
+	return problems
+}
