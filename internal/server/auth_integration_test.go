@@ -89,6 +89,28 @@ func TestServerDefaultIdentityWiringAuthFlow(t *testing.T) {
 		t.Fatalf("server me = %d body=%s", meRec.Code, meRec.Body.String())
 	}
 
+	// 回归：有效会话 Cookie 访问 ops_token 探针（未带 Bearer）返回 401 但不得误清
+	// session/csrf Cookie；同一会话随后访问 /auth/me 仍须成功。
+	for _, probePath := range []string{"/metrics", "/debug/pprof/"} {
+		req := httptest.NewRequest(http.MethodGet, origin+probePath, nil)
+		req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: session.Value})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("probe %s with session cookie = %d body=%s", probePath, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Values("Set-Cookie"); len(got) != 0 || len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("probe %s with session cookie cleared cookies: Set-Cookie=%v cookies=%v", probePath, got, rec.Result().Cookies())
+		}
+	}
+	req = httptest.NewRequest(http.MethodGet, origin+"/api/v1/auth/me", nil)
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: session.Value})
+	meAfterProbe := httptest.NewRecorder()
+	h.ServeHTTP(meAfterProbe, req)
+	if meAfterProbe.Code != http.StatusOK {
+		t.Fatalf("server me after probe = %d body=%s", meAfterProbe.Code, meAfterProbe.Body.String())
+	}
+
 	// 登出（有效会话 + 派生 CSRF）。
 	sessionCookies := []*http.Cookie{
 		{Name: identity.SessionCookieName, Value: session.Value},

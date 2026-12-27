@@ -278,6 +278,16 @@ func (s *Service) loadSettings(ctx context.Context) (SecuritySettings, *core.Err
 	return settings, nil
 }
 
+// currentMillis 单次读取数据库当前 UTC 毫秒时间；同一事务/同一语句的多个时间列必须复用
+// 该绑定值，避免 PostgreSQL clock_timestamp() 在同一语句内跨毫秒产生抖动。
+func (s *Service) currentMillis(ctx context.Context, q querier) (int64, error) {
+	var now int64
+	if err := q.QueryRow(ctx, "SELECT "+s.nowExpr()).Scan(&now); err != nil {
+		return 0, err
+	}
+	return now, nil
+}
+
 func (s *Service) countUsers(ctx context.Context, q querier) (int64, error) {
 	var n int64
 	if err := q.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&n); err != nil {
@@ -362,18 +372,21 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (RegisterResul
 		return RegisterResult{}, errInternal(err)
 	}
 	userID := uid.String()
-	now := s.nowExpr()
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
 	if _, err := tx.Exec(ctx,
-		fmt.Sprintf(`INSERT INTO users (id, email, display_name, password_hash, session_generation, is_active, avatar_key, last_login_at, password_changed_at, created_at, updated_at, deleted_at)
-			VALUES (?, ?, ?, ?, 1, 1, NULL, NULL, %s, %s, %s, NULL)`, now, now, now),
-		userID, email, displayName, passwordHash); err != nil {
+		`INSERT INTO users (id, email, display_name, password_hash, session_generation, is_active, avatar_key, last_login_at, password_changed_at, created_at, updated_at, deleted_at)
+			VALUES (?, ?, ?, ?, 1, 1, NULL, NULL, ?, ?, ?, NULL)`,
+		userID, email, displayName, passwordHash, nowMS, nowMS, nowMS); err != nil {
 		if errors.Is(err, store.ErrUniqueViolation) {
 			return RegisterResult{}, core.New(core.CodeConflict)
 		}
 		return RegisterResult{}, errInternal(err)
 	}
 	if firstUser {
-		if err := s.provisionPlatformAdminTx(ctx, tx, userID); err != nil {
+		if err := s.provisionPlatformAdminTx(ctx, tx, userID, nowMS); err != nil {
 			return RegisterResult{}, errInternal(err)
 		}
 	}
@@ -398,7 +411,7 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (RegisterResul
 	return RegisterResult{User: rec.public(), FirstUser: firstUser}, nil
 }
 
-func (s *Service) provisionPlatformAdminTx(ctx context.Context, tx store.Tx, userID string) error {
+func (s *Service) provisionPlatformAdminTx(ctx context.Context, tx store.Tx, userID string, nowMS int64) error {
 	var roleID string
 	err := tx.QueryRow(ctx, "SELECT id FROM roles WHERE team_id IS NULL AND template_key = ?", roleTemplatePlatformAdmin).Scan(&roleID)
 	if errors.Is(err, store.ErrNoRows) {
@@ -407,11 +420,10 @@ func (s *Service) provisionPlatformAdminTx(ctx context.Context, tx store.Tx, use
 			return genErr
 		}
 		roleID = rid.String()
-		now := s.nowExpr()
 		if _, err := tx.Exec(ctx,
-			fmt.Sprintf(`INSERT INTO roles (id, team_id, template_key, name, description, is_builtin, created_at, updated_at)
-				VALUES (?, NULL, ?, ?, '', 1, %s, %s)`, now, now),
-			roleID, roleTemplatePlatformAdmin, roleNamePlatformAdmin); err != nil {
+			`INSERT INTO roles (id, team_id, template_key, name, description, is_builtin, created_at, updated_at)
+				VALUES (?, NULL, ?, ?, '', 1, ?, ?)`,
+			roleID, roleTemplatePlatformAdmin, roleNamePlatformAdmin, nowMS, nowMS); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -422,8 +434,8 @@ func (s *Service) provisionPlatformAdminTx(ctx context.Context, tx store.Tx, use
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		fmt.Sprintf("INSERT INTO user_roles (user_id, role_id, assigned_by, created_at) VALUES (?, ?, NULL, %s) ON CONFLICT DO NOTHING", s.nowExpr()),
-		userID, roleID); err != nil {
+		"INSERT INTO user_roles (user_id, role_id, assigned_by, created_at) VALUES (?, ?, NULL, ?) ON CONFLICT DO NOTHING",
+		userID, roleID, nowMS); err != nil {
 		return err
 	}
 	return nil
@@ -481,9 +493,11 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 	}
 	if needsRehash {
 		if newHash, hErr := s.hashPassword(ctx, password); hErr == nil {
-			_, _ = s.db.Exec(ctx,
-				fmt.Sprintf("UPDATE users SET password_hash = ?, updated_at = %s WHERE id = ? AND password_hash = ? AND deleted_at IS NULL", s.nowExpr()),
-				newHash, rec.ID, rec.PasswordHash)
+			if nowMS, nowErr := s.currentMillis(ctx, s.db); nowErr == nil {
+				_, _ = s.db.Exec(ctx,
+					"UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ? AND deleted_at IS NULL",
+					newHash, nowMS, rec.ID, rec.PasswordHash)
+			}
 		}
 	}
 
@@ -532,7 +546,6 @@ func (s *Service) issueMFAChallenge(ctx context.Context, userID string) (string,
 		return "", 0, errInternal(err)
 	}
 	challengeID := id.String()
-	now := s.nowExpr()
 	ttlMS := MFAChallengeTTL.Milliseconds()
 
 	tx, err := s.db.Begin(ctx, nil)
@@ -545,21 +558,22 @@ func (s *Service) issueMFAChallenge(ctx context.Context, userID string) (string,
 			_ = tx.Rollback(ctx)
 		}
 	}()
-	if _, err := tx.Exec(ctx,
-		fmt.Sprintf(`INSERT INTO auth_challenges (id, user_id, purpose, token_hash, attempts, expires_at, consumed_at, created_at)
-			VALUES (?, ?, 'mfa_login', ?, 0, %s + ?, NULL, %s)`, now, now),
-		challengeID, userID, tokenHash, ttlMS); err != nil {
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
 		return "", 0, errInternal(err)
 	}
-	var expiresAt core.Millis
-	if err := tx.QueryRow(ctx, "SELECT expires_at FROM auth_challenges WHERE id = ?", challengeID).Scan(&expiresAt); err != nil {
+	expiresAt := nowMS + ttlMS
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO auth_challenges (id, user_id, purpose, token_hash, attempts, expires_at, consumed_at, created_at)
+			VALUES (?, ?, 'mfa_login', ?, 0, ?, NULL, ?)`,
+		challengeID, userID, tokenHash, expiresAt, nowMS); err != nil {
 		return "", 0, errInternal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", 0, errInternal(err)
 	}
 	committed = true
-	return token, expiresAt, nil
+	return token, core.Millis(expiresAt), nil
 }
 
 func (s *Service) createSessionForUser(ctx context.Context, userID string, singleSession, updateLastLogin bool) (Session, *core.Error) {
@@ -573,7 +587,11 @@ func (s *Service) createSessionForUser(ctx context.Context, userID string, singl
 			_ = tx.Rollback(ctx)
 		}
 	}()
-	session, appErr := s.issueSessionInTx(ctx, tx, userID, singleSession, updateLastLogin)
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	session, appErr := s.issueSessionInTx(ctx, tx, userID, singleSession, updateLastLogin, nowMS)
 	if appErr != nil {
 		return Session{}, appErr
 	}
@@ -584,7 +602,7 @@ func (s *Service) createSessionForUser(ctx context.Context, userID string, singl
 	return session, nil
 }
 
-func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID string, singleSession, updateLastLogin bool) (Session, *core.Error) {
+func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID string, singleSession, updateLastLogin bool, nowMS int64) (Session, *core.Error) {
 	var generation, active int64
 	var deletedAt core.Millis
 	err := tx.QueryRow(ctx, "SELECT session_generation, is_active, deleted_at FROM users WHERE id = ?", userID).
@@ -608,12 +626,12 @@ func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID stri
 		return Session{}, errInternal(err)
 	}
 	sessionID := id.String()
-	now := s.nowExpr()
 	absTTLMS := SessionAbsoluteTTL.Milliseconds()
+	expiresMS := nowMS + absTTLMS
 	if _, err := tx.Exec(ctx,
-		fmt.Sprintf(`INSERT INTO user_sessions (id, user_id, token_hash, generation, created_at, expires_at, last_seen_at, revoked_at, revoked_reason)
-			VALUES (?, ?, ?, ?, %s, %s + ?, %s, NULL, NULL)`, now, now, now),
-		sessionID, userID, tokenHash, generation, absTTLMS); err != nil {
+		`INSERT INTO user_sessions (id, user_id, token_hash, generation, created_at, expires_at, last_seen_at, revoked_at, revoked_reason)
+			VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+		sessionID, userID, tokenHash, generation, nowMS, expiresMS, nowMS); err != nil {
 		if errors.Is(err, store.ErrUniqueViolation) {
 			return Session{}, errInternal(err)
 		}
@@ -621,21 +639,17 @@ func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID stri
 	}
 	if singleSession {
 		if _, err := tx.Exec(ctx,
-			fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL AND id <> ?", now),
-			string(RevokeReasonSingleSession), userID, sessionID); err != nil {
+			"UPDATE user_sessions SET revoked_at = ?, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL AND id <> ?",
+			nowMS, string(RevokeReasonSingleSession), userID, sessionID); err != nil {
 			return Session{}, errInternal(err)
 		}
 	}
 	if updateLastLogin {
-		if _, err := tx.Exec(ctx, fmt.Sprintf("UPDATE users SET last_login_at = %s WHERE id = ?", now), userID); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE users SET last_login_at = ? WHERE id = ?", nowMS, userID); err != nil {
 			return Session{}, errInternal(err)
 		}
 	}
-	var expiresAt core.Millis
-	if err := tx.QueryRow(ctx, "SELECT expires_at FROM user_sessions WHERE id = ?", sessionID).Scan(&expiresAt); err != nil {
-		return Session{}, errInternal(err)
-	}
-	return Session{ID: sessionID, UserID: userID, Token: token, ExpiresAt: expiresAt}, nil
+	return Session{ID: sessionID, UserID: userID, Token: token, ExpiresAt: core.Millis(expiresMS)}, nil
 }
 
 // IssueSessionTx 在调用方事务内签发全新会话（供 #51 verify-mfa/#125 SSO 兑换复用）。
@@ -645,7 +659,11 @@ func (s *Service) IssueSessionTx(ctx context.Context, tx store.Tx, userID string
 	if tx == nil {
 		return Session{}, errInternal(errors.New("identity: nil transaction"))
 	}
-	return s.issueSessionInTx(ctx, tx, userID, singleSession, true)
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	return s.issueSessionInTx(ctx, tx, userID, singleSession, true, nowMS)
 }
 
 // IssueSession 按当前 security.single_session 策略签发全新会话（SSO/外部认证完成后的本地会话建立入口）。
@@ -727,11 +745,13 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 		return SessionInfo{}, ErrSessionInvalid
 	}
 
-	// last_seen_at 节流更新：非权威优化，失败不影响本次认证结果。
-	if nowMS-int64(idleBase) >= SessionLastSeenThrottle.Milliseconds() {
-		update := fmt.Sprintf(`UPDATE user_sessions SET last_seen_at = %s
-			WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= %s - ?)`, nowExpr, nowExpr)
-		if _, updateErr := s.db.Exec(ctx, update, sessionID, SessionLastSeenThrottle.Milliseconds()); updateErr == nil {
+	// last_seen_at 节流更新：复用本次查询读取的数据库时间作为绑定参数（非权威优化，
+	// 失败不影响本次认证结果）。
+	throttleMS := SessionLastSeenThrottle.Milliseconds()
+	if nowMS-int64(idleBase) >= throttleMS {
+		update := `UPDATE user_sessions SET last_seen_at = ?
+			WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)`
+		if _, updateErr := s.db.Exec(ctx, update, nowMS, sessionID, nowMS-throttleMS); updateErr == nil {
 			sLastSeen = core.Millis(nowMS)
 		}
 	}
@@ -773,7 +793,7 @@ func (s *Service) Logout(ctx context.Context, sessionID string) *core.Error {
 	if sessionID == "" {
 		return nil
 	}
-	userID, err := s.sessionUserID(ctx, sessionID)
+	userID, nowMS, err := s.sessionUserAndNow(ctx, sessionID)
 	if err != nil {
 		return errInternal(err)
 	}
@@ -781,8 +801,8 @@ func (s *Service) Logout(ctx context.Context, sessionID string) *core.Error {
 		return nil
 	}
 	res, err := s.db.Exec(ctx,
-		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL", s.nowExpr()),
-		string(RevokeReasonLogout), sessionID)
+		"UPDATE user_sessions SET revoked_at = ?, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL",
+		nowMS, string(RevokeReasonLogout), sessionID)
 	if err != nil {
 		return errInternal(err)
 	}
@@ -813,7 +833,7 @@ func (s *Service) RevokeSession(ctx context.Context, sessionID string, reason Re
 	if sessionID == "" {
 		return nil
 	}
-	userID, err := s.sessionUserID(ctx, sessionID)
+	userID, nowMS, err := s.sessionUserAndNow(ctx, sessionID)
 	if err != nil {
 		return errInternal(err)
 	}
@@ -821,8 +841,8 @@ func (s *Service) RevokeSession(ctx context.Context, sessionID string, reason Re
 		return nil
 	}
 	res, err := s.db.Exec(ctx,
-		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL", s.nowExpr()),
-		string(reason), sessionID)
+		"UPDATE user_sessions SET revoked_at = ?, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL",
+		nowMS, string(reason), sessionID)
 	if err != nil {
 		return errInternal(err)
 	}
@@ -858,7 +878,11 @@ func (s *Service) revokeAllUserSessions(ctx context.Context, userID string, reas
 			_ = tx.Rollback(ctx)
 		}
 	}()
-	affected, err := s.revokeUserSessionsTx(ctx, tx, userID, string(reason))
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
+		return 0, errInternal(err)
+	}
+	affected, err := s.revokeUserSessionsTx(ctx, tx, userID, string(reason), nowMS)
 	if err != nil {
 		return 0, errInternal(err)
 	}
@@ -876,26 +900,32 @@ func (s *Service) revokeAllUserSessions(ctx context.Context, userID string, reas
 	return affected, nil
 }
 
-func (s *Service) revokeUserSessionsTx(ctx context.Context, tx store.Tx, userID, reason string) (int64, error) {
+func (s *Service) revokeUserSessionsTx(ctx context.Context, tx store.Tx, userID, reason string, nowMS int64) (int64, error) {
 	res, err := tx.Exec(ctx,
-		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL", s.nowExpr()),
-		reason, userID)
+		"UPDATE user_sessions SET revoked_at = ?, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL",
+		nowMS, reason, userID)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
-func (s *Service) sessionUserID(ctx context.Context, sessionID string) (string, error) {
-	var userID string
-	err := s.db.QueryRow(ctx, "SELECT user_id FROM user_sessions WHERE id = ?", sessionID).Scan(&userID)
+// sessionUserAndNow 在单条语句内同时读取会话所属用户与数据库当前毫秒时间（仅一次时钟读取），
+// 供吊销语句绑定同一时间值。会话不存在返回空 userID。
+func (s *Service) sessionUserAndNow(ctx context.Context, sessionID string) (string, int64, error) {
+	var (
+		userID string
+		nowMS  int64
+	)
+	err := s.db.QueryRow(ctx, "SELECT user_id, "+s.nowExpr()+" FROM user_sessions WHERE id = ?", sessionID).
+		Scan(&userID, &nowMS)
 	if errors.Is(err, store.ErrNoRows) {
-		return "", nil
+		return "", 0, nil
 	}
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return userID, nil
+	return userID, nowMS, nil
 }
 
 // RotateSession 吊销旧会话（写入调用方指定的固定原因）并为同一用户签发全新会话令牌。
@@ -922,6 +952,10 @@ func (s *Service) RotateSession(ctx context.Context, oldSessionID string, reason
 			_ = tx.Rollback(ctx)
 		}
 	}()
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
 	var (
 		userID                        string
 		sessionGen, userGen           int64
@@ -930,14 +964,12 @@ func (s *Service) RotateSession(ctx context.Context, oldSessionID string, reason
 		sRevokedReason                string
 		userActive                    int64
 		userDeleted                   core.Millis
-		nowMS                         int64
 	)
-	err = tx.QueryRow(ctx, fmt.Sprintf(`SELECT s.user_id, s.generation, s.created_at, s.expires_at, s.last_seen_at,
-			s.revoked_at, COALESCE(s.revoked_reason, ''), u.session_generation, u.is_active, u.deleted_at,
-			%s AS now_ms
-		FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`, s.nowExpr()), oldSessionID).
+	err = tx.QueryRow(ctx, `SELECT s.user_id, s.generation, s.created_at, s.expires_at, s.last_seen_at,
+			s.revoked_at, COALESCE(s.revoked_reason, ''), u.session_generation, u.is_active, u.deleted_at
+		FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`, oldSessionID).
 		Scan(&userID, &sessionGen, &sCreated, &sExpires, &sLastSeen, &sRevoked, &sRevokedReason,
-			&userGen, &userActive, &userDeleted, &nowMS)
+			&userGen, &userActive, &userDeleted)
 	if errors.Is(err, store.ErrNoRows) {
 		return Session{}, invalidCredentialsError()
 	}
@@ -953,13 +985,17 @@ func (s *Service) RotateSession(ctx context.Context, oldSessionID string, reason
 		userActive != 1 || !userDeleted.IsZero() || sessionGen != userGen {
 		return Session{}, invalidCredentialsError()
 	}
-	now := s.nowExpr()
-	if _, err := tx.Exec(ctx,
-		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL", now),
-		string(reason), oldSessionID); err != nil {
+	res, err := tx.Exec(ctx,
+		"UPDATE user_sessions SET revoked_at = ?, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL",
+		nowMS, string(reason), oldSessionID)
+	if err != nil {
 		return Session{}, errInternal(err)
 	}
-	session, appErr := s.issueSessionInTx(ctx, tx, userID, settings.SingleSession, false)
+	// 并发轮换同一旧会话时只有一个事务能成功吊销旧行；影响 0 行即回滚，避免并发签发多个新会话。
+	if affected, err := res.RowsAffected(); err != nil || affected != 1 {
+		return Session{}, invalidCredentialsError()
+	}
+	session, appErr := s.issueSessionInTx(ctx, tx, userID, settings.SingleSession, false, nowMS)
 	if appErr != nil {
 		return Session{}, appErr
 	}
@@ -1008,19 +1044,22 @@ func (s *Service) AdminResetPassword(ctx context.Context, actorID, targetUserID,
 	if err != nil {
 		return errInternal(err)
 	}
-	now := s.nowExpr()
+	nowMS, err := s.currentMillis(ctx, tx)
+	if err != nil {
+		return errInternal(err)
+	}
 	res, err := tx.Exec(ctx,
-		fmt.Sprintf(`UPDATE users SET password_hash = ?, password_changed_at = %s,
-			session_generation = session_generation + 1, updated_at = %s
-			WHERE id = ? AND deleted_at IS NULL`, now, now),
-		passwordHash, targetUserID)
+		`UPDATE users SET password_hash = ?, password_changed_at = ?,
+			session_generation = session_generation + 1, updated_at = ?
+			WHERE id = ? AND deleted_at IS NULL`,
+		passwordHash, nowMS, nowMS, targetUserID)
 	if err != nil {
 		return errInternal(err)
 	}
 	if affected, _ := res.RowsAffected(); affected != 1 {
 		return core.New(core.CodeNotFound)
 	}
-	if _, err := s.revokeUserSessionsTx(ctx, tx, targetUserID, string(RevokeReasonAdminReset)); err != nil {
+	if _, err := s.revokeUserSessionsTx(ctx, tx, targetUserID, string(RevokeReasonAdminReset), nowMS); err != nil {
 		return errInternal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -574,6 +574,60 @@ func TestSingleSessionLogoutAndLogoutAll(t *testing.T) {
 	})
 }
 
+func TestRotateSessionConcurrentOnlyOneWins(t *testing.T) {
+	eachDialect(t, func(t *testing.T, env *testEnv) {
+		user := env.mustRegister("rotate-race@example.com", testPassword, "").User
+		old := *env.mustLogin("rotate-race@example.com", testPassword).Session
+		const workers = 6
+		start := make(chan struct{})
+		type rotateOutcome struct {
+			session identity.Session
+			appErr  *core.Error
+		}
+		outcomes := make(chan rotateOutcome, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				session, appErr := env.svc.RotateSession(env.ctx, old.ID, identity.RevokeReasonTOTPChanged)
+				outcomes <- rotateOutcome{session: session, appErr: appErr}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(outcomes)
+		var winners []identity.Session
+		rejected := 0
+		for out := range outcomes {
+			if out.appErr == nil {
+				winners = append(winners, out.session)
+				continue
+			}
+			if out.appErr.Code != core.CodeUnauthenticated {
+				t.Fatalf("concurrent rotate unexpected error: %+v", out.appErr)
+			}
+			rejected++
+		}
+		if len(winners) != 1 || rejected != workers-1 {
+			t.Fatalf("concurrent rotate winners=%d rejected=%d, want 1/%d", len(winners), rejected, workers-1)
+		}
+		if _, err := env.svc.ValidateSession(env.ctx, old.Token); !errors.Is(err, identity.ErrSessionInvalid) {
+			t.Fatalf("old rotated session still valid: %v", err)
+		}
+		if _, err := env.svc.ValidateSession(env.ctx, winners[0].Token); err != nil {
+			t.Fatalf("winning rotated session invalid: %v", err)
+		}
+		if n := env.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ? AND revoked_at IS NULL", user.ID); n != 1 {
+			t.Fatalf("active sessions after concurrent rotate = %d, want 1", n)
+		}
+		if reason := env.queryString("SELECT revoked_reason FROM user_sessions WHERE id = ?", old.ID); reason != "totp_changed" {
+			t.Fatalf("old session revoked_reason=%q", reason)
+		}
+	})
+}
+
 func TestRotateSessionAndAdminResetPassword(t *testing.T) {
 	eachDialect(t, func(t *testing.T, env *testEnv) {
 		user := env.mustRegister("rotate@example.com", testPassword, "").User

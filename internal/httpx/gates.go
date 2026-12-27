@@ -294,7 +294,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	// 3. 认证（混合凭据/缺失/无效一律 401；HTML 整页 GET 可 303 登录）。
 	principal, appErr := g.authenticate(r, meta)
 	if appErr != nil {
-		g.clearInvalidSessionCookie(w, r)
+		g.clearInvalidSessionCookie(w, r, meta)
 		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
 		if meta.HasAuditToken(AuditTokenAuth) || meta.HasAuditToken(AuditTokenDenial) {
@@ -312,7 +312,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		}
 	} else if meta.Auth == MetaAuthPublic {
 		// 公开路由（含登录/登出）携带的会话 Cookie 无效时按匿名处理并清除残留 Cookie。
-		g.clearInvalidSessionCookie(w, r)
+		g.clearInvalidSessionCookie(w, r, meta)
 	}
 
 	// 4. CSRF/Origin：仅 csrf=required 的非安全方法；API Key 生效认证跳过 CSRF。
@@ -471,12 +471,17 @@ func hasSessionCookie(r *http.Request) bool {
 	return err == nil
 }
 
-// clearInvalidSessionCookie 在 Cookie 会话无效且非混合凭据时通知可选清理器清除 Cookie。
-func (g *gateEnv) clearInvalidSessionCookie(w http.ResponseWriter, r *http.Request) {
+// clearInvalidSessionCookie 仅在会话 Cookie 实际参与本次认证判定时通知可选清理器清除 Cookie：
+//   - auth=public：公开路由携带的残留/无效会话 Cookie 需清理；
+//   - auth=session：会话 Cookie 是唯一凭据；
+//   - auth=session_or_api_key：仅当本次选择 Cookie 路径（无 Authorization/混合凭据）时；
+//   - auth=api_key/machine_token/internal_token/ops_token/none：会话 Cookie 未参与认证，
+//     不得因这些路由的认证失败误清有效会话/CSRF Cookie（例如带会话 Cookie 访问 /metrics）。
+func (g *gateEnv) clearInvalidSessionCookie(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
 	if g == nil || g.services.Authenticator == nil || r == nil {
 		return
 	}
-	if !hasSessionCookie(r) || hasMixedCredentials(r) {
+	if !sessionCookieChecked(r, meta) {
 		return
 	}
 	cleaner, ok := g.services.Authenticator.(SessionCookieCleaner)
@@ -484,6 +489,20 @@ func (g *gateEnv) clearInvalidSessionCookie(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	cleaner.ClearSessionCookie(w, r)
+}
+
+func sessionCookieChecked(r *http.Request, meta RouteMeta) bool {
+	if !hasSessionCookie(r) || hasMixedCredentials(r) {
+		return false
+	}
+	switch meta.Auth {
+	case MetaAuthPublic, MetaAuthSession:
+		return true
+	case MetaAuthSessionOrAPIKey:
+		return !hasAuthorizationHeader(r)
+	default:
+		return false
+	}
 }
 
 func hasAuthorizationHeader(r *http.Request) bool {
