@@ -73,26 +73,17 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 		filterValuesRaw, detailID, detailRequested, detailInvalid := splitAuditDetailParam(allValues)
 		labels := auditFilterLabels(locale)
 
-		// 详情片段（htmx 定向加载）：独立于列表筛选解析；未知/非法 id 统一 404 不泄露。
-		if htmxresp.IsPartial(r) && detailRequested {
-			if detailInvalid {
-				httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(ctx))
-				return
-			}
-			item, appErr := auditGetLog(ctx, svc, detailID)
-			if appErr != nil {
-				httpx.WriteError(w, r, appErr, httpx.RequestID(ctx))
-				return
-			}
-			detail := auditDetailView(item, auditListURL(filterValuesRaw))
-			renderAuditComponent(ctx, w, r, http.StatusOK, log, page.AuditLogDetailFragment(detail, locale))
-			return
-		}
-
+		// 查询参数校验与 JSON API 同源同优先级：非法游标先于字段错误返回 400，
+		// 未知/非法参数（含详情片段请求）统一返回 422。
 		filter, fieldErrs, parseErr := audit.ParseQuery(filterValuesRaw, false)
 		filterValues := auditFilterValues(filterValuesRaw)
 		actions := auditActionCodes(svc)
 		resourceTypes := auditResourceTypes(svc)
+
+		if errors.Is(parseErr, core.ErrInvalidCursor) {
+			renderAuditInvalidCursor(ctx, w, r, d, locale, log, filterValuesRaw, filterValues, actions, resourceTypes, filter.Limit)
+			return
+		}
 
 		if len(fieldErrs) > 0 {
 			if htmxresp.IsPartial(r) {
@@ -120,26 +111,20 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 			return
 		}
 
-		if errors.Is(parseErr, core.ErrInvalidCursor) {
-			resetHref := auditListURLWithout(filterValuesRaw, "cursor")
-			vm := page.BuildAuditLogsViewModel(page.AuditLogsInput{
-				Shell:         d.shellForAudit(w, r, locale),
-				FilterValues:  filterValues,
-				Actions:       actions,
-				ResourceTypes: resourceTypes,
-				Limit:         filter.Limit,
-				ResultsError: &primitive.ErrorStateProps{
-					ID:          "audit-logs-error",
-					Title:       i18n.TFor(locale, "audit.error.invalid_cursor_title"),
-					Description: i18n.TFor(locale, "audit.error.invalid_cursor_description"),
-					Action:      &primitive.ButtonProps{Label: i18n.TFor(locale, "common.reset"), Href: resetHref},
-				},
-			})
-			if htmxresp.IsPartial(r) {
-				renderAuditComponent(ctx, w, r, http.StatusBadRequest, log, page.AuditLogsResultsFragment(vm))
+		if detailRequested && detailInvalid {
+			httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(ctx))
+			return
+		}
+
+		// 详情片段（htmx 定向加载）：查询参数校验通过后按 id 读取；未知/非法 id 统一 404 不泄露。
+		if htmxresp.IsPartial(r) && detailRequested {
+			item, appErr := auditGetLog(ctx, svc, detailID)
+			if appErr != nil {
+				httpx.WriteError(w, r, appErr, httpx.RequestID(ctx))
 				return
 			}
-			renderAuditComponent(ctx, w, r, http.StatusBadRequest, log, page.AuditLogsPage(vm))
+			detail := auditDetailView(item, auditListURL(filterValuesRaw))
+			renderAuditComponent(ctx, w, r, http.StatusOK, log, page.AuditLogDetailFragment(detail, locale))
 			return
 		}
 
@@ -151,6 +136,12 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 			data, listErr = svc.List(ctx, filter, principal)
 		}
 		if listErr != nil {
+			if listErr.Code == core.CodeInvalidCursor {
+				// 签名篡改/过期/绑定不匹配等由服务层返回 INVALID_CURSOR：与 API 一致映射为 400，
+				// 修正/重试链接去掉坏游标。
+				renderAuditInvalidCursor(ctx, w, r, d, locale, log, filterValuesRaw, filterValues, actions, resourceTypes, filter.Limit)
+				return
+			}
 			log.Error("audit logs query failed", "event", "page.audit_logs.query_failed", "error_code", string(listErr.Code))
 			status := listErr.StatusCode()
 			vm := page.BuildAuditLogsViewModel(page.AuditLogsInput{
@@ -176,10 +167,6 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 
 		var detail *page.AuditLogDetailView
 		if detailRequested {
-			if detailInvalid {
-				httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(ctx))
-				return
-			}
 			item, appErr := auditGetLog(ctx, svc, detailID)
 			if appErr != nil {
 				httpx.WriteError(w, r, appErr, httpx.RequestID(ctx))
@@ -223,6 +210,31 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 		}
 		renderAuditComponent(ctx, w, r, http.StatusOK, log, page.AuditLogsPage(vm))
 	}
+}
+
+func renderAuditInvalidCursor(ctx context.Context, w http.ResponseWriter, r *http.Request, d uiDeps, locale string, log *slog.Logger, filterValuesRaw url.Values, filterValues page.AuditFilterValues, actions, resourceTypes []string, limit int) {
+	resetHref := auditListURLWithout(filterValuesRaw, "cursor")
+	shell := d.shellForAudit(w, r, locale)
+	// 错误页的主题/语言表单 return_to 也去掉坏游标，避免修正后再次回到 400。
+	shell.CurrentPath = resetHref
+	vm := page.BuildAuditLogsViewModel(page.AuditLogsInput{
+		Shell:         shell,
+		FilterValues:  filterValues,
+		Actions:       actions,
+		ResourceTypes: resourceTypes,
+		Limit:         limit,
+		ResultsError: &primitive.ErrorStateProps{
+			ID:          "audit-logs-error",
+			Title:       i18n.TFor(locale, "audit.error.invalid_cursor_title"),
+			Description: i18n.TFor(locale, "audit.error.invalid_cursor_description"),
+			Action:      &primitive.ButtonProps{Label: i18n.TFor(locale, "common.reset"), Href: resetHref},
+		},
+	})
+	if htmxresp.IsPartial(r) {
+		renderAuditComponent(ctx, w, r, http.StatusBadRequest, log, page.AuditLogsResultsFragment(vm))
+		return
+	}
+	renderAuditComponent(ctx, w, r, http.StatusBadRequest, log, page.AuditLogsPage(vm))
 }
 
 func renderAuditComponent(ctx context.Context, w http.ResponseWriter, r *http.Request, status int, log *slog.Logger, comp templ.Component) {

@@ -161,7 +161,7 @@ func TestAuditLogsFlow(t *testing.T) {
 	if !b.EvalBool(`window.__auditNoReload === true`) {
 		t.Fatal("htmx filter caused a full page reload")
 	}
-	if summary := b.Text("#audit-results-summary"); !strings.Contains(summary, "1 events on this page") {
+	if summary := b.Text("#audit-results-summary"); !strings.Contains(summary, "1 event on this page") {
 		t.Fatalf("filtered summary = %q", summary)
 	}
 	b.EvalBool(`(() => { const s = document.querySelector('#audit-logs-filter-action'); s.value = ''; s.dispatchEvent(new Event('change', {bubbles: true})); return true; })()`)
@@ -194,6 +194,44 @@ func TestAuditLogsFlow(t *testing.T) {
 	b.SetValue("#audit-logs-filter-request_id", "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a99")
 	b.Click(`#audit-logs-filter button[type="submit"]`)
 	b.WaitPredicate(`(document.querySelector('#audit-logs-results')?.textContent || '').includes('No audit events found') && !document.querySelector('#audit-logs-table table')`)
+
+	// 整页 422（服务端渲染字段级错误节点）后修正并 htmx 成功提交：
+	// 字段错误节点、aria-invalid 与 aria-describedby 中的错误引用必须清理（保留合法 help 引用）。
+	b.Navigate(f.URL + "/audit-logs?occurred_from=not-a-timestamp")
+	b.WaitPredicate(`!!document.querySelector('#audit-logs-filter-occurred_from-error')`)
+	b.WaitPredicate(`document.documentElement.dataset.uiReady === 'true'`)
+	if !b.EvalBool(`document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-invalid') === 'true'`) {
+		t.Fatal("full-page 422 did not mark field aria-invalid")
+	}
+	if !b.EvalBool(`(document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-describedby') || '').includes('audit-logs-filter-occurred_from-error')`) {
+		t.Fatal("full-page 422 did not associate field error node")
+	}
+	b.SetValue("#audit-logs-filter-occurred_from", "")
+	b.EvalBool(`(() => { window.__auditNoReload = true; return true; })()`)
+	b.Click(`#audit-logs-filter button[type="submit"]`)
+	b.WaitPredicate(`document.querySelectorAll('#audit-logs-table tbody tr').length === 3 && (document.querySelector('#audit-logs-filter-errors')?.textContent || '').trim() === ''`)
+	if !b.EvalBool(`window.__auditNoReload === true`) {
+		t.Fatal("full-page 422 correction reloaded page instead of htmx update")
+	}
+	if b.EvalBool(`!!document.querySelector('#audit-logs-filter-occurred_from-error') || !!document.querySelector('#audit-logs-filter [id$="-error"]')`) {
+		t.Fatal("stale field error node after htmx success")
+	}
+	if b.EvalBool(`document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-invalid') === 'true'`) {
+		t.Fatal("stale aria-invalid after full-page 422 htmx success")
+	}
+	if b.EvalBool(`(document.querySelector('#audit-logs-filter')?.textContent || '').includes('Invalid format')`) {
+		t.Fatal("stale visible field error text after htmx success")
+	}
+	describedBy := b.EvalString(`document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-describedby') || ''`)
+	if describedBy != "audit-logs-filter-occurred_from-help" && describedBy != "" {
+		t.Fatalf("stale aria-describedby after htmx success: %q", describedBy)
+	}
+	if b.EvalBool(`(() => {
+		const c = document.querySelector('#audit-logs-filter-occurred_from');
+		return (c?.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean).some((id) => !document.getElementById(id));
+	})()`) {
+		t.Fatal("dangling aria-describedby reference after htmx success")
+	}
 
 	// 游标分页：limit=1 下一页 cursor 链接稳定，显示返回第一页。
 	b.Navigate(f.URL + "/audit-logs?limit=1")

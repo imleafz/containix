@@ -78,6 +78,12 @@ func TestFormErrorsLocalizedAndEscaped(t *testing.T) {
 		{Field: "other", Code: "mystery_code"},
 	}
 	views := TranslateFieldErrorsFor("zh-CN", fields, map[string]string{"display_name": "显示名称"}, "demo-form")
+	if views[0].Anchor != "demo-form-display_name" {
+		t.Fatalf("known field anchor = %q", views[0].Anchor)
+	}
+	if views[1].Anchor != "" || views[2].Anchor != "" {
+		t.Fatalf("unknown field must not get dangling anchor: %+v", views)
+	}
 	comp := FormErrors(FormErrorsProps{FormID: "demo-form", ErrorCode: "VALIDATION_ERROR", Title: "请修正以下错误", Fields: views})
 	out := render(t, comp, "zh-CN")
 	for _, want := range []string{
@@ -93,6 +99,11 @@ func TestFormErrorsLocalizedAndEscaped(t *testing.T) {
 	}
 	if strings.Contains(out, "<img src=x") {
 		t.Fatalf("unescaped field name: %s", out)
+	}
+	for _, dangling := range []string{`href="#demo-form-imgsrcx`, `href="#demo-form-other"`} {
+		if strings.Contains(out, dangling) {
+			t.Fatalf("unknown field rendered dangling anchor %q: %s", dangling, out)
+		}
 	}
 }
 

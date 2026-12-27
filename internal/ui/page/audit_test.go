@@ -92,7 +92,7 @@ func TestBuildAuditLogsViewModelLocalizationStatesAndEscaping(t *testing.T) {
 				}
 			}
 		} else {
-			for _, want := range []string{"Back to first page", "Event details", "Redacted details", "Back to list", "1 events on this page"} {
+			for _, want := range []string{"Back to first page", "Event details", "Redacted details", "Back to list", "1 event on this page"} {
 				if !strings.Contains(html, want) {
 					t.Fatalf("en page missing %q", want)
 				}

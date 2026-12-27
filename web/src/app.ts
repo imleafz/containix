@@ -64,10 +64,17 @@ export function applyValidationFocus(root: ParentNode, afterSwap = false): void 
     const form = document.getElementById(formId);
     const hasErrors = !!summary.textContent && !!summary.textContent.trim();
     if (!hasErrors) {
-      form?.querySelectorAll<HTMLElement>('[aria-invalid="true"]').forEach((control) => {
+      // 整页 422 后字段错误节点由服务端渲染；htmx 成功清空汇总时同步移除字段错误节点与
+      // 其 aria-describedby 引用（保留 help 等合法关联），避免残留可见错误/悬空 id。
+      const removedErrorIDs = new Set<string>();
+      form?.querySelectorAll<HTMLElement>('[id$="-error"]').forEach((node) => {
+        if (node.id) removedErrorIDs.add(node.id);
+        node.remove();
+      });
+      form?.querySelectorAll<HTMLElement>("[aria-invalid], [aria-describedby]").forEach((control) => {
         control.removeAttribute("aria-invalid");
         const described = (control.getAttribute("aria-describedby") || "")
-          .split(/\s+/).filter((id) => id && id !== summary.id);
+          .split(/\s+/).filter((id) => id && id !== summary.id && !removedErrorIDs.has(id));
         if (described.length) control.setAttribute("aria-describedby", described.join(" "));
         else control.removeAttribute("aria-describedby");
       });

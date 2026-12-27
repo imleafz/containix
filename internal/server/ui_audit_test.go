@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/core"
@@ -92,6 +93,7 @@ type auditPageFixture struct {
 	handler http.Handler
 	writer  *audit.Writer
 	service *audit.Service
+	signer  *audit.CursorSigner
 	sink    *auditRecordingSink
 }
 
@@ -122,7 +124,7 @@ func newAuditPageFixture(t *testing.T, opts ...server.Option) *auditPageFixture 
 	if err != nil {
 		t.Fatalf("server.NewHandler: %v", err)
 	}
-	return &auditPageFixture{handler: h, writer: writer, service: svc, sink: sink}
+	return &auditPageFixture{handler: h, writer: writer, service: svc, signer: signer, sink: sink}
 }
 
 func auditPageReq(h http.Handler, method, path, session string, headers map[string]string) *httptest.ResponseRecorder {
@@ -405,7 +407,7 @@ func TestAuditLogsPageListFilterPaginationAndPartialValidation(t *testing.T) {
 
 	// 过滤按 action / outcome / actor_type / occurred 范围；结果与 API ParseQuery 语义一致。
 	filtered := auditPageReq(f.handler, http.MethodGet, "/audit-logs?action=auth.api_key.failed", "operator", nil)
-	if filtered.Code != http.StatusOK || !strings.Contains(filtered.Body.String(), "1 events on this page") ||
+	if filtered.Code != http.StatusOK || !strings.Contains(filtered.Body.String(), "1 event on this page") ||
 		!strings.Contains(filtered.Body.String(), ids.apiKeyFailed) || strings.Contains(filtered.Body.String(), ids.loginFailed) {
 		t.Fatalf("action filter wrong: code=%d body=%.500s", filtered.Code, filtered.Body.String())
 	}
@@ -430,7 +432,7 @@ func TestAuditLogsPageListFilterPaginationAndPartialValidation(t *testing.T) {
 	page1 := auditPageReq(f.handler, http.MethodGet, "/audit-logs?limit=1", "operator", nil)
 	page1Body := page1.Body.String()
 	if page1.Code != http.StatusOK || !strings.Contains(page1Body, ids.loginFailed) || strings.Contains(page1Body, ids.settingsUpdate) ||
-		!strings.Contains(page1Body, "1 events on this page") {
+		!strings.Contains(page1Body, "1 event on this page") {
 		t.Fatalf("page1 wrong: code=%d body=%.500s", page1.Code, page1Body)
 	}
 	nextHref := regexp.MustCompile(`href="(/audit-logs\?[^"]*cursor=[^"]+)"`).FindStringSubmatch(page1Body)
@@ -498,8 +500,13 @@ func TestAuditLogsPageListFilterPaginationAndPartialValidation(t *testing.T) {
 		t.Fatalf("invalid filter full wrong: code=%d body=%.800s", invalidFull.Code, invalidFullBody)
 	}
 	unknownParam := auditPageReq(f.handler, http.MethodGet, "/audit-logs?bogus=1", "operator", htmxHeaders)
-	if unknownParam.Code != http.StatusUnprocessableEntity || !strings.Contains(unknownParam.Body.String(), `data-field="bogus"`) {
-		t.Fatalf("unknown param wrong: code=%d body=%.400s", unknownParam.Code, unknownParam.Body.String())
+	if unknownParam.Code != http.StatusUnprocessableEntity || !strings.Contains(unknownParam.Body.String(), `data-field="bogus"`) ||
+		strings.Contains(unknownParam.Body.String(), `href="#audit-logs-filter-bogus"`) ||
+		!strings.Contains(unknownParam.Body.String(), "Unknown parameter") {
+		t.Fatalf("unknown param fragment wrong: code=%d body=%.500s", unknownParam.Code, unknownParam.Body.String())
+	}
+	if !strings.Contains(invalidBody, `href="#audit-logs-filter-action"`) {
+		t.Fatalf("known field error fragment missing anchor: %.500s", invalidBody)
 	}
 	badSort := auditPageReq(f.handler, http.MethodGet, "/audit-logs?sort=-id", "operator", htmxHeaders)
 	if badSort.Code != http.StatusUnprocessableEntity || !strings.Contains(badSort.Body.String(), `data-field="sort"`) {
@@ -548,7 +555,7 @@ func TestAuditLogsPageDetailXSSAndNotFound(t *testing.T) {
 	}
 	// 详情保留筛选参数（从列表带 event 链接进入时可回到同一过滤视图）。
 	filteredDetail := auditPageReq(f.handler, http.MethodGet, "/audit-logs?action=settings.updated&event="+ids.settingsUpdate, "operator", nil)
-	if filteredDetail.Code != http.StatusOK || !strings.Contains(filteredDetail.Body.String(), "1 events on this page") ||
+	if filteredDetail.Code != http.StatusOK || !strings.Contains(filteredDetail.Body.String(), "1 event on this page") ||
 		!strings.Contains(filteredDetail.Body.String(), `href="/audit-logs?action=settings.updated"`) {
 		t.Fatalf("filtered detail wrong: code=%d body=%.500s", filteredDetail.Code, filteredDetail.Body.String())
 	}
@@ -583,6 +590,156 @@ func TestAuditLogsPageDetailXSSAndNotFound(t *testing.T) {
 	multiEvent := auditPageReq(f.handler, http.MethodGet, "/audit-logs?event="+ids.settingsUpdate+"&event="+ids.loginFailed, "operator", nil)
 	if multiEvent.Code != http.StatusNotFound {
 		t.Fatalf("duplicate event param = %d, want 404", multiEvent.Code)
+	}
+
+	// 详情片段同样执行查询参数校验：未知/非法参数 422（整页与片段一致，不返回 200 详情）。
+	for _, path := range []string{
+		"/audit-logs?event=" + ids.settingsUpdate + "&bogus=1",
+		"/audit-logs?event=" + ids.settingsUpdate + "&action=bogus",
+	} {
+		partial := auditPageReq(f.handler, http.MethodGet, path, "operator", htmxHeaders)
+		pBody := partial.Body.String()
+		if partial.Code != http.StatusUnprocessableEntity || !strings.Contains(pBody, `id="audit-logs-filter-errors"`) ||
+			strings.Contains(pBody, `id="audit-log-detail"`) || strings.Contains(pBody, "<!doctype") ||
+			strings.Contains(pBody, `href="#audit-logs-filter-bogus"`) {
+			t.Fatalf("detail partial invalid query %q wrong: code=%d body=%.500s", path, partial.Code, pBody)
+		}
+		full := auditPageReq(f.handler, http.MethodGet, path, "operator", nil)
+		if full.Code != http.StatusUnprocessableEntity || !strings.Contains(full.Body.String(), `id="audit-logs-filter-errors"`) ||
+			strings.Contains(full.Body.String(), `id="audit-log-detail-title"`) ||
+			strings.Contains(full.Body.String(), "Event details") {
+			t.Fatalf("detail full invalid query %q wrong: code=%d body=%.500s", path, full.Code, full.Body.String())
+		}
+	}
+	// 详情片段 + 格式非法游标：按优先级 400 invalid cursor，不返回详情。
+	badCursorDetail := auditPageReq(f.handler, http.MethodGet,
+		"/audit-logs?event="+ids.settingsUpdate+"&cursor=not-valid!", "operator", htmxHeaders)
+	if badCursorDetail.Code != http.StatusBadRequest || !strings.Contains(badCursorDetail.Body.String(), `id="audit-logs-results"`) ||
+		!strings.Contains(badCursorDetail.Body.String(), "Invalid pagination") ||
+		strings.Contains(badCursorDetail.Body.String(), `id="audit-log-detail"`) ||
+		strings.Contains(badCursorDetail.Body.String(), "<!doctype") {
+		t.Fatalf("detail partial invalid cursor wrong: code=%d body=%.500s", badCursorDetail.Code, badCursorDetail.Body.String())
+	}
+}
+
+func auditNextHref(t *testing.T, body string) string {
+	t.Helper()
+	m := regexp.MustCompile(`href="(/audit-logs\?[^"]*cursor=[^"]+)"`).FindStringSubmatch(body)
+	if len(m) != 2 {
+		t.Fatalf("next page link missing: %.500s", body)
+	}
+	return html.UnescapeString(m[1])
+}
+
+func auditCursorFromHref(t *testing.T, href string) string {
+	t.Helper()
+	m := regexp.MustCompile(`[?&]cursor=([^&]+)`).FindStringSubmatch(href)
+	if len(m) != 2 {
+		t.Fatalf("cursor missing in href %q", href)
+	}
+	return m[1]
+}
+
+func tamperAuditCursor(cursor string) string {
+	b := []byte(cursor)
+	mid := len(b) / 2
+	if b[mid] == 'A' {
+		b[mid] = 'B'
+	} else {
+		b[mid] = 'A'
+	}
+	return string(b)
+}
+
+func TestAuditLogsPageInvalidCursorFromServiceAndPriority(t *testing.T) {
+	f := newAuditPageFixture(t)
+	seedAuditRows(t, f.writer)
+	htmxHeaders := map[string]string{"HX-Request": "true", "HX-Request-Type": "partial"}
+
+	// 真实下一页游标：篡改签名（保持 base64url 格式合法）由 svc.List 返回 INVALID_CURSOR -> 400。
+	page1 := auditPageReq(f.handler, http.MethodGet, "/audit-logs?limit=1", "operator", nil)
+	if page1.Code != http.StatusOK {
+		t.Fatalf("page1 = %d body=%.400s", page1.Code, page1.Body.String())
+	}
+	nextPath := auditNextHref(t, page1.Body.String())
+	origCursor := auditCursorFromHref(t, nextPath)
+	tamperedPath := strings.Replace(nextPath, "cursor="+origCursor, "cursor="+tamperAuditCursor(origCursor), 1)
+	if tamperedPath == nextPath {
+		t.Fatal("cursor tamper did not change request")
+	}
+	tampered := auditPageReq(f.handler, http.MethodGet, tamperedPath, "operator", nil)
+	tamperedBody := tampered.Body.String()
+	if tampered.Code != http.StatusBadRequest || !strings.Contains(tamperedBody, "Invalid pagination") ||
+		strings.Contains(tamperedBody, "Unable to load audit logs") ||
+		strings.Contains(tamperedBody, "cursor=") ||
+		!strings.Contains(tamperedBody, `href="/audit-logs?limit=1&amp;sort=-occurred_at"`) ||
+		tampered.Header().Get("HX-Trigger") != "" {
+		t.Fatalf("tampered cursor full page wrong: code=%d headers=%v invalid=%v unable=%v cursor=%v reset=%v body=%.1600s",
+			tampered.Code, tampered.Header(), strings.Contains(tamperedBody, "Invalid pagination"),
+			strings.Contains(tamperedBody, "Unable to load audit logs"), strings.Contains(tamperedBody, "cursor="),
+			strings.Contains(tamperedBody, `href="/audit-logs?limit=1&amp;sort=-occurred_at"`), tamperedBody)
+	}
+	tamperedPartial := auditPageReq(f.handler, http.MethodGet, tamperedPath, "operator", htmxHeaders)
+	if tamperedPartial.Code != http.StatusBadRequest ||
+		!strings.HasPrefix(tamperedPartial.Body.String(), `<div id="audit-logs-results"`) ||
+		!strings.Contains(tamperedPartial.Body.String(), "Invalid pagination") ||
+		strings.Contains(tamperedPartial.Body.String(), "Unable to load audit logs") ||
+		strings.Contains(tamperedPartial.Body.String(), "cursor=") ||
+		strings.Contains(tamperedPartial.Body.String(), "<!doctype") {
+		t.Fatalf("tampered cursor partial wrong: code=%d body=%.700s", tamperedPartial.Code, tamperedPartial.Body.String())
+	}
+
+	// 绑定不匹配（换过滤条件复用同一游标）同样 400 invalid cursor，重置链接保留新过滤且去掉 cursor。
+	mismatchPath := nextPath + "&action=auth.login.failed"
+	mismatch := auditPageReq(f.handler, http.MethodGet, mismatchPath, "operator", nil)
+	mismatchBody := mismatch.Body.String()
+	if mismatch.Code != http.StatusBadRequest || !strings.Contains(mismatchBody, "Invalid pagination") ||
+		strings.Contains(mismatchBody, "Unable to load audit logs") ||
+		strings.Contains(mismatchBody, "cursor=") ||
+		!strings.Contains(mismatchBody, `href="/audit-logs?action=auth.login.failed&amp;limit=1&amp;sort=-occurred_at"`) {
+		t.Fatalf("binding mismatch wrong: code=%d body=%.700s", mismatch.Code, mismatchBody)
+	}
+
+	// 过期游标：固定服务/验签时钟签发下一页游标后推进超过 TTL -> 400 invalid cursor。
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	f.service.Now = func() core.Millis { return core.MillisFromTime(base) }
+	f.signer.NowFunc = func() time.Time { return base }
+	expPage1 := auditPageReq(f.handler, http.MethodGet, "/audit-logs?limit=1", "operator", nil)
+	if expPage1.Code != http.StatusOK {
+		t.Fatalf("expiry page1 = %d body=%.400s", expPage1.Code, expPage1.Body.String())
+	}
+	expNextPath := auditNextHref(t, expPage1.Body.String())
+	f.signer.NowFunc = func() time.Time { return base.Add(16 * time.Minute) } // > DefaultCursorTTL 15m
+	expired := auditPageReq(f.handler, http.MethodGet, expNextPath, "operator", nil)
+	expiredBody := expired.Body.String()
+	if expired.Code != http.StatusBadRequest || !strings.Contains(expiredBody, "Invalid pagination") ||
+		strings.Contains(expiredBody, "Unable to load audit logs") ||
+		strings.Contains(expiredBody, "cursor=") ||
+		!strings.Contains(expiredBody, `href="/audit-logs?limit=1&amp;sort=-occurred_at"`) {
+		t.Fatalf("expired cursor wrong: code=%d body=%.700s", expired.Code, expiredBody)
+	}
+
+	// 错误优先级与 API 对齐：格式非法游标 + 字段错误 -> 400 invalid cursor（非 422）。
+	for _, path := range []string{
+		"/audit-logs?action=bogus&cursor=not-valid!",
+		"/audit-logs?bogus=1&cursor=not-valid!",
+	} {
+		priorityFull := auditPageReq(f.handler, http.MethodGet, path, "operator", nil)
+		pBody := priorityFull.Body.String()
+		if priorityFull.Code != http.StatusBadRequest || !strings.Contains(pBody, "Invalid pagination") ||
+			!strings.Contains(pBody, `href="/audit-logs"`) ||
+			strings.Contains(pBody, `data-field="action"`) || strings.Contains(pBody, `data-field="bogus"`) ||
+			strings.Contains(pBody, "cursor=") {
+			t.Fatalf("priority full %q wrong: code=%d body=%.700s", path, priorityFull.Code, pBody)
+		}
+		priorityPartial := auditPageReq(f.handler, http.MethodGet, path, "operator", htmxHeaders)
+		ppBody := priorityPartial.Body.String()
+		if priorityPartial.Code != http.StatusBadRequest || !strings.HasPrefix(ppBody, `<div id="audit-logs-results"`) ||
+			!strings.Contains(ppBody, "Invalid pagination") ||
+			strings.Contains(ppBody, `data-field="action"`) || strings.Contains(ppBody, `data-field="bogus"`) ||
+			strings.Contains(ppBody, "cursor=") || strings.Contains(ppBody, "<!doctype") {
+			t.Fatalf("priority partial %q wrong: code=%d body=%.700s", path, priorityPartial.Code, ppBody)
+		}
 	}
 }
 

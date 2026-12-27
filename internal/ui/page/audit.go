@@ -307,7 +307,11 @@ func BuildAuditLogsViewModel(in AuditLogsInput) AuditLogsViewModel {
 	}
 	summary := ""
 	if in.ResultsError == nil {
-		summary = t("audit.results.count", i18n.Vars{"count": strconv.Itoa(len(rows))})
+		countKey := "audit.results.count"
+		if len(rows) == 1 {
+			countKey = "audit.results.count_one"
+		}
+		summary = t(countKey, i18n.Vars{"count": strconv.Itoa(len(rows))})
 	}
 
 	var detail *AuditLogDetailView
