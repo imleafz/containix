@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 155 {
-		t.Fatalf("registered routes = %d, want 155: %+v", len(metas), metas)
+	if len(metas) != 166 {
+		t.Fatalf("registered routes = %d, want 166: %+v", len(metas), metas)
 	}
 	if problems := httpx.ValidateRouteCoverage(metas, server.DocumentedRoutePermissionExceptions()); len(problems) != 0 {
 		t.Fatalf("registered route coverage problems: %v", problems)
@@ -385,6 +385,41 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		if del.Path != "/partials/objects/"+kind+"/{objectId}/shares/{shareId}/delete" || del.Permission != kind+":share" ||
 			del.Surface != httpx.MetaSurfaceFragment || del.CSRF != httpx.MetaCSRFRequired || del.InOpenAPI() {
 			t.Errorf("#61 object share delete meta drifted for %s: %+v", kind, del)
+		}
+	}
+
+	// #56 管理后台用户列表与详情页面/动作路由：全部为 page 面、平台作用域、完整 user:* 权限，
+	// 不进入公开 OpenAPI，写路由 CSRF 必需且带成功/拒绝审计令牌。
+	adminUserCases := []struct {
+		id, path, method, permission string
+		csrf                         httpx.MetaCSRF
+		rate                         httpx.MetaRateLimit
+		audit                        []string
+	}{
+		{"page.admin.users.list", "/admin/users", "GET", "user:list", httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenDenial}},
+		{"page.admin.users.create", "/admin/users", "POST", "user:create", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.detail", "/admin/users/{id}", "GET", "user:read", httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenDenial}},
+		{"page.admin.users.edit", "/admin/users/{id}/edit", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.enable", "/admin/users/{id}/enable", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.disable", "/admin/users/{id}/disable", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.password.reset", "/admin/users/{id}/reset-password", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.roles.assign", "/admin/users/{id}/roles", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.roles.revoke", "/admin/users/{id}/roles/{roleId}/revoke", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.totp.revoke", "/admin/users/{id}/totp/revoke", "POST", "user:update", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.admin.users.delete", "/admin/users/{id}/delete", "POST", "user:delete", httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+	}
+	for _, tc := range adminUserCases {
+		meta, ok := byID[tc.id]
+		if !ok {
+			t.Fatalf("admin users route %s missing", tc.id)
+		}
+		if meta.Method != tc.method || meta.Path != tc.path || meta.Surface != httpx.MetaSurfacePage ||
+			meta.Auth != httpx.MetaAuthSession || meta.Module != "" || meta.Permission != tc.permission ||
+			meta.Scope != httpx.MetaScopePlatform || meta.CSRF != tc.csrf ||
+			meta.Elevation != httpx.MetaElevationNone || meta.RateLimit != tc.rate ||
+			meta.Concurrency != httpx.MetaConcurrencyNone || meta.Idempotency != httpx.MetaIdempotencyNone ||
+			meta.InOpenAPI() || strings.Join(meta.Audit, ",") != strings.Join(tc.audit, ",") {
+			t.Errorf("admin users route %s meta drifted: %+v", tc.id, meta)
 		}
 	}
 

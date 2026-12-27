@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/a-h/templ"
+	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/i18n"
@@ -40,9 +41,13 @@ type Deps struct {
 	CSRFResolver *identity.CSRFResolver
 	Identity     *identity.Service
 	Settings     *settings.Service
+	AuthzAdmin   *authzadmin.Service
 	Logger       *slog.Logger
 	// NavSections 由组合根注入访问面驱动的导航构建器（与首页/审计页共用）。
 	NavSections func(*http.Request, string, string) []layout.NavSection
+	// AllowedRoutes 由组合根注入 /api/v1/access-surface 同源的当前主体可访问路由 id 集合，
+	// 驱动管理页面菜单与各操作按钮显隐（不代替后端逐请求授权）。
+	AllowedRoutes func(*http.Request) map[string]bool
 }
 
 func (d Deps) log() *slog.Logger {

@@ -118,8 +118,12 @@ func isForbiddenAttr(attr, val string) bool {
 
 func isURLAttr(attr string) bool {
 	switch attr {
-	case "href", "src", "action", "formaction", "hx-get", "hx-post", "hx-put", "hx-patch", "hx-delete", "hx-query", "hx-action":
+	case "href", "src", "action", "formaction", "base", "hx-get", "hx-post", "hx-put", "hx-patch", "hx-delete", "hx-query", "hx-action":
 		return true
+	}
+	// 带命名空间前缀的 URL 属性（如 xlink:href、xml:base）同样递归校验。
+	if idx := strings.IndexByte(attr, ':'); idx > 0 && idx < len(attr)-1 {
+		return isURLAttr(attr[idx+1:])
 	}
 	return false
 }

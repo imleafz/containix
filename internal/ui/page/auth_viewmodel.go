@@ -130,6 +130,12 @@ func AuthNoticeMessage(locale, notice string) string {
 		key = "totp.enable_notice"
 	case "totp_disabled":
 		key = "totp.disable_notice"
+	case "self_disabled":
+		key = "auth.notice.self_disabled"
+	case "self_deleted":
+		key = "auth.notice.self_deleted"
+	case "totp_admin_unbound":
+		key = "auth.notice.totp_admin_unbound"
 	default:
 		return ""
 	}

@@ -10,6 +10,8 @@
 
 - #55 认证与个人中心页面已用 OpenChamber Web（Chrome 156）检查 `/register`（首管理员引导）、`/login`（注册成功提示、SSO 占位）、`/profile`（导航个人中心入口、资料/头像/口令/安全与 API Key 占位、登出）与 `/totp`（`FEATURE_DISABLED` 说明），页面文案、标签与错误提示正常；关键 A/B 流程另由 `e2e/auth_pages_test.go` 在 chromedp 真实 Chrome 覆盖并断言零 CSP 违规/零控制台错误（截图 `.tmp/screenshots/auth-pages.png`）。
 
+- #56 管理后台用户列表与详情页面已用 chromedp 真实 Chrome 检查 `/admin/users` 与 `/admin/users/{id}`：列表筛选/分页/空态、创建对话框与 422/409、详情 ETag 412 冲突提示与刷新、编辑/启停/重置密码/角色分配与最后管理员 409/TOTP 解绑/删除确认、只读角色显隐与直写 403；控制台无错误、严格 CSP 零违规，截图 `.tmp/screenshots/admin-users-flow.png`（不入库）；已用 OpenChamber Web 检查 `/admin/users` 与 `/admin/users/{id}`（依据截图补齐宽表格横向滚动样式避免窄屏竖排），截图存 `.openchamber/screenshots/`（不入库）；跨浏览器抽查仍随 #152 收口。
+
 - 登录、登出、会话过期与 CSRF 表单
 - 导航、语言切换、主题与白标
 - 列表：筛选、分页、列配置、空态与错误态（含未知与已知 0 的区分）

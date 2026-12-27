@@ -1,0 +1,938 @@
+package page
+
+import (
+	"strconv"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/layout"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+// ---------------- 管理后台用户列表 ----------------
+
+templ AdminUsersListPage(shell layout.ShellProps, vm AdminUsersListView) {
+	@layout.AppShell(shell, AdminUsersListContent(vm))
+}
+
+templ AdminUsersListContent(vm AdminUsersListView) {
+	<div id={ AdminUsersContentID } class="cx-stack">
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "admin_users.list.heading") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.list.subtitle") }</p>
+		</header>
+		if vm.Notice != "" {
+			@primitive.Alert(primitive.AlertProps{ID: AdminUsersNoticeID, Level: primitive.LevelSuccess, Message: vm.Notice})
+		}
+		@adminUsersFilterBar(vm)
+		<div id="admin-users-filter-indicator" class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+		@AdminUsersListPanel(vm)
+	</div>
+}
+
+func adminUsersFilterStatusOptions(locale, selected string) []primitive.SelectOption {
+	return []primitive.SelectOption{
+		{Value: "", Label: i18n.TFor(locale, "audit.filter.all"), Selected: selected == ""},
+		{Value: "active", Label: i18n.TFor(locale, "admin_users.status.active"), Selected: selected == "active"},
+		{Value: "disabled", Label: i18n.TFor(locale, "admin_users.status.disabled"), Selected: selected == "disabled"},
+	}
+}
+
+func adminUsersRoleFilterOptions(locale, selected string, roles []AdminUsersRoleOption) []primitive.SelectOption {
+	opts := make([]primitive.SelectOption, 0, len(roles)+1)
+	opts = append(opts, primitive.SelectOption{
+		Value: "", Label: i18n.TFor(locale, "audit.filter.all"), Selected: selected == "",
+	})
+	for _, role := range roles {
+		opts = append(opts, primitive.SelectOption{
+			Value: role.ID, Label: role.Name, Selected: selected == role.ID,
+		})
+	}
+	return opts
+}
+
+func adminUsersSortOptions(locale, selected string) []primitive.SelectOption {
+	keys := []struct{ value, suffix string }{
+		{"-created_at", "created_desc"}, {"created_at", "created_asc"},
+		{"email", "email_asc"}, {"-email", "email_desc"},
+		{"display_name", "display_name_asc"}, {"-display_name", "display_name_desc"},
+		{"updated_at", "updated_asc"}, {"-updated_at", "updated_desc"},
+		{"last_login_at", "last_login_asc"}, {"-last_login_at", "last_login_desc"},
+	}
+	opts := make([]primitive.SelectOption, 0, len(keys))
+	for _, key := range keys {
+		opts = append(opts, primitive.SelectOption{
+			Value: key.value, Label: i18n.TFor(locale, "admin_users.sort."+key.suffix), Selected: selected == key.value,
+		})
+	}
+	return opts
+}
+
+func adminUsersLimitOptions(locale, selected string) []primitive.SelectOption {
+	values := []string{"10", "25", "50", "100"}
+	opts := make([]primitive.SelectOption, 0, len(values))
+	for _, v := range values {
+		opts = append(opts, primitive.SelectOption{Value: v, Label: v, Selected: selected == v})
+	}
+	return opts
+}
+
+func adminUsersFilterFieldError(views []primitive.FieldErrorView, field string) string {
+	for _, v := range views {
+		if v.Field == field {
+			return v.Message
+		}
+	}
+	return ""
+}
+
+templ adminUsersFilterBar(vm AdminUsersListView) {
+	@primitive.FilterBar(primitive.FilterBarProps{
+		ID:          AdminUsersFilterFormID,
+		Action:      AdminUsersListPath,
+		Legend:      i18n.T(ctx, "admin_users.filter.legend"),
+		SubmitLabel: i18n.T(ctx, "common.search"),
+		ResetHref:   AdminUsersListPath,
+		HXGet:       AdminUsersListPath,
+		HXTarget:    "#" + AdminUsersPanelID,
+		HXSwap:      "outerHTML",
+		HXStatus422: "swap:outerHTML target:#" + AdminUsersFilterFormID + "-errors",
+		HXIndicator: "#admin-users-filter-indicator",
+		Errors:      AdminUsersFormErrorsProps(AdminUsersFilterFormID, i18n.LocaleFromContext(ctx), vm.FilterErrors),
+		Fields: []primitive.FilterField{
+			{
+				Name: "q", Label: i18n.T(ctx, "admin_users.filter.q"), Type: "text",
+				Value: vm.Filter.Q, Width: "cx-field-md",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "q"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "q") != "",
+			},
+			{
+				Name: "status", Label: i18n.T(ctx, "admin_users.filter.status"), Type: "select",
+				Value: vm.Filter.Status, Options: adminUsersFilterStatusOptions(i18n.LocaleFromContext(ctx), vm.Filter.Status), Width: "cx-field-sm",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "status"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "status") != "",
+			},
+			{
+				Name: "role_id", Label: i18n.T(ctx, "admin_users.filter.role_id"), Type: "select",
+				Value: vm.Filter.RoleID, Options: adminUsersRoleFilterOptions(i18n.LocaleFromContext(ctx), vm.Filter.RoleID, vm.RoleOptions), Width: "cx-field-md",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "role_id"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "role_id") != "",
+			},
+			{
+				Name: "sort", Label: i18n.T(ctx, "admin_users.filter.sort"), Type: "select",
+				Value: vm.Filter.Sort, Options: adminUsersSortOptions(i18n.LocaleFromContext(ctx), vm.Filter.Sort), Width: "cx-field-md",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "sort"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "sort") != "",
+			},
+			{
+				Name: "limit", Label: i18n.T(ctx, "admin_users.filter.limit"), Type: "select",
+				Value: vm.Filter.Limit, Options: adminUsersLimitOptions(i18n.LocaleFromContext(ctx), vm.Filter.Limit), Width: "cx-field-sm",
+				Error: adminUsersFilterFieldError(vm.FilterErrors, "limit"),
+				Invalid: adminUsersFilterFieldError(vm.FilterErrors, "limit") != "",
+			},
+		},
+	})
+}
+
+templ AdminUsersListPanel(vm AdminUsersListView) {
+	<section id={ AdminUsersPanelID } class="cx-stack">
+		<div class="cx-gallery-row">
+			if vm.CanCreate {
+				<button type="button" class="cx-btn cx-btn-primary" data-dialog-open="admin-users-create-dialog">
+					{ i18n.T(ctx, "admin_users.create.open") }
+				</button>
+			}
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.results.count", i18n.Vars{"count": strconv.FormatInt(vm.Total, 10)}) }</p>
+		</div>
+		if vm.Alert != nil {
+			@primitive.Alert(*vm.Alert)
+		}
+		if vm.State == primitive.StateEmpty {
+			@primitive.EmptyState(primitive.EmptyStateProps{
+				Title:       i18n.T(ctx, "admin_users.empty.title"),
+				Description: i18n.T(ctx, "admin_users.empty.description"),
+				Action:      &primitive.ButtonProps{Label: i18n.T(ctx, "common.reset"), Href: AdminUsersListPath},
+			})
+		} else if vm.State == primitive.StateError && vm.ResultsError != nil {
+			@primitive.ErrorState(*vm.ResultsError)
+		} else {
+			<div class="cx-table-wrap">
+				<table class="cx-table cx-table-compact">
+					<caption class="cx-sr-only">{ i18n.T(ctx, "admin_users.table.caption") }</caption>
+					<thead>
+						<tr>
+							<th scope="col">{ i18n.T(ctx, "form.email") }</th>
+							<th scope="col">{ i18n.T(ctx, "form.display_name") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.column.status") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.column.roles") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.column.totp") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.column.created") }</th>
+							<th scope="col">{ i18n.T(ctx, "common.actions") }</th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, row := range vm.Rows {
+							<tr id={ "admin-user-row-" + row.ID }>
+								<td>
+									if vm.CanRead {
+										<a href={ primitive.SafePath(row.DetailHref) }>{ row.Email }</a>
+									} else {
+										{ row.Email }
+									}
+								</td>
+								<td>{ row.DisplayName }</td>
+								<td>
+									if row.IsActive {
+										@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.status.active"), Tone: primitive.ToneSuccess})
+									} else {
+										@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.status.disabled"), Tone: primitive.ToneWarning})
+									}
+								</td>
+								<td>{ adminUsersRolesText(row.Roles) }</td>
+								<td>
+									if row.TOTPEnabled {
+										@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.enabled"), Tone: primitive.ToneInfo})
+									} else {
+										@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.disabled"), Tone: primitive.ToneNeutral})
+									}
+								</td>
+								<td>
+									if row.CreatedDatetime != "" {
+										<time datetime={ row.CreatedDatetime }>{ row.CreatedDisplay }</time>
+									} else {
+										{ i18n.T(ctx, "common.unknown") }
+									}
+								</td>
+								<td class="cx-actions-cell">
+									@adminUsersRowActions(vm, row)
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+			@primitive.Pagination(primitive.PaginationProps{
+				Mode:     primitive.PaginationOffset,
+				BasePath: AdminUsersListPath,
+				Query:    vm.PaginationQuery,
+				Limit:    vm.Limit,
+				Offset:   vm.Offset,
+				Total:    vm.Total,
+				HasMore:  vm.HasMore,
+			})
+		}
+		if vm.CanCreate {
+			@adminUsersCreateDialog(adminUsersCreateDialogVM(vm))
+		}
+		for _, row := range vm.Rows {
+			if row.CanUpdate && row.IsActive && !row.IsSelf {
+				@adminUsersConfirmDialog(
+					row.DisableDialogID,
+					i18n.T(ctx, "admin_users.disable.title"),
+					i18n.T(ctx, "admin_users.disable.description", i18n.Vars{"email": row.Email}),
+					row.DisableAction,
+					vm.Shell.CSRF,
+					i18n.T(ctx, "admin_users.disable.submit"),
+					i18n.T(ctx, "common.cancel"),
+					"list",
+					true,
+				)
+			}
+			if row.CanDelete && !row.IsSelf {
+				@adminUsersConfirmDialog(
+					row.DeleteDialogID,
+					i18n.T(ctx, "admin_users.delete.title"),
+					i18n.T(ctx, "admin_users.delete.description", i18n.Vars{"email": row.Email}),
+					row.DeleteAction,
+					vm.Shell.CSRF,
+					i18n.T(ctx, "admin_users.delete.submit"),
+					i18n.T(ctx, "common.cancel"),
+					"list",
+					true,
+				)
+			}
+		}
+	</section>
+}
+
+templ adminUsersRowActions(vm AdminUsersListView, row AdminUsersRowView) {
+	<div class="cx-gallery-row">
+		if vm.CanRead {
+			<a class="cx-btn cx-btn-secondary cx-btn-sm" href={ primitive.SafePath(row.DetailHref) }>{ i18n.T(ctx, "admin_users.action.detail") }</a>
+		}
+		if vm.CanUpdate {
+			if row.IsActive {
+				if !row.IsSelf {
+					<button type="button" class="cx-btn cx-btn-secondary cx-btn-sm" data-dialog-open={ row.DisableDialogID }>
+						{ i18n.T(ctx, "admin_users.action.disable") }
+					</button>
+				}
+			} else {
+				<form
+					id={ row.EnableFormID }
+					method="post"
+					action={ primitive.SafePath(row.EnableAction) }
+					class="cx-inline-form"
+					hx-post={ primitive.SafePath(row.EnableAction) }
+					hx-target={ "#" + AdminUsersPanelID }
+					hx-swap="outerHTML"
+				>
+					@primitive.HiddenCSRF(vm.Shell.CSRF)
+					<input type="hidden" name="_source" value="list"/>
+					<button type="submit" class="cx-btn cx-btn-secondary cx-btn-sm">
+						{ i18n.T(ctx, "admin_users.action.enable") }
+					</button>
+				</form>
+			}
+			if vm.CanRead {
+				<a class="cx-btn cx-btn-secondary cx-btn-sm" href={ primitive.SafePath(row.DetailHref) + "#admin-users-password-form" }>
+					{ i18n.T(ctx, "admin_users.action.reset_password") }
+				</a>
+			}
+		}
+		if vm.CanDelete && !row.IsSelf {
+			<button type="button" class="cx-btn cx-btn-danger cx-btn-sm" data-dialog-open={ row.DeleteDialogID }>
+				{ i18n.T(ctx, "common.delete") }
+			</button>
+		}
+	</div>
+}
+
+func adminUsersCreateDialogVM(vm AdminUsersListView) AdminUsersListView {
+	// 面板级错误提示显示在列表面板顶部，避免同时复制到创建对话框表单；
+	// 创建表单自身的 422 字段错误仍须保留。
+	vm.Alert = nil
+	return vm
+}
+
+templ adminUsersCreateDialog(vm AdminUsersListView) {
+	<dialog id="admin-users-create-dialog" class="cx-dialog" aria-labelledby="admin-users-create-title">
+		<div class="cx-dialog-header">
+			<h2 id="admin-users-create-title">{ i18n.T(ctx, "admin_users.create.title") }</h2>
+			<button type="button" class="cx-btn cx-btn-ghost" data-dialog-close aria-label={ i18n.T(ctx, "common.close") }>
+				@primitive.IconClose()
+			</button>
+		</div>
+		@AdminUsersCreateFormFragment(vm)
+	</dialog>
+}
+
+templ AdminUsersCreateFormFragment(vm AdminUsersListView) {
+	<form
+		id={ AdminUsersCreateFormID }
+		method="post"
+		action={ AdminUsersListPath }
+		class="cx-form"
+		hx-post={ AdminUsersListPath }
+		hx-target={ "#" + AdminUsersCreateFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + AdminUsersCreateFormID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + AdminUsersCreateFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.CreateCSRF)
+		@adminUsersFormErrors(AdminUsersCreateFormID, vm.CreateErrors, vm.Alert)
+		@primitive.InputField(primitive.InputProps{
+			ID: AdminUsersCreateFormID + "-email", Name: "email",
+			Label: i18n.T(ctx, "form.email"), Type: "email", Value: vm.CreateEcho.Email,
+			Error: AdminUsersFieldError(vm.CreateErrors, "email"),
+			Invalid: AdminUsersFieldError(vm.CreateErrors, "email") != "",
+			Required: true, Autocomplete: "email",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: AdminUsersCreateFormID + "-display_name", Name: "display_name",
+			Label: i18n.T(ctx, "form.display_name"), Type: "text", Value: vm.CreateEcho.DisplayName,
+			Error: AdminUsersFieldError(vm.CreateErrors, "display_name"),
+			Invalid: AdminUsersFieldError(vm.CreateErrors, "display_name") != "",
+			Required: true, Autocomplete: "name",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: AdminUsersCreateFormID + "-password", Name: "password",
+			Label: i18n.T(ctx, "form.password"), Help: i18n.T(ctx, "form.password_help"),
+			Type: "password", Required: true, Autocomplete: "new-password",
+			Error: AdminUsersFieldError(vm.CreateErrors, "password"),
+			Invalid: AdminUsersFieldError(vm.CreateErrors, "password") != "",
+		})
+		@adminUsersRoleCheckboxes(AdminUsersCreateFormID, "role_ids", i18n.T(ctx, "admin_users.field.role_ids"), vm.RoleOptions, vm.CreateEcho.RoleIDs, AdminUsersFieldError(vm.CreateErrors, "role_ids"))
+		<div class="cx-dialog-footer">
+			<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ i18n.T(ctx, "common.cancel") }</button>
+			<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "admin_users.create.submit") }</button>
+		</div>
+		<div id={ AdminUsersCreateFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ adminUsersRoleCheckboxes(formID, name, label string, options []AdminUsersRoleOption, selected []string, fieldError string) {
+	<fieldset
+		id={ formID + "-" + name }
+		class="cx-field"
+		if fieldError != "" {
+			aria-invalid="true"
+			aria-describedby={ formID + "-" + name + "-error" }
+		}
+	>
+		<legend class="cx-label">{ label }</legend>
+		for _, opt := range options {
+			<label class="cx-checkbox-field" for={ formID + "-" + name + "-" + opt.ID }>
+				<input
+					id={ formID + "-" + name + "-" + opt.ID }
+					type="checkbox"
+					name={ name }
+					value={ opt.ID }
+					checked?={ adminUsersContains(selected, opt.ID) }
+					if fieldError != "" {
+						aria-invalid="true"
+						aria-describedby={ formID + "-" + name + "-error" }
+					}
+				/>
+				<span>{ opt.Name }</span>
+			</label>
+		}
+		if fieldError != "" {
+			<p id={ formID + "-" + name + "-error" } class="cx-field-error">{ fieldError }</p>
+		}
+	</fieldset>
+}
+
+templ adminUsersFormErrors(formID string, fieldErrors []primitive.FieldErrorView, alert *primitive.AlertProps) {
+	if alert != nil {
+		@primitive.Alert(*alert)
+	}
+	if len(fieldErrors) > 0 {
+		@primitive.FormErrors(*AdminUsersFormErrorsProps(formID, i18n.LocaleFromContext(ctx), fieldErrors))
+	} else {
+		<div
+			id={ formID + "-errors" }
+			class="cx-form-errors"
+			role="alert"
+			aria-live="assertive"
+			aria-atomic="true"
+		></div>
+	}
+}
+
+func adminUsersContains(values []string, target string) bool {
+	for _, v := range values {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func adminUsersRolesText(roles []string) string {
+	if len(roles) == 0 {
+		return ""
+	}
+	out := roles[0]
+	for _, r := range roles[1:] {
+		out += ", " + r
+	}
+	return out
+}
+
+// ---------------- 通用动作表单与确认对话框 ----------------
+
+templ AdminUsersActionFormFragment(formID, action, csrf, submitLabel, cancelLabel, source string, danger bool, alert *primitive.AlertProps) {
+	<form
+		id={ formID }
+		method="post"
+		action={ primitive.SafePath(action) }
+		class="cx-form"
+		hx-post={ primitive.SafePath(action) }
+		hx-target={ "#" + formID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + formID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + formID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(csrf)
+		if source != "" {
+			<input type="hidden" name="_source" value={ source }/>
+		}
+		@adminUsersFormErrors(formID, nil, alert)
+		<div class="cx-dialog-footer">
+			if cancelLabel != "" {
+				<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ cancelLabel }</button>
+			}
+			<button type="submit" class={ adminUsersSubmitClass(danger) }>{ submitLabel }</button>
+		</div>
+		<div id={ formID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+func adminUsersSubmitClass(danger bool) string {
+	if danger {
+		return "cx-btn cx-btn-danger"
+	}
+	return "cx-btn cx-btn-primary"
+}
+
+func adminUsersConfirmFormID(dialogID string) string {
+	return dialogID + "-form"
+}
+
+templ adminUsersConfirmDialog(dialogID, title, description, action, csrf, submitLabel, cancelLabel, source string, danger bool) {
+	<dialog id={ dialogID } class="cx-dialog" aria-labelledby={ dialogID + "-title" } aria-describedby={ dialogID + "-desc" }>
+		<div class="cx-dialog-header">
+			<h2 id={ dialogID + "-title" }>{ title }</h2>
+			<button type="button" class="cx-btn cx-btn-ghost" data-dialog-close aria-label={ cancelLabel }>
+				@primitive.IconClose()
+			</button>
+		</div>
+		<p id={ dialogID + "-desc" } class="cx-muted">{ description }</p>
+		@AdminUsersActionFormFragment(adminUsersConfirmFormID(dialogID), action, csrf, submitLabel, cancelLabel, source, danger, nil)
+	</dialog>
+}
+
+// ---------------- 管理后台用户详情 ----------------
+
+templ AdminUsersDetailPage(shell layout.ShellProps, vm AdminUsersDetailView) {
+	@layout.AppShell(shell, AdminUsersDetailContent(vm))
+}
+
+templ AdminUsersDetailContent(vm AdminUsersDetailView) {
+	<div id={ AdminUsersDetailID } class="cx-stack">
+		@adminUsersDetailInner(vm)
+	</div>
+}
+
+templ AdminUsersDetailFragment(vm AdminUsersDetailView) {
+	<div id={ AdminUsersDetailID } class="cx-stack">
+		@adminUsersDetailInner(vm)
+	</div>
+}
+
+templ adminUsersDetailInner(vm AdminUsersDetailView) {
+	<header class="cx-page-header">
+		<p><a class="cx-link" href={ AdminUsersListPath }>{ i18n.T(ctx, "admin_users.detail.back") }</a></p>
+		<h1>{ vm.User.DisplayName }</h1>
+		<p class="cx-muted">{ vm.User.Email }</p>
+	</header>
+	if vm.Notice != "" {
+		@primitive.Alert(primitive.AlertProps{ID: AdminUsersNoticeID, Level: primitive.LevelSuccess, Message: vm.Notice})
+	}
+	if vm.Alert != nil {
+		@primitive.Alert(*vm.Alert)
+	}
+	if vm.Conflict {
+		<div id={ AdminUsersConflictID } class="cx-panel" role="alert" aria-live="assertive" aria-atomic="true" data-current-etag={ vm.CurrentETag }>
+			<h2>{ i18n.T(ctx, "admin_users.conflict.title") }</h2>
+			<p>{ i18n.T(ctx, "admin_users.conflict.body") }</p>
+			<a class="cx-btn cx-btn-secondary" href={ AdminUsersListPath + "/" + vm.User.ID }>{ i18n.T(ctx, "admin_users.conflict.refresh") }</a>
+		</div>
+	}
+	@adminUsersOverview(vm)
+	if vm.CanUpdate {
+		@adminUsersEditForm(vm)
+		@adminUsersEnableDisableForm(vm)
+		@adminUsersPasswordForm(vm)
+		@adminUsersRoleAssignForm(vm)
+		@adminUsersTOTPRevokeForm(vm)
+	} else {
+		<p id={ AdminUsersReadonlyID } class="cx-muted" role="status">{ i18n.T(ctx, "admin_users.readonly_notice") }</p>
+	}
+	if vm.CanDelete {
+		@adminUsersDeleteForm(vm)
+	}
+}
+
+templ adminUsersOverview(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-overview-title">
+		<h2 id="admin-users-overview-title">{ i18n.T(ctx, "admin_users.detail.overview") }</h2>
+		<dl class="cx-kv">
+			<dt>{ i18n.T(ctx, "admin_users.detail.field.id") }</dt>
+			<dd>{ vm.User.ID }</dd>
+			<dt>{ i18n.T(ctx, "form.email") }</dt>
+			<dd>{ vm.User.Email }</dd>
+			<dt>{ i18n.T(ctx, "form.display_name") }</dt>
+			<dd>{ vm.User.DisplayName }</dd>
+			<dt>{ i18n.T(ctx, "admin_users.column.status") }</dt>
+			<dd>
+				if vm.User.IsActive {
+					@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.status.active"), Tone: primitive.ToneSuccess})
+				} else {
+					@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.status.disabled"), Tone: primitive.ToneWarning})
+				}
+			</dd>
+			<dt>{ i18n.T(ctx, "admin_users.column.totp") }</dt>
+			<dd>
+				if vm.User.TOTPEnabled {
+					@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.enabled"), Tone: primitive.ToneInfo})
+				} else {
+					@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.disabled"), Tone: primitive.ToneNeutral})
+				}
+			</dd>
+			<dt>{ i18n.T(ctx, "admin_users.column.roles") }</dt>
+			<dd>{ adminUsersRolesText(adminUsersRoleNames(vm.User.Roles)) }</dd>
+			<dt>{ i18n.T(ctx, "admin_users.detail.field.created") }</dt>
+			<dd>
+				if vm.User.CreatedDatetime != "" {
+					<time datetime={ vm.User.CreatedDatetime }>{ vm.User.CreatedDisplay }</time>
+				} else {
+					{ i18n.T(ctx, "common.unknown") }
+				}
+			</dd>
+			<dt>{ i18n.T(ctx, "admin_users.detail.field.updated") }</dt>
+			<dd>
+				if vm.User.UpdatedDatetime != "" {
+					<time datetime={ vm.User.UpdatedDatetime }>{ vm.User.UpdatedDisplay }</time>
+				} else {
+					{ i18n.T(ctx, "common.unknown") }
+				}
+			</dd>
+			<dt>{ i18n.T(ctx, "admin_users.detail.field.last_login") }</dt>
+			<dd>
+				if vm.User.LastLoginDatetime != "" {
+					<time datetime={ vm.User.LastLoginDatetime }>{ vm.User.LastLoginDisplay }</time>
+				} else {
+					{ i18n.T(ctx, "common.unknown") }
+				}
+			</dd>
+			<dt>{ i18n.T(ctx, "admin_users.detail.field.password_changed") }</dt>
+			<dd>
+				if vm.User.PasswordChangedDatetime != "" {
+					<time datetime={ vm.User.PasswordChangedDatetime }>{ vm.User.PasswordChangedDisplay }</time>
+				} else {
+					{ i18n.T(ctx, "common.unknown") }
+				}
+			</dd>
+		</dl>
+		<h3>{ i18n.T(ctx, "admin_users.detail.teams") }</h3>
+		if len(vm.User.Teams) == 0 {
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.detail.teams_empty") }</p>
+		} else {
+			<div class="cx-table-wrap">
+				<table class="cx-table">
+					<caption class="cx-sr-only">{ i18n.T(ctx, "admin_users.detail.teams") }</caption>
+					<thead>
+						<tr>
+							<th scope="col">{ i18n.T(ctx, "admin_users.detail.field.team") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.detail.field.team_role") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.detail.field.source") }</th>
+							<th scope="col">{ i18n.T(ctx, "admin_users.detail.field.member_since") }</th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, team := range vm.User.Teams {
+							<tr id={ "admin-user-team-" + team.ID }>
+								<td>{ team.Name }</td>
+								<td>{ adminUsersRolesText(team.Roles) }</td>
+								<td>{ team.Source }</td>
+								<td>
+									if team.MemberSinceDisplay != "" {
+										{ team.MemberSinceDisplay }
+									} else {
+										{ i18n.T(ctx, "common.unknown") }
+									}
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+		}
+	</section>
+}
+
+func adminUsersRoleNames(roles []AdminUsersPlatformRoleView) []string {
+	out := make([]string, 0, len(roles))
+	for _, r := range roles {
+		out = append(out, r.Name)
+	}
+	return out
+}
+
+templ AdminUsersEditFormFragment(vm AdminUsersDetailView) {
+	<form
+		id={ AdminUsersEditFormID }
+		method="post"
+		action={ AdminUsersListPath + "/" + vm.User.ID + "/edit" }
+		class="cx-form"
+		hx-post={ AdminUsersListPath + "/" + vm.User.ID + "/edit" }
+		hx-target={ "#" + AdminUsersEditFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + AdminUsersEditFormID + "-errors" }
+		hx-status:409={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+		hx-status:412={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+		hx-status:428={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + AdminUsersEditFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.EditCSRF)
+		<input type="hidden" name="_etag" value={ vm.EditEcho.ETag }/>
+		@adminUsersFormErrors(AdminUsersEditFormID, vm.EditErrors, vm.Alert)
+		if vm.Conflict {
+			<div id={ AdminUsersConflictID + "-inline" } class="cx-panel" role="alert" aria-live="assertive" data-current-etag={ vm.CurrentETag }>
+				<p>{ i18n.T(ctx, "admin_users.conflict.body") }</p>
+				<a class="cx-btn cx-btn-secondary" href={ AdminUsersListPath + "/" + vm.User.ID }
+					hx-get={ AdminUsersListPath + "/" + vm.User.ID } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
+					{ i18n.T(ctx, "admin_users.conflict.refresh") }
+				</a>
+			</div>
+		}
+		<div class="cx-form-grid">
+			@primitive.InputField(primitive.InputProps{
+				ID: AdminUsersEditFormID + "-display_name", Name: "display_name",
+				Label: i18n.T(ctx, "form.display_name"), Type: "text", Value: vm.EditEcho.DisplayName,
+				Error: AdminUsersFieldError(vm.EditErrors, "display_name"),
+				Invalid: AdminUsersFieldError(vm.EditErrors, "display_name") != "",
+				Required: true, Autocomplete: "name",
+			})
+			@primitive.InputField(primitive.InputProps{
+				ID: AdminUsersEditFormID + "-email", Name: "email",
+				Label: i18n.T(ctx, "form.email"), Type: "email", Value: vm.EditEcho.Email,
+				Error: AdminUsersFieldError(vm.EditErrors, "email"),
+				Invalid: AdminUsersFieldError(vm.EditErrors, "email") != "",
+				Required: true, Autocomplete: "email",
+			})
+		</div>
+		<p class="cx-muted">{ i18n.T(ctx, "admin_users.edit.etag", i18n.Vars{"etag": vm.User.ETag}) }</p>
+		<div class="cx-gallery-row">
+			<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "common.save") }</button>
+		</div>
+		<div id={ AdminUsersEditFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ adminUsersEditForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-edit-title">
+		<h2 id="admin-users-edit-title">{ i18n.T(ctx, "admin_users.edit.title") }</h2>
+		@AdminUsersEditFormFragment(vm)
+	</section>
+}
+
+templ adminUsersEnableDisableForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-status-title">
+		<h2 id="admin-users-status-title">{ i18n.T(ctx, "admin_users.status.title") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "admin_users.status.help") }</p>
+		if vm.User.IsActive {
+			if vm.IsSelf {
+				<p class="cx-muted">{ i18n.T(ctx, "admin_users.self_action_notice") }</p>
+			} else {
+				<button type="button" class="cx-btn cx-btn-secondary" data-dialog-open="admin-users-disable-dialog">
+					{ i18n.T(ctx, "admin_users.action.disable") }
+				</button>
+				@adminUsersConfirmDialog(
+					"admin-users-disable-dialog",
+					i18n.T(ctx, "admin_users.disable.title"),
+					i18n.T(ctx, "admin_users.disable.description", i18n.Vars{"email": vm.User.Email}),
+					AdminUsersListPath + "/" + vm.User.ID + "/disable",
+					vm.EditCSRF,
+					i18n.T(ctx, "admin_users.disable.submit"),
+					i18n.T(ctx, "common.cancel"),
+					"detail",
+					true,
+				)
+			}
+		} else {
+			@AdminUsersActionFormFragment(
+				"admin-users-enable-form",
+				AdminUsersListPath + "/" + vm.User.ID + "/enable",
+				vm.EditCSRF,
+				i18n.T(ctx, "admin_users.action.enable"),
+				"",
+				"detail",
+				false,
+				nil,
+			)
+		}
+	</section>
+}
+
+templ AdminUsersPasswordFormFragment(vm AdminUsersDetailView) {
+	<form
+			id={ AdminUsersPasswordFormID }
+			method="post"
+			action={ AdminUsersListPath + "/" + vm.User.ID + "/reset-password" }
+			class="cx-form"
+			hx-post={ AdminUsersListPath + "/" + vm.User.ID + "/reset-password" }
+			hx-target={ "#" + AdminUsersPasswordFormID }
+			hx-swap="outerHTML"
+			hx-status:422={ "swap:outerHTML target:#" + AdminUsersPasswordFormID + "-errors" }
+			hx-disable="findAll button[type=submit], findAll input[type=submit]"
+			hx-sync="this:drop"
+			hx-indicator={ "#" + AdminUsersPasswordFormID + "-indicator" }
+		>
+			@primitive.HiddenCSRF(vm.EditCSRF)
+			@adminUsersFormErrors(AdminUsersPasswordFormID, vm.PasswordErrors, vm.PasswordAlert)
+			<div class="cx-form-grid">
+				@primitive.InputField(primitive.InputProps{
+					ID: AdminUsersPasswordFormID + "-new_password", Name: "new_password",
+					Label: i18n.T(ctx, "form.new_password"), Help: i18n.T(ctx, "form.password_help"),
+					Type: "password", Required: true, Autocomplete: "new-password",
+					Error: AdminUsersFieldError(vm.PasswordErrors, "new_password"),
+					Invalid: AdminUsersFieldError(vm.PasswordErrors, "new_password") != "",
+				})
+				@primitive.InputField(primitive.InputProps{
+					ID: AdminUsersPasswordFormID + "-new_password_confirm", Name: "new_password_confirm",
+					Label: i18n.T(ctx, "admin_users.field.new_password_confirm"),
+					Type: "password", Required: true, Autocomplete: "new-password",
+					Error: AdminUsersFieldError(vm.PasswordErrors, "new_password_confirm"),
+					Invalid: AdminUsersFieldError(vm.PasswordErrors, "new_password_confirm") != "",
+				})
+			</div>
+			<div class="cx-gallery-row">
+				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "admin_users.password.submit") }</button>
+			</div>
+			<div id={ AdminUsersPasswordFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+				@primitive.Spinner()
+				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+			</div>
+	</form>
+}
+
+templ adminUsersPasswordForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-password-title">
+		<h2 id="admin-users-password-title">{ i18n.T(ctx, "admin_users.password.title") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "admin_users.password.help") }</p>
+		@AdminUsersPasswordFormFragment(vm)
+	</section>
+}
+
+templ AdminUsersRoleAssignFormFragment(vm AdminUsersDetailView) {
+	<form
+			id={ AdminUsersRoleAssignFormID }
+			method="post"
+			action={ AdminUsersListPath + "/" + vm.User.ID + "/roles" }
+			class="cx-form"
+			hx-post={ AdminUsersListPath + "/" + vm.User.ID + "/roles" }
+			hx-target={ "#" + AdminUsersRoleAssignFormID }
+			hx-swap="outerHTML"
+			hx-status:422={ "swap:outerHTML target:#" + AdminUsersRoleAssignFormID + "-errors" }
+			hx-disable="findAll button[type=submit], findAll input[type=submit]"
+			hx-sync="this:drop"
+			hx-indicator={ "#" + AdminUsersRoleAssignFormID + "-indicator" }
+		>
+			@primitive.HiddenCSRF(vm.EditCSRF)
+			@adminUsersFormErrors(AdminUsersRoleAssignFormID, vm.RoleAssignErrors, vm.RoleAssignAlert)
+			@primitive.SelectField(primitive.SelectProps{
+				ID: AdminUsersRoleAssignFormID + "-role_id", Name: "role_id",
+				Label: i18n.T(ctx, "admin_users.field.role_id"),
+				Options: adminUsersAssignableRoleOptions(i18n.LocaleFromContext(ctx), vm.RoleOptions, vm.User.Roles),
+				Error: AdminUsersFieldError(vm.RoleAssignErrors, "role_id"),
+				Required: true,
+			})
+			<div class="cx-gallery-row">
+				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "admin_users.roles.assign") }</button>
+			</div>
+		<div id={ AdminUsersRoleAssignFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ adminUsersRoleAssignForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-roles-title">
+		<h2 id="admin-users-roles-title">{ i18n.T(ctx, "admin_users.roles.title") }</h2>
+		if len(vm.User.Roles) > 0 {
+			<ul>
+				for _, role := range vm.User.Roles {
+					<li id={ "admin-user-role-" + role.ID }>
+						<span>{ role.Name }</span>
+						<form method="post" action={ primitive.SafePath(role.RevokeAction) } class="cx-inline-form"
+							hx-post={ primitive.SafePath(role.RevokeAction) } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
+							@primitive.HiddenCSRF(vm.EditCSRF)
+							<button type="submit" class="cx-btn cx-btn-secondary cx-btn-sm">
+								{ i18n.T(ctx, "admin_users.roles.revoke") }
+							</button>
+						</form>
+					</li>
+				}
+			</ul>
+		} else {
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.roles.empty") }</p>
+		}
+		@AdminUsersRoleAssignFormFragment(vm)
+	</section>
+}
+
+func adminUsersAssignableRoleOptions(locale string, options []AdminUsersRoleOption, assigned []AdminUsersPlatformRoleView) []primitive.SelectOption {
+	out := make([]primitive.SelectOption, 0, len(options))
+	assignedIDs := make(map[string]bool, len(assigned))
+	for _, r := range assigned {
+		assignedIDs[r.ID] = true
+	}
+	for _, opt := range options {
+		out = append(out, primitive.SelectOption{
+			Value: opt.ID, Label: adminUsersRoleOptionLabel(opt), Disabled: assignedIDs[opt.ID],
+		})
+	}
+	if len(out) == 0 {
+		out = append(out, primitive.SelectOption{Value: "", Label: i18n.TFor(locale, "admin_users.roles.none_available"), Disabled: true})
+	}
+	return out
+}
+
+func adminUsersRoleOptionLabel(opt AdminUsersRoleOption) string {
+	if opt.Description != "" {
+		return opt.Name + " (" + opt.Description + ")"
+	}
+	return opt.Name
+}
+
+templ adminUsersTOTPRevokeForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-totp-title">
+		<h2 id="admin-users-totp-title">{ i18n.T(ctx, "admin_users.totp.title") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "admin_users.totp.help") }</p>
+		if vm.User.TOTPEnabled {
+			<p>@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.enabled"), Tone: primitive.ToneInfo})</p>
+			<button type="button" class="cx-btn cx-btn-secondary" data-dialog-open="admin-users-totp-dialog">
+				{ i18n.T(ctx, "admin_users.totp.revoke") }
+			</button>
+			@adminUsersConfirmDialog(
+				"admin-users-totp-dialog",
+				i18n.T(ctx, "admin_users.totp.revoke_title"),
+				i18n.T(ctx, "admin_users.totp.revoke_description", i18n.Vars{"email": vm.User.Email}),
+				AdminUsersListPath + "/" + vm.User.ID + "/totp/revoke",
+				vm.EditCSRF,
+				i18n.T(ctx, "admin_users.totp.revoke_submit"),
+				i18n.T(ctx, "common.cancel"),
+				"detail",
+				true,
+			)
+		} else {
+			<p>@primitive.Badge(primitive.BadgeProps{Label: i18n.T(ctx, "admin_users.totp.disabled"), Tone: primitive.ToneNeutral})</p>
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.totp.not_enabled") }</p>
+		}
+	</section>
+}
+
+templ adminUsersDeleteForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-delete-title">
+		<h2 id="admin-users-delete-title">{ i18n.T(ctx, "admin_users.delete.title") }</h2>
+		if vm.IsSelf {
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.self_action_notice") }</p>
+		} else {
+			<button type="button" class="cx-btn cx-btn-danger" data-dialog-open="admin-users-delete-dialog">
+				{ i18n.T(ctx, "common.delete") }
+			</button>
+			@adminUsersConfirmDialog(
+				"admin-users-delete-dialog",
+				i18n.T(ctx, "admin_users.delete.title"),
+				i18n.T(ctx, "admin_users.delete.description", i18n.Vars{"email": vm.User.Email}),
+				AdminUsersListPath + "/" + vm.User.ID + "/delete",
+				vm.EditCSRF,
+				i18n.T(ctx, "admin_users.delete.submit"),
+				i18n.T(ctx, "common.cancel"),
+				"detail",
+				true,
+			)
+		}
+	</section>
+}

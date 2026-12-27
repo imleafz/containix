@@ -43,7 +43,7 @@ func RegisterRoutes(reg *httpx.Registry, d Deps) error {
 			return err
 		}
 	}
-	return nil
+	return registerAdminUserRoutes(reg, d)
 }
 
 func loginGetHandler(d Deps) http.HandlerFunc {
