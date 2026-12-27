@@ -169,11 +169,11 @@ func TestAccessSurfaceAuthScopeValidationAndFiltering(t *testing.T) {
 	pageDisabledModule := pageHelm
 	pageDisabledModule.ID, pageDisabledModule.Path, pageDisabledModule.Module = "page.environment.k8s", "/environments/k8s", "modules.kubernetes"
 	apiHighPerm := httpx.RouteMeta{
-		ID: "api.settings.update", OperationID: "updateSettings", Method: http.MethodPatch, Path: "/api/v1/settings",
+		ID: "api.legacy.settings", OperationID: "updateLegacySettings", Method: http.MethodPatch, Path: "/api/v1/legacy-settings",
 		Surface: httpx.MetaSurfaceAPI, Auth: httpx.MetaAuthSessionOrAPIKey, Module: "",
 		Permission: "settings:update", Scope: httpx.MetaScopePlatform,
 		CSRF: httpx.MetaCSRFRequired, Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial},
-		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyVersionRequired, Idempotency: httpx.MetaIdempotencyNone,
+		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
 	}
 	pageSessionOnly := httpx.RouteMeta{
 		ID: "page.session.only", Method: http.MethodGet, Path: "/session-only",
@@ -334,7 +334,7 @@ func TestAccessSurfaceAuthScopeValidationAndFiltering(t *testing.T) {
 			t.Errorf("allowed missing %q: %s", want, allowed)
 		}
 	}
-	for _, unwanted := range []string{"page.environment.k8s", "api.settings.update", "machine.agent.status", "internal.forward.status", "probe.", "metrics", "pprof"} {
+	for _, unwanted := range []string{"page.environment.k8s", "api.legacy.settings", "machine.agent.status", "internal.forward.status", "probe.", "metrics", "pprof"} {
 		if strings.Contains(allowed, unwanted) {
 			t.Errorf("allowed must exclude %q: %s", unwanted, allowed)
 		}
@@ -450,7 +450,7 @@ func TestAccessSurfaceAuthScopeValidationAndFiltering(t *testing.T) {
 	if strings.Join(data.Permissions, ",") != "container:list" {
 		t.Fatalf("team permissions = %v", data.Permissions)
 	}
-	for _, unwanted := range []string{"api.access_surface.get", "api.settings.update", "page.environment.helm"} {
+	for _, unwanted := range []string{"api.access_surface.get", "api.legacy.settings", "page.environment.helm"} {
 		if strings.Contains(strings.Join(data.Allowed, ","), unwanted) {
 			t.Errorf("team scope must exclude %q: %v", unwanted, data.Allowed)
 		}
@@ -487,7 +487,7 @@ func TestAccessSurfaceAuthScopeValidationAndFiltering(t *testing.T) {
 	if data.Scope != "environment" || data.EnvID == nil || *data.EnvID != testUUIDv7 || data.TeamID != nil {
 		t.Fatalf("env scope data = %+v", data)
 	}
-	if strings.Join(data.Allowed, ",") != "api.auth.login,api.auth.logout,api.auth.logout_all,api.auth.me,api.auth.register,api.version.get,fragment.environment.panel,page.environment.helm,page.home,page.session.only" {
+	if strings.Join(data.Allowed, ",") != "api.auth.login,api.auth.logout,api.auth.logout_all,api.auth.me,api.auth.register,api.settings.public.get,api.version.get,fragment.environment.panel,page.environment.helm,page.home,page.session.only" {
 		t.Fatalf("env scope allowed = %v", data.Allowed)
 	}
 	otherID := "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a11"

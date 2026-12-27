@@ -13,6 +13,7 @@ import (
 	"github.com/imleafz/containix/internal/ha"
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/worker"
 )
@@ -24,6 +25,7 @@ type App struct {
 	srv         *server.Server
 	cryptoSuite *crypto.Suite
 	identity    *identity.Service
+	settings    *settings.Service
 	runtime     *runtimeState
 	ownsStore   bool
 	closeOnce   sync.Once
@@ -58,11 +60,23 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	if err != nil {
 		return nil, err
 	}
-	identitySvc, err := identity.New(st, cryptoSuite)
+	// #66 合入 internal/audit 后在此注入 settings.WithAuditRecorder(...)（同事务
+	// settings.update 强制审计），并保持 WithSettingsService/默认 ModuleGate 接线。
+	settingsSvc, err := settings.NewService(st)
 	if err != nil {
 		return nil, err
 	}
-	srvOpts := append([]server.Option{server.WithDB(st), server.WithIdentity(identitySvc)}, opts...)
+	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
+	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）。
+	identitySvc, err := identity.New(st, cryptoSuite, identity.WithSecuritySettingsProvider(settingsSvc))
+	if err != nil {
+		return nil, err
+	}
+	srvOpts := append([]server.Option{
+		server.WithDB(st),
+		server.WithIdentity(identitySvc),
+		server.WithSettingsService(settingsSvc),
+	}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
 	if err != nil {
 		return nil, err
@@ -72,9 +86,18 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		return nil, err
 	}
 	return &App{
-		cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite, identity: identitySvc,
+		cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite,
+		identity: identitySvc, settings: settingsSvc,
 		runtime: rt, ownsStore: true,
 	}, nil
+}
+
+// Settings 返回组合根构造的系统设置 service（未注入 Store 时为 nil）。
+func (a *App) Settings() *settings.Service {
+	if a == nil {
+		return nil
+	}
+	return a.settings
 }
 
 // CryptoSuite 返回组合根构造的密码门面（已含 provider 与只读密钥环）。

@@ -17,6 +17,8 @@ import (
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/settings"
+	"github.com/imleafz/containix/internal/testutil/testdb"
 	"github.com/imleafz/containix/internal/version"
 )
 
@@ -41,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 15 {
-		t.Fatalf("registered routes = %d, want 15: %+v", len(metas), metas)
+	if len(metas) != 18 {
+		t.Fatalf("registered routes = %d, want 18: %+v", len(metas), metas)
 	}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}
@@ -116,6 +118,43 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		surfaceMeta.Elevation != httpx.MetaElevationNone || surfaceMeta.RateLimit != httpx.MetaRateLimitAPIDefault ||
 		len(surfaceMeta.Audit) != 1 || surfaceMeta.Audit[0] != httpx.AuditTokenDenial || !surfaceMeta.InOpenAPI() {
 		t.Errorf("access surface meta drifted: %+v", surfaceMeta)
+	}
+	settingsGet, ok := byID[api.RouteIDSettingsGet]
+	if !ok {
+		t.Fatal("api.settings.get missing")
+	}
+	if settingsGet.OperationID != api.OperationSettingsGet || settingsGet.Method != "GET" || settingsGet.Path != "/api/v1/settings" ||
+		settingsGet.Surface != httpx.MetaSurfaceAPI || settingsGet.Auth != httpx.MetaAuthSessionOrAPIKey ||
+		settingsGet.Module != "" || settingsGet.Permission != "settings:read" || settingsGet.Scope != httpx.MetaScopePlatform ||
+		settingsGet.CSRF != httpx.MetaCSRFNone || settingsGet.Elevation != httpx.MetaElevationNone ||
+		settingsGet.RateLimit != httpx.MetaRateLimitAPIDefault || settingsGet.Concurrency != httpx.MetaConcurrencyNone ||
+		len(settingsGet.Audit) != 1 || settingsGet.Audit[0] != httpx.AuditTokenDenial || !settingsGet.InOpenAPI() {
+		t.Errorf("settings get meta drifted: %+v", settingsGet)
+	}
+	settingsUpdate, ok := byID[api.RouteIDSettingsUpdate]
+	if !ok {
+		t.Fatal("api.settings.update missing")
+	}
+	if settingsUpdate.OperationID != api.OperationSettingsUpdate || settingsUpdate.Method != "PATCH" || settingsUpdate.Path != "/api/v1/settings" ||
+		settingsUpdate.Surface != httpx.MetaSurfaceAPI || settingsUpdate.Auth != httpx.MetaAuthSessionOrAPIKey ||
+		settingsUpdate.Module != "" || settingsUpdate.Permission != "settings:update" || settingsUpdate.Scope != httpx.MetaScopePlatform ||
+		settingsUpdate.CSRF != httpx.MetaCSRFRequired || settingsUpdate.Elevation != httpx.MetaElevationNone ||
+		settingsUpdate.RateLimit != httpx.MetaRateLimitAPIDefault || settingsUpdate.Concurrency != httpx.MetaConcurrencyVersionRequired ||
+		len(settingsUpdate.Audit) != 2 || settingsUpdate.Audit[0] != httpx.AuditTokenSuccess || settingsUpdate.Audit[1] != httpx.AuditTokenDenial ||
+		!settingsUpdate.InOpenAPI() {
+		t.Errorf("settings update meta drifted: %+v", settingsUpdate)
+	}
+	settingsPublic, ok := byID[api.RouteIDSettingsPublicGet]
+	if !ok {
+		t.Fatal("api.settings.public.get missing")
+	}
+	if settingsPublic.OperationID != api.OperationSettingsPublicGet || settingsPublic.Method != "GET" || settingsPublic.Path != "/api/v1/settings/public" ||
+		settingsPublic.Surface != httpx.MetaSurfaceAPI || settingsPublic.Auth != httpx.MetaAuthPublic ||
+		settingsPublic.Module != "" || settingsPublic.Permission != "" || settingsPublic.Scope != httpx.MetaScopeNone ||
+		settingsPublic.CSRF != httpx.MetaCSRFNone || settingsPublic.Elevation != httpx.MetaElevationNone ||
+		settingsPublic.RateLimit != httpx.MetaRateLimitAPIDefault || settingsPublic.Concurrency != httpx.MetaConcurrencyNone ||
+		len(settingsPublic.Audit) != 1 || settingsPublic.Audit[0] != httpx.AuditTokenNone || !settingsPublic.InOpenAPI() {
+		t.Errorf("settings public meta drifted: %+v", settingsPublic)
 	}
 	homeMeta, ok := byID["page.home"]
 	if !ok {
@@ -270,6 +309,12 @@ func decodeServerEnvelope(t *testing.T, rec *httptest.ResponseRecorder) core.Env
 		t.Fatalf("decode envelope: %v body=%q", err, rec.Body.String())
 	}
 	return env
+}
+
+type moduleGateFunc func(ctx context.Context, module string) (bool, error)
+
+func (f moduleGateFunc) Enabled(ctx context.Context, module string) (bool, error) {
+	return f(ctx, module)
 }
 
 type testAuthFunc func(ctx context.Context, r *http.Request, meta httpx.RouteMeta, mode httpx.AuthMethod) (httpx.Principal, error)
@@ -450,5 +495,91 @@ func TestProbeBearerSchemeCaseInsensitiveAndSpacing(t *testing.T) {
 				t.Fatalf("%s with Authorization %q = %d, want 401", path, header, rec.Code)
 			}
 		}
+	}
+}
+
+func TestServerSettingsCompositionRootInjectionAndDefaultModuleGate(t *testing.T) {
+	st := testdb.SQLite(t).Open(t)
+	svc, err := settings.NewService(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := serverTestConfig(config.RoleAll)
+	cfg.PublicOrigin = "https://app.example.com"
+	authCalls := 0
+	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		server.WithSettingsService(svc),
+		server.WithGateServices(httpx.GateServices{
+			Authenticator: testAuthFunc(func(ctx context.Context, r *http.Request, meta httpx.RouteMeta, mode httpx.AuthMethod) (httpx.Principal, error) {
+				authCalls++
+				if mode == httpx.AuthMethodAPIKey && r.Header.Get("Authorization") == "Bearer cnx_test" {
+					return httpx.Principal{Method: httpx.AuthMethodAPIKey, ActorType: "api_key", ActorID: "k1", PrincipalID: "k1"}, nil
+				}
+				return httpx.Principal{}, httpx.ErrUnauthenticated
+			}),
+			Authorizer: testAuthorizer{},
+		}),
+		server.WithAssets(testUIAssets()),
+		server.WithRouteSetup(func(reg *httpx.Registry) error {
+			meta := httpx.RouteMeta{
+				ID: "api.gated.demo", OperationID: "getGatedDemo", Method: http.MethodGet, Path: "/api/v1/gated-demo",
+				Surface: httpx.MetaSurfaceAPI, Auth: httpx.MetaAuthAPIKey, Module: "modules.notifications",
+				Permission: "", Scope: httpx.MetaScopeNone, CSRF: httpx.MetaCSRFNone, Elevation: httpx.MetaElevationNone,
+				Audit: []string{httpx.AuditTokenNone}, RateLimit: httpx.MetaRateLimitAPIDefault,
+				Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
+			}
+			return reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := do(h, http.MethodGet, "/api/v1/settings", map[string]string{"Authorization": "Bearer cnx_test"})
+	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != `"1"` {
+		t.Fatalf("settings with composition root injection = %d ETag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
+	}
+	if authCalls != 1 {
+		t.Fatalf("settings GET authCalls = %d", authCalls)
+	}
+	authCalls = 0
+	rec = do(h, http.MethodGet, "/api/v1/gated-demo", map[string]string{"Authorization": "Bearer cnx_test"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("default module gate route = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if authCalls != 0 {
+		t.Fatalf("default module gate ran after authentication: authCalls=%d", authCalls)
+	}
+	// 显式注入的 ModuleGate 优先于默认 settings gate（不覆盖调用方配置）。
+	overrideCalls := 0
+	hOverride, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		server.WithSettingsService(svc),
+		server.WithGateServices(httpx.GateServices{
+			Authenticator: testAuthFunc(func(context.Context, *http.Request, httpx.RouteMeta, httpx.AuthMethod) (httpx.Principal, error) {
+				return httpx.Principal{Method: httpx.AuthMethodAPIKey, ActorType: "api_key", ActorID: "k1", PrincipalID: "k1"}, nil
+			}),
+			Authorizer: testAuthorizer{},
+			ModuleGate: moduleGateFunc(func(context.Context, string) (bool, error) {
+				overrideCalls++
+				return true, nil
+			}),
+		}),
+		server.WithAssets(testUIAssets()),
+		server.WithRouteSetup(func(reg *httpx.Registry) error {
+			meta := httpx.RouteMeta{
+				ID: "api.gated.demo", OperationID: "getGatedDemo", Method: http.MethodGet, Path: "/api/v1/gated-demo",
+				Surface: httpx.MetaSurfaceAPI, Auth: httpx.MetaAuthAPIKey, Module: "modules.notifications",
+				Permission: "", Scope: httpx.MetaScopeNone, CSRF: httpx.MetaCSRFNone, Elevation: httpx.MetaElevationNone,
+				Audit: []string{httpx.AuditTokenNone}, RateLimit: httpx.MetaRateLimitAPIDefault,
+				Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
+			}
+			return reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = do(hOverride, http.MethodGet, "/api/v1/gated-demo", map[string]string{"Authorization": "Bearer cnx_test"})
+	if rec.Code != http.StatusOK || overrideCalls != 1 {
+		t.Fatalf("explicit module gate override = %d calls=%d body=%s", rec.Code, overrideCalls, rec.Body.String())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/imleafz/containix/internal/accesssurface"
 	"github.com/imleafz/containix/internal/contract"
 	"github.com/imleafz/containix/internal/identity"
+	"github.com/imleafz/containix/internal/settings"
 )
 
 // versionDataDTO 与 /api/v1/version 响应 data 对齐（reflect 绑定校验）。
@@ -294,6 +295,209 @@ func init() {
 		Pagination: contract.PaginationNone,
 		Batch:      contract.BatchNone,
 	})
+
+	// ---- 系统设置（#68）DTO 与契约描述符 ----
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsAgent",
+		GoType:      reflect.TypeOf(settings.Agent{}),
+		Description: "保留的 Agent 设置对象；当前 slice 无子字段，未知响应字段由客户端忽略。",
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsTheme",
+		GoType:      reflect.TypeOf(settings.Theme{}),
+		Description: "白标主题设置；亮/暗主色必须成对（同时为空或同时为 6 位十六进制色），radius 0..32。",
+		Fields: []contract.DTOField{
+			{Name: "primary_light", Type: "string", Constraint: contract.Constraint{
+				Required: true, Pattern: `^(#[0-9a-fA-F]{6})?$`,
+			}},
+			{Name: "primary_dark", Type: "string", Constraint: contract.Constraint{
+				Required: true, Pattern: `^(#[0-9a-fA-F]{6})?$`,
+			}},
+			{Name: "radius", Type: "integer", Constraint: contract.Constraint{
+				Required: true, Minimum: float64Ptr(0), Maximum: float64Ptr(32),
+			}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsLogin",
+		GoType:      reflect.TypeOf(settings.Login{}),
+		Description: "登录页定制设置；background_path 为内部相对对象键，公开读取不返回。",
+		Fields: []contract.DTOField{
+			{Name: "title", Type: "string", Constraint: contract.Constraint{Required: true, MaxLength: intPtr(200)}},
+			{Name: "subtitle", Type: "string", Constraint: contract.Constraint{Required: true, MaxLength: intPtr(400)}},
+			{Name: "footer", Type: "string", Constraint: contract.Constraint{Required: true, MaxLength: intPtr(400)}},
+			{Name: "background_path", Type: "string", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsPublicLogin",
+		GoType:      reflect.TypeOf(settings.PublicLogin{}),
+		Description: "公开设置中的登录文案子集（不含 background_path）。",
+		Fields: []contract.DTOField{
+			{Name: "title", Type: "string", Constraint: contract.Constraint{Required: true, MaxLength: intPtr(200)}},
+			{Name: "subtitle", Type: "string", Constraint: contract.Constraint{Required: true, MaxLength: intPtr(400)}},
+			{Name: "footer", Type: "string", Constraint: contract.Constraint{Required: true, MaxLength: intPtr(400)}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsSecurity",
+		GoType:      reflect.TypeOf(settings.Security{}),
+		Description: "安全开关；registration_enabled 与顶层注册开关保持同步。",
+		Fields: []contract.DTOField{
+			{Name: "registration_enabled", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "single_session", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "otp_enabled", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsModules",
+		GoType:      reflect.TypeOf(settings.Modules{}),
+		Description: "唯一运营门控开关；所有模块默认关闭（fail-closed）。",
+		Fields: []contract.DTOField{
+			{Name: "docker_standalone", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "docker_swarm", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "kubernetes", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "helm", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "node_files", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "node_files_write", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "image_scan", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "notifications", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsData",
+		GoType:      reflect.TypeOf(settings.View{}),
+		Description: "完整系统设置（文档字段扁平化 + version/updated_by/updated_at + 派生 logo_url）。",
+		Fields: []contract.DTOField{
+			{Name: "version", Type: "integer", Constraint: contract.Constraint{Required: true, Minimum: float64Ptr(1)}},
+			{Name: "system_name", Type: "string", Constraint: contract.Constraint{
+				Required: true, MinLength: intPtr(1), MaxLength: intPtr(settings.MaxSystemNameRunes),
+			}},
+			{Name: "logo_url", Type: "string", Constraint: contract.Constraint{Required: true}},
+			{Name: "logo_path", Type: "string", Constraint: contract.Constraint{Required: true}},
+			{Name: "default_locale", Type: "string", Constraint: contract.Constraint{Required: true, Enum: []string{"en", "zh-CN"}}},
+			{Name: "registration_enabled", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "theme", Ref: "SettingsTheme", Constraint: contract.Constraint{Required: true}},
+			{Name: "login", Ref: "SettingsLogin", Constraint: contract.Constraint{Required: true}},
+			{Name: "security", Ref: "SettingsSecurity", Constraint: contract.Constraint{Required: true}},
+			{Name: "agent", Ref: "SettingsAgent", Constraint: contract.Constraint{Required: true}},
+			{Name: "modules", Ref: "SettingsModules", Constraint: contract.Constraint{Required: true}},
+			{Name: "updated_by", Type: "string", Constraint: contract.Constraint{Required: true, Nullable: true}},
+			{Name: "updated_at", Type: "string", Constraint: contract.Constraint{
+				Required: true, Nullable: true, Pattern: contract.RFC3339MillisPattern,
+			}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "SettingsPublicData",
+		GoType:      reflect.TypeOf(settings.Public{}),
+		Description: "公开设置固定 6 字段白名单：system_name/logo_url/default_locale/registration_enabled/theme/login（不泄露内部字段与路径）。",
+		Fields: []contract.DTOField{
+			{Name: "system_name", Type: "string", Constraint: contract.Constraint{
+				Required: true, MinLength: intPtr(1), MaxLength: intPtr(settings.MaxSystemNameRunes),
+			}},
+			{Name: "logo_url", Type: "string", Constraint: contract.Constraint{Required: true}},
+			{Name: "default_locale", Type: "string", Constraint: contract.Constraint{Required: true, Enum: []string{"en", "zh-CN"}}},
+			{Name: "registration_enabled", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "theme", Ref: "SettingsTheme", Constraint: contract.Constraint{Required: true}},
+			{Name: "login", Ref: "SettingsPublicLogin", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:               "SettingsPatch",
+		Description:        "PATCH /api/v1/settings 部分更新请求体（仅可写字段；未知/只读字段拒绝）。",
+		DisallowAdditional: true,
+		Fields: []contract.DTOField{
+			{Name: "system_name", Type: "string", Constraint: contract.Constraint{MinLength: intPtr(1), MaxLength: intPtr(settings.MaxSystemNameRunes)}},
+			{Name: "default_locale", Type: "string", Constraint: contract.Constraint{Enum: []string{"en", "zh-CN"}}},
+			{Name: "registration_enabled", Type: "boolean"},
+			{Name: "theme", Type: "object", DisallowAdditional: true, Fields: []contract.DTOField{
+				{Name: "primary_light", Type: "string", Constraint: contract.Constraint{Pattern: `^(#[0-9a-fA-F]{6})?$`}},
+				{Name: "primary_dark", Type: "string", Constraint: contract.Constraint{Pattern: `^(#[0-9a-fA-F]{6})?$`}},
+				{Name: "radius", Type: "integer", Constraint: contract.Constraint{Minimum: float64Ptr(0), Maximum: float64Ptr(32)}},
+			}},
+			{Name: "login", Type: "object", DisallowAdditional: true, Fields: []contract.DTOField{
+				{Name: "title", Type: "string", Constraint: contract.Constraint{MaxLength: intPtr(200)}},
+				{Name: "subtitle", Type: "string", Constraint: contract.Constraint{MaxLength: intPtr(400)}},
+				{Name: "footer", Type: "string", Constraint: contract.Constraint{MaxLength: intPtr(400)}},
+			}},
+			{Name: "security", Type: "object", DisallowAdditional: true, Fields: []contract.DTOField{
+				{Name: "registration_enabled", Type: "boolean"},
+				{Name: "single_session", Type: "boolean"},
+				{Name: "otp_enabled", Type: "boolean"},
+			}},
+			{Name: "agent", Type: "object", DisallowAdditional: true},
+			{Name: "modules", Type: "object", DisallowAdditional: true, Fields: []contract.DTOField{
+				{Name: "docker_standalone", Type: "boolean"},
+				{Name: "docker_swarm", Type: "boolean"},
+				{Name: "kubernetes", Type: "boolean"},
+				{Name: "helm", Type: "boolean"},
+				{Name: "node_files", Type: "boolean"},
+				{Name: "node_files_write", Type: "boolean"},
+				{Name: "image_scan", Type: "boolean"},
+				{Name: "notifications", Type: "boolean"},
+			}},
+		},
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/settings",
+		Summary:     "获取系统设置",
+		Description: "返回完整系统设置文档、version 与强 ETag；需要 settings:read。PATCH 使用 If-Match（ETag）做乐观并发条件写。",
+		Tags:        []string{"settings"},
+		Success: contract.ResponseSpec{
+			Description: "OK",
+			Headers: map[string]any{
+				"ETag": map[string]any{"$ref": "#/components/headers/ETag"},
+			},
+			Content: contract.EnvelopeContent("SettingsData"),
+		},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPatch,
+		Path:        "/api/v1/settings",
+		Summary:     "更新系统设置",
+		Description: "需要 settings:update；必须携带匹配当前 version 的强 ETag If-Match（缺失 428，非法/弱/*/多值 412，版本不匹配或条件写冲突 409 VERSION_CONFLICT + data.current_version）。成功递增 version 并写 settings.update 强制审计。",
+		Tags:        []string{"settings"},
+		Parameters: []contract.Parameter{
+			{
+				Name: "If-Match", In: "header", Required: true,
+				Description: "当前 system_settings.version 的强 ETag（如 \"1\"）；version_required 语义。",
+				Schema:      contract.Schema{"type": "string"},
+			},
+		},
+		RequestBody: &contract.RequestBodySpec{
+			Required: true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("SettingsPatch")},
+			},
+		},
+		Success: contract.ResponseSpec{
+			Description: "OK",
+			Headers: map[string]any{
+				"ETag": map[string]any{"$ref": "#/components/headers/ETag"},
+			},
+			Content: contract.EnvelopeContent("SettingsData"),
+		},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/settings/public",
+		Summary:     "获取公开设置",
+		Description: "匿名读取；仅返回固定 6 字段白名单（system_name/logo_url/default_locale/registration_enabled/theme/login），绝不泄露 modules/security/agent/updated_by/logo_path/login.background_path；读取失败 fail-closed。",
+		Tags:        []string{"settings"},
+		Success: contract.ResponseSpec{
+			Content: contract.EnvelopeContent("SettingsPublicData"),
+		},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
 }
 
 func intPtr(v int) *int { return &v }
+
+func float64Ptr(v float64) *float64 { return &v }

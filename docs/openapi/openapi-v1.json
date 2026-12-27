@@ -643,6 +643,359 @@
         "x-containix-max-body-bytes": 65536
       }
     },
+    "/api/v1/settings": {
+      "get": {
+        "operationId": "getSettings",
+        "summary": "获取系统设置",
+        "description": "返回完整系统设置文档、version 与强 ETag；需要 settings:read。PATCH 使用 If-Match（ETag）做乐观并发条件写。",
+        "tags": [
+          "settings"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SettingsData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.settings.get",
+        "x-containix-operation-id": "getSettings",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "settings:read",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      },
+      "patch": {
+        "operationId": "updateSettings",
+        "summary": "更新系统设置",
+        "description": "需要 settings:update；必须携带匹配当前 version 的强 ETag If-Match（缺失 428，非法/弱/*/多值 412，版本不匹配或条件写冲突 409 VERSION_CONFLICT + data.current_version）。成功递增 version 并写 settings.update 强制审计。",
+        "tags": [
+          "settings"
+        ],
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "当前 system_settings.version 的强 ETag（如 \"1\"）；version_required 语义。",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SettingsData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.settings.update",
+        "x-containix-operation-id": "updateSettings",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "settings:update",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "version_required",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/settings/public": {
+      "get": {
+        "operationId": "getPublicSettings",
+        "summary": "获取公开设置",
+        "description": "匿名读取；仅返回固定 6 字段白名单（system_name/logo_url/default_locale/registration_enabled/theme/login），绝不泄露 modules/security/agent/updated_by/logo_path/login.background_path；读取失败 fail-closed。",
+        "tags": [
+          "settings"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SettingsPublicData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [],
+        "x-containix-route-id": "api.settings.public.get",
+        "x-containix-operation-id": "getPublicSettings",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "none",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "none"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
     "/api/v1/version": {
       "get": {
         "operationId": "getVersion",
@@ -1289,6 +1642,374 @@
           "schemas",
           "startIndex",
           "totalResults"
+        ],
+        "type": "object"
+      },
+      "SettingsAgent": {
+        "additionalProperties": true,
+        "description": "保留的 Agent 设置对象；当前 slice 无子字段，未知响应字段由客户端忽略。",
+        "properties": {},
+        "type": "object"
+      },
+      "SettingsData": {
+        "additionalProperties": true,
+        "description": "完整系统设置（文档字段扁平化 + version/updated_by/updated_at + 派生 logo_url）。",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/SettingsAgent"
+          },
+          "default_locale": {
+            "enum": [
+              "en",
+              "zh-CN"
+            ],
+            "type": "string"
+          },
+          "login": {
+            "$ref": "#/components/schemas/SettingsLogin"
+          },
+          "logo_path": {
+            "type": "string"
+          },
+          "logo_url": {
+            "type": "string"
+          },
+          "modules": {
+            "$ref": "#/components/schemas/SettingsModules"
+          },
+          "registration_enabled": {
+            "type": "boolean"
+          },
+          "security": {
+            "$ref": "#/components/schemas/SettingsSecurity"
+          },
+          "system_name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "theme": {
+            "$ref": "#/components/schemas/SettingsTheme"
+          },
+          "updated_at": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent",
+          "default_locale",
+          "login",
+          "logo_path",
+          "logo_url",
+          "modules",
+          "registration_enabled",
+          "security",
+          "system_name",
+          "theme",
+          "updated_at",
+          "updated_by",
+          "version"
+        ],
+        "type": "object"
+      },
+      "SettingsLogin": {
+        "additionalProperties": true,
+        "description": "登录页定制设置；background_path 为内部相对对象键，公开读取不返回。",
+        "properties": {
+          "background_path": {
+            "type": "string"
+          },
+          "footer": {
+            "maxLength": 400,
+            "type": "string"
+          },
+          "subtitle": {
+            "maxLength": 400,
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        "required": [
+          "background_path",
+          "footer",
+          "subtitle",
+          "title"
+        ],
+        "type": "object"
+      },
+      "SettingsModules": {
+        "additionalProperties": true,
+        "description": "唯一运营门控开关；所有模块默认关闭（fail-closed）。",
+        "properties": {
+          "docker_standalone": {
+            "type": "boolean"
+          },
+          "docker_swarm": {
+            "type": "boolean"
+          },
+          "helm": {
+            "type": "boolean"
+          },
+          "image_scan": {
+            "type": "boolean"
+          },
+          "kubernetes": {
+            "type": "boolean"
+          },
+          "node_files": {
+            "type": "boolean"
+          },
+          "node_files_write": {
+            "type": "boolean"
+          },
+          "notifications": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "docker_standalone",
+          "docker_swarm",
+          "helm",
+          "image_scan",
+          "kubernetes",
+          "node_files",
+          "node_files_write",
+          "notifications"
+        ],
+        "type": "object"
+      },
+      "SettingsPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /api/v1/settings 部分更新请求体（仅可写字段；未知/只读字段拒绝）。",
+        "properties": {
+          "agent": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "default_locale": {
+            "enum": [
+              "en",
+              "zh-CN"
+            ],
+            "type": "string"
+          },
+          "login": {
+            "additionalProperties": false,
+            "properties": {
+              "footer": {
+                "maxLength": 400,
+                "type": "string"
+              },
+              "subtitle": {
+                "maxLength": 400,
+                "type": "string"
+              },
+              "title": {
+                "maxLength": 200,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "modules": {
+            "additionalProperties": false,
+            "properties": {
+              "docker_standalone": {
+                "type": "boolean"
+              },
+              "docker_swarm": {
+                "type": "boolean"
+              },
+              "helm": {
+                "type": "boolean"
+              },
+              "image_scan": {
+                "type": "boolean"
+              },
+              "kubernetes": {
+                "type": "boolean"
+              },
+              "node_files": {
+                "type": "boolean"
+              },
+              "node_files_write": {
+                "type": "boolean"
+              },
+              "notifications": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "registration_enabled": {
+            "type": "boolean"
+          },
+          "security": {
+            "additionalProperties": false,
+            "properties": {
+              "otp_enabled": {
+                "type": "boolean"
+              },
+              "registration_enabled": {
+                "type": "boolean"
+              },
+              "single_session": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "system_name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "theme": {
+            "additionalProperties": false,
+            "properties": {
+              "primary_dark": {
+                "pattern": "^(#[0-9a-fA-F]{6})?$",
+                "type": "string"
+              },
+              "primary_light": {
+                "pattern": "^(#[0-9a-fA-F]{6})?$",
+                "type": "string"
+              },
+              "radius": {
+                "maximum": 32,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "SettingsPublicData": {
+        "additionalProperties": true,
+        "description": "公开设置固定 6 字段白名单：system_name/logo_url/default_locale/registration_enabled/theme/login（不泄露内部字段与路径）。",
+        "properties": {
+          "default_locale": {
+            "enum": [
+              "en",
+              "zh-CN"
+            ],
+            "type": "string"
+          },
+          "login": {
+            "$ref": "#/components/schemas/SettingsPublicLogin"
+          },
+          "logo_url": {
+            "type": "string"
+          },
+          "registration_enabled": {
+            "type": "boolean"
+          },
+          "system_name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "theme": {
+            "$ref": "#/components/schemas/SettingsTheme"
+          }
+        },
+        "required": [
+          "default_locale",
+          "login",
+          "logo_url",
+          "registration_enabled",
+          "system_name",
+          "theme"
+        ],
+        "type": "object"
+      },
+      "SettingsPublicLogin": {
+        "additionalProperties": true,
+        "description": "公开设置中的登录文案子集（不含 background_path）。",
+        "properties": {
+          "footer": {
+            "maxLength": 400,
+            "type": "string"
+          },
+          "subtitle": {
+            "maxLength": 400,
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        "required": [
+          "footer",
+          "subtitle",
+          "title"
+        ],
+        "type": "object"
+      },
+      "SettingsSecurity": {
+        "additionalProperties": true,
+        "description": "安全开关；registration_enabled 与顶层注册开关保持同步。",
+        "properties": {
+          "otp_enabled": {
+            "type": "boolean"
+          },
+          "registration_enabled": {
+            "type": "boolean"
+          },
+          "single_session": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "otp_enabled",
+          "registration_enabled",
+          "single_session"
+        ],
+        "type": "object"
+      },
+      "SettingsTheme": {
+        "additionalProperties": true,
+        "description": "白标主题设置；亮/暗主色必须成对（同时为空或同时为 6 位十六进制色），radius 0..32。",
+        "properties": {
+          "primary_dark": {
+            "pattern": "^(#[0-9a-fA-F]{6})?$",
+            "type": "string"
+          },
+          "primary_light": {
+            "pattern": "^(#[0-9a-fA-F]{6})?$",
+            "type": "string"
+          },
+          "radius": {
+            "maximum": 32,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "primary_dark",
+          "primary_light",
+          "radius"
         ],
         "type": "object"
       },

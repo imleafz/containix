@@ -84,6 +84,9 @@ func TestAppSQLiteRuntimeTaskOutboxAndShutdown(t *testing.T) {
 		_ = cfg.Close()
 		t.Fatalf("NewWithStore: %v", err)
 	}
+	if a.Settings() == nil {
+		t.Fatal("NewWithStore did not construct the system settings service")
+	}
 	var mu sync.Mutex
 	var seenPayload string
 	started := make(chan struct{})

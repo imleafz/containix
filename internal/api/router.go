@@ -9,6 +9,7 @@ import (
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/identity"
+	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/version"
 )
 
@@ -59,14 +60,19 @@ var AccessSurfaceRouteMeta = httpx.RouteMeta{
 }
 
 // Register 把 API 路由注册到统一路由注册表（含元数据校验，失败返回错误由启动 fail-closed）。
-// 认证路由以 nil 服务注册（handler 在无服务时 fail-closed 返回 503）；生产组合根使用
-// RegisterWithIdentity 注入身份/认证服务。
+// 认证/设置路由以 nil 服务注册（handler 在无服务时 fail-closed 返回 503）；生产组合根使用
+// RegisterWithIdentity / RegisterWithServices 注入身份与设置服务。
 func Register(reg *httpx.Registry) error {
-	return RegisterWithIdentity(reg, nil)
+	return RegisterWithServices(reg, nil, nil)
 }
 
 // RegisterWithIdentity 注册全部 API 路由并注入本地认证服务（AUTH-01）。
 func RegisterWithIdentity(reg *httpx.Registry, identitySvc *identity.Service) error {
+	return RegisterWithServices(reg, identitySvc, nil)
+}
+
+// RegisterWithServices 注册全部 API 路由并注入本地认证与系统设置服务。
+func RegisterWithServices(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
 	if err := reg.Register(VersionRouteMeta, versionHandler()); err != nil {
 		return err
 	}
@@ -74,6 +80,9 @@ func RegisterWithIdentity(reg *httpx.Registry, identitySvc *identity.Service) er
 		return err
 	}
 	if err := registerAuthRoutes(reg, identitySvc); err != nil {
+		return err
+	}
+	if err := RegisterWithSettings(reg, settingsSvc); err != nil {
 		return err
 	}
 	return nil

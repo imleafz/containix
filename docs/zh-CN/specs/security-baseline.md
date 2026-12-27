@@ -121,7 +121,7 @@
 1. 请求 ID 注入、panic 恢复、访问日志字段准备（结构化 `slog` JSON，脱敏）。
 2. 安全响应头与缓存策略（第 8 节；错误响应同样带安全头）。
 3. 路由匹配与路由元数据加载（未注册路由 404）。
-4. **模块门控**：路由声明的 `modules.*` 关闭或 `system_settings` 读取失败时，在认证与限流之前返回与未注册路由相同的 404（防枚举，fail-closed）。`/settings/public` 等公开白名单路由不受模块门控影响。
+4. **模块门控**：路由声明的 `modules.*` 关闭或 `system_settings` 读取失败时，在认证与限流之前返回与未注册路由相同的 404（防枚举，fail-closed）。`/settings/public` 等公开白名单路由不受模块门控影响。（#68 已由 `internal/settings.Service.Enabled` 实现 `httpx.ModuleGate`：缺失行、读取失败、损坏文档或未知模块键均按关闭 fail-closed，组合根通过 `server.WithSettingsService` 默认注入并在认证/限流前求值。）
 5. **预认证限流（阶段一）**：在读取/解析请求体与凭证校验之前先执行基于客户端 IP 的兜底限流（认证端点用认证 IP 档，API 路由用 API 默认档，工具端点用工具档；探针/SSE/WS/日志流/`/internal/*` 豁免）；公开认证端点可在有界读取/格式校验后预提取账号标识并同时检查账号档；有会话的凭据端点可在会话认证后、口令/TOTP 校验前补查账号档（规则见第 9 节）。超限 429。
 6. 认证（按路由声明的 `auth` 类型；混合凭据按 2.3 直接 401；失败 401 或 HTML GET 303 到登录页）。
 7. CSRF/Origin 校验（第 2.3 节；仅 Cookie 或公开表单非安全方法需要；失败 403）。
@@ -303,7 +303,7 @@
 
 - 禁止出现在日志、错误响应、审计详情、URL/查询串、指标标签中的值：口令、`password_hash`、TOTP secret/URI、会话令牌与 Cookie 头、CSRF token、API Key/节点/入网/SCIM/内部令牌明文与哈希、OAuth/OIDC/SAML 的 code/state/verifier/assertion、kubeconfig 内容与凭据、加密密钥材料、Webhook/HMAC/邮件密钥、`stacks.git_auth`、环境入网 secret、`Authorization`/`Proxy-Authorization` 头、请求体中的凭据字段。
 - 日志：结构化 `slog` JSON + `request_id`；使用打码类型（Stringer 输出 `[REDACTED]`）与字段名过滤；不记录认证请求体、不记录完整 URL 查询串（对 `token`/`code`/`state`/`cursor` 等键脱敏）；错误只记录内部错误分类与请求 ID，不向客户端返回堆栈/SQL/宿主绝对路径/内部地址。
-- 响应：读取/列表端点永不返回加密列明文或凭据；明文秘密只在创建/轮换等有权限管理操作响应返回一次并设 `Cache-Control: no-store`；公开 `/api/v1/settings/public` 严格保持固定 6 字段白名单（`system_name`、`logo_url`、`default_locale`、`registration_enabled`、`theme`、`login`），不泄露 `modules`/`security`/`agent`/`updated_by`/`logo_path`/`login.background_path`。
+- 响应：读取/列表端点永不返回加密列明文或凭据；明文秘密只在创建/轮换等有权限管理操作响应返回一次并设 `Cache-Control: no-store`；公开 `/api/v1/settings/public` 严格保持固定 6 字段白名单（`system_name`、`logo_url`、`default_locale`、`registration_enabled`、`theme`、`login`），不泄露 `modules`/`security`/`agent`/`updated_by`/`logo_path`/`login.background_path`（#68 已以独立 `SettingsPublicData` 投影实现，`login` 仅含 title/subtitle/footer，`logo_url` 由安全相对键推导）。
 - 审计：按 #66 契约记录成功/拒绝/强制/认证事件；`details` 写入前脱敏；审计行不含明文秘密；`actor_id` 使用用户/API Key 内部 ID，不使用 token；失败登录不记录口令、完整邮箱等敏感值，具体允许字段按 #66 约定；日志/审计保留与访问受 #66/#133 约束。
 
 ## 9. 限流档位（确认 ADR 0012 默认值）
