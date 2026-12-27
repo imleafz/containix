@@ -14,7 +14,7 @@ Mise pins tool versions and tasks. npm packages, Go modules, Actions and base im
 - The mise download cache is keyed on `mise.lock`, the Go cache on `go.sum` and the pnpm store on `web/pnpm-lock.yaml`; Actions are pinned to the latest stable versions with recorded sources.
 - `web` uploads `web-assets` for `go` to reuse, and `go` uploads `containix-binaries`; CI and nightly provide a PostgreSQL service, and E2E verifies preinstalled Chrome before running.
 - `ci-ok` requires `changes` to succeed and every job in the path matrix to succeed; `skipped` is allowed only for unmatched paths, while `failure`/`cancelled` or a skipped required job fails.
-- Nightly runs `govulncheck` (1.1.4), dependency audits, race tests and critical E2E.
+- Nightly runs `govulncheck` (1.11.0), dependency audits, race tests and critical E2E.
 
 ## Alternatives
 
@@ -26,4 +26,4 @@ Adding a tool requires updating `mise.toml`, `mise.lock` and the tooling index; 
 
 ## Sources
 
-https://mise.jdx.dev · https://mise.jdx.dev/continuous-integration.html · https://docs.github.com/actions
+https://mise.jdx.dev · https://mise.jdx.dev/continuous-integration.html · https://docs.github.com/actions · https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck · https://github.com/golang/vuln/releases/tag/v1.11.0

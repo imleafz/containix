@@ -453,7 +453,7 @@ CONTAINIX_PPROF_ENABLED=false
 ### 6.4 许可证、SBOM 与漏洞检查对齐
 
 - Helm 4.3.3 与 Trivy 0.77.0 均为 Apache-2.0；服务端镜像内置它们时必须保留许可证/NOTICE（#157 统一清点第三方声明，本仓不设自有 LICENSE 文件、不引入其他仓版权/许可文本）。打包的 JS/CSS（htmx/xterm/CodeMirror/Tailwind 等）许可声明同样保留（#157）。
-- SBOM/漏洞检查（#156/#157）：CI/nightly 继续运行 `go mod verify`/`pnpm audit`/`govulncheck`（现有 `mise run audit-deps`/`vulncheck`，govulncheck 1.1.4）；发布流水线由 #156 生成镜像 SBOM（目标 CycloneDX JSON，工具/版本由 #156 记录并锁定）、镜像摘要/校验和与签名/来源证明；发布前对镜像内 Helm/Trivy 做版本与漏洞扫描并阻断高危发布问题。SBOM 不得包含明文秘密/私有地址；发布物需脱敏检查（#157）。
+- SBOM/漏洞检查（#156/#157）：CI/nightly 继续运行 `go mod verify`/`pnpm audit`/`govulncheck`（现有 `mise run audit-deps`/`vulncheck`，govulncheck 1.11.0）；发布流水线由 #156 生成镜像 SBOM（目标 CycloneDX JSON，工具/版本由 #156 记录并锁定）、镜像摘要/校验和与签名/来源证明；发布前对镜像内 Helm/Trivy 做版本与漏洞扫描并阻断高危发布问题。SBOM 不得包含明文秘密/私有地址；发布物需脱敏检查（#157）。
 - 工具版本升级需同步更新 `internal/opsbaseline` 常量、本文档#6、镜像与适配器测试，并记录官方发布 URL、校验和与许可证；不得静默跟随 `latest`。
 
 ### 6.5 模块门控、不可用与禁用行为

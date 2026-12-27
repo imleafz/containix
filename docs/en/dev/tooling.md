@@ -18,7 +18,7 @@ Before changing a dependency, framework API, configuration or action, consult th
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | see pinned versions below |
-| govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.1.4 |
+| govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.11.0 |
 | Helm CLI (bundled in server image) | https://helm.sh/docs/helm/helm/ · https://github.com/helm/helm/releases/tag/v4.3.3 | 4.3.3 |
 | Trivy CLI (bundled in server image) | https://github.com/aquasecurity/trivy/releases/tag/v0.77.0 · https://github.com/aquasecurity/trivy/tree/v0.77.0/docs/guide | 0.77.0 |
 | PostgreSQL (CI/dev/recovery baseline) | https://www.postgresql.org/docs/18/ | 18.x (`postgres:18-alpine`) |
@@ -48,7 +48,7 @@ Versions were checked on 2026-12-25 against each action repository's latest stab
 | `docker/login-action` | `v4.8.0` | https://github.com/docker/login-action/releases/tag/v4.8.0 |
 | `docker/build-push-action` | `v7.4.0` | https://github.com/docker/build-push-action/releases/tag/v7.4.0 |
 
-The official mise guidance for GitHub Actions (`jdx/mise-action` and a download cache keyed on `mise.lock`) is at https://mise.jdx.dev/continuous-integration.html. The govulncheck version is published at https://github.com/golang/vuln/releases/tag/v1.1.4.
+The official mise guidance for GitHub Actions (`jdx/mise-action` and a download cache keyed on `mise.lock`) is at https://mise.jdx.dev/continuous-integration.html. govulncheck 1.11.0 (verified on 2026-12-27 as the latest stable version on pkg.go.dev and the release tag; bundles `golang.org/x/tools` v0.54.0, compatible with Go 1.27.5) is published at https://github.com/golang/vuln/releases/tag/v1.11.0.
 
 Locally, if a personal global mise config adds extra tools, set `MISE_IGNORED_CONFIG_PATHS="$HOME/.config/mise"` before `mise install --locked`; CI runners have no such config.
 
