@@ -247,30 +247,18 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 			writeAuthError(w, r, appErr, "auth_failed")
 			return
 		}
+		// 页面与 JSON API 共用认证 Cookie/CSRF 轮换语义（internal/identity/httpflow.go）。
+		if _, appErr := svc.ApplyLoginResult(w, r, result); appErr != nil {
+			writeAuthError(w, r, appErr, "error")
+			return
+		}
 		if result.MFARequired {
-			// 认证状态变化（签发预认证挑战）：清除已有会话 Cookie，避免后续公开表单
-			// （如 verify-mfa）被旧会话按会话派生 HMAC 校验；轮换预认证 CSRF Cookie，
-			// 随机源失败 pop 500 且不写任何认证 Cookie。
-			csrfToken, csrfErr := svc.PreAuthCSRFToken()
-			if csrfErr != nil {
-				writeAuthError(w, r, core.New(core.CodeInternalError), "error")
-				return
-			}
-			identity.ClearCookie(w, identity.SessionCookieName, true)
-			identity.SetPreAuthCookie(w, result.ChallengeToken)
-			identity.SetCSRFCookie(w, csrfToken)
 			expiresAt := result.ChallengeExpiresAt
 			writeAuthSuccess(w, r, http.StatusOK, authLoginDataDTO{
 				MFARequired: true, ChallengeToken: result.ChallengeToken, ChallengeExpiresAt: &expiresAt,
 			}, "")
 			return
 		}
-		if result.Session == nil {
-			writeAuthError(w, r, core.New(core.CodeInternalError), "error")
-			return
-		}
-		identity.ClearPreAuthCookieIfPresent(w, r)
-		identity.SetSessionCookies(w, result.Session.Token)
 		user := result.User
 		writeAuthSuccess(w, r, http.StatusOK, authLoginDataDTO{MFARequired: false, User: &user}, "")
 	})
@@ -367,9 +355,7 @@ func handleLogout(w http.ResponseWriter, r *http.Request, svc *identity.Service,
 			return
 		}
 	}
-	identity.ClearAuthCookies(w)
-	w.Header().Set("Clear-Site-Data", identity.ClearSiteDataValue)
-	w.Header().Set("Cache-Control", core.CacheControlNoStore)
+	svc.ApplyAuthCookiesCleared(w)
 	w.WriteHeader(http.StatusNoContent)
 }
 

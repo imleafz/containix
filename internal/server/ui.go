@@ -21,15 +21,19 @@ import (
 	"github.com/imleafz/containix/internal/ui/layout"
 	"github.com/imleafz/containix/internal/ui/page"
 	"github.com/imleafz/containix/internal/version"
+	"github.com/imleafz/containix/internal/web"
 )
 
-// uiDeps 收集基础 UI 页面与错误页渲染所需的依赖；registry 只读用于按访问面过滤导航。
+// uiDeps 收集基础 UI、认证/个人中心页面与错误页渲染所需的纯展示依赖；
+// registry 只读用于按访问面过滤导航，webDeps 供 internal/web 薄 handler 层使用。
 type uiDeps struct {
 	brand        layout.BrandProps
 	assets       ui.Assets
 	csrfResolver *identity.CSRFResolver
 	registry     *httpx.Registry
 	settings     *settings.Service
+	identity     *identity.Service
+	webDeps      web.Deps
 }
 
 func (d uiDeps) locale(r *http.Request) string {
@@ -67,6 +71,12 @@ func (d uiDeps) theme(r *http.Request) layout.Theme {
 }
 
 func (d uiDeps) csrf(w http.ResponseWriter, r *http.Request) string {
+	if httpx.SessionClearedFromContext(r.Context()) {
+		if d.csrfResolver == nil {
+			return ""
+		}
+		return d.csrfResolver.RotatePreAuthCSRFCookie(w)
+	}
 	return uicsrf.Ensure(d.csrfResolver, w, r)
 }
 
@@ -117,6 +127,24 @@ func (d uiDeps) navSectionsFor(r *http.Request, locale, currentPath string) []la
 		}
 		sections = append(sections, sysSection)
 	}
+	if allowed["page.profile"] || allowed["page.totp"] {
+		items := make([]layout.NavItem, 0, 2)
+		if allowed["page.profile"] {
+			items = append(items, layout.NavItem{
+				ID: "page.profile", Label: i18n.TFor(locale, "nav.profile"), Href: "/profile", Active: path == "/profile",
+			})
+		}
+		if allowed["page.totp"] {
+			items = append(items, layout.NavItem{
+				ID: "page.totp", Label: i18n.TFor(locale, "profile.totp_entry"), Href: "/totp", Active: path == "/totp",
+			})
+		}
+		sections = append(sections, layout.NavSection{
+			ID:    "account",
+			Title: i18n.TFor(locale, "nav.security"),
+			Items: items,
+		})
+	}
 	if allowed[RouteIDAuditLogsPage] {
 		sections = append(sections, layout.NavSection{
 			ID:    "audit",
@@ -135,6 +163,15 @@ func (d uiDeps) navMenuAllowed(r *http.Request) map[string]bool {
 		ctx := r.Context()
 		principal, ok := httpx.PrincipalFromContext(ctx)
 		services := httpx.ServicesFromContext(ctx)
+		if ok && principal.Authenticated() && principal.Method == httpx.AuthMethodSession {
+			// scope=self 自助页面不依赖平台角色，已认证会话始终可见；
+			// 其余平台/团队入口仍由访问面结果严格过滤（API Key 主体不加入）。
+			for _, id := range []string{"page.profile", "page.totp"} {
+				if meta, found := d.registry.Lookup(id); found && meta.Surface == httpx.MetaSurfacePage && meta.Method == http.MethodGet {
+					allowed[id] = true
+				}
+			}
+		}
 		if ok && principal.Authenticated() && services.Authorizer != nil {
 			sel := httpx.ScopeSelection{Kind: httpx.AccessScopePlatform}
 			decision, err := services.Authorizer.AccessSurface(ctx, r, sel, principal)
@@ -149,7 +186,7 @@ func (d uiDeps) navMenuAllowed(r *http.Request) map[string]bool {
 			}
 		}
 	}
-	// fail-closed：未认证、授权器缺失/失败或非平台作用域时只展示公开首页入口。
+	// fail-closed：未认证、授权器缺失/失败或非平台作用域时只展示公开首页入口与会话自助页面。
 	allowed["page.home"] = true
 	return allowed
 }
@@ -267,7 +304,10 @@ func registerUIRoutes(reg *httpx.Registry, d uiDeps, svc *settings.Service, audi
 	if err := registerSettingsUIRoutes(reg, d, svc, log); err != nil {
 		return err
 	}
-	return registerAuditUIPages(reg, d, auditSvc, log)
+	if err := registerAuditUIPages(reg, d, auditSvc, log); err != nil {
+		return err
+	}
+	return web.RegisterRoutes(reg, d.webDeps)
 }
 
 func uiHomeHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
@@ -296,6 +336,11 @@ func uiHomeHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 			Offset:      atoiNonNeg(query.Get("offset")),
 			Limit:       atoiNonNeg(query.Get("limit")),
 		})
+		if d.identity != nil {
+			if hasUsers, err := d.identity.HasUsers(r.Context()); err == nil && !hasUsers {
+				vm.FirstAdmin = true
+			}
+		}
 		comp := page.SystemPage(vm)
 		if htmxresp.IsPartial(r) {
 			comp = page.SystemFragment(vm)

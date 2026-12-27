@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -45,6 +46,10 @@ type Options struct {
 
 	// MaxBodyBytes <= 0 时使用 DefaultMaxBodyBytes。
 	MaxBodyBytes int64
+	// BodyLimitFor 按请求返回端点专属请求体上限；返回 >0 时覆盖 MaxBodyBytes，
+	// 且跳过外侧 Content-Length 提前 413（交由端点 handler 渲染本地化错误表示）。
+	// 其他路由维持全局 1 MiB 默认上限。
+	BodyLimitFor func(*http.Request) int64
 
 	// HTMLErrorRenderer 可选覆盖 HTML/htmx 错误页渲染（#45 templ 布局接入）；
 	// 未设置时保持原有的最小安全 HTML 渲染，不改变既有中间件语义。

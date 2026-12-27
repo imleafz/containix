@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 94 {
-		t.Fatalf("registered routes = %d, want 94: %+v", len(metas), metas)
+	if len(metas) != 111 {
+		t.Fatalf("registered routes = %d, want 111: %+v", len(metas), metas)
 	}
 	if problems := httpx.ValidateRouteCoverage(metas, server.DocumentedRoutePermissionExceptions()); len(problems) != 0 {
 		t.Fatalf("registered route coverage problems: %v", problems)
@@ -282,6 +282,46 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		auditPage.Audit[0] != httpx.AuditTokenDenial || auditPage.InOpenAPI() {
 		t.Errorf("audit page meta drifted: %+v", auditPage)
 	}
+	// #55 认证与个人中心页面/动作路由：页面不入 OpenAPI，但元数据完整登记。
+	pageCases := []struct {
+		id, path, method string
+		auth             httpx.MetaAuth
+		scope            httpx.MetaScope
+		csrf             httpx.MetaCSRF
+		rate             httpx.MetaRateLimit
+		audit            []string
+	}{
+		{"page.auth.login", "/login", "GET", httpx.MetaAuthPublic, httpx.MetaScopeNone, httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenNone}},
+		{"page.auth.login.post", "/login", "POST", httpx.MetaAuthPublic, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
+		{"page.auth.login.mfa.post", "/login/verify-mfa", "POST", httpx.MetaAuthPublic, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
+		{"page.auth.register", "/register", "GET", httpx.MetaAuthPublic, httpx.MetaScopeNone, httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenNone}},
+		{"page.auth.register.post", "/register", "POST", httpx.MetaAuthPublic, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
+		{"page.profile", "/profile", "GET", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenNone}},
+		{"page.profile.update", "/profile", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.profile.password.change", "/profile/password", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.profile.avatar.upload", "/profile/avatar", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.profile.avatar.delete", "/profile/avatar/delete", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.auth.logout", "/logout", "POST", httpx.MetaAuthPublic, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
+		{"page.auth.logout_all", "/logout-all", "POST", httpx.MetaAuthPublic, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
+		{"page.totp", "/totp", "GET", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenNone}},
+		{"page.profile.totp.redirect", "/profile/totp", "GET", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, []string{httpx.AuditTokenNone}},
+		{"page.totp.setup", "/totp/setup", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.totp.enable", "/totp/enable", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+		{"page.totp.disable", "/totp/disable", "POST", httpx.MetaAuthSession, httpx.MetaScopeSelf, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial}},
+	}
+	for _, tc := range pageCases {
+		meta, ok := byID[tc.id]
+		if !ok {
+			t.Fatalf("page route %s missing", tc.id)
+		}
+		if meta.Method != tc.method || meta.Path != tc.path || meta.Surface != httpx.MetaSurfacePage ||
+			meta.Auth != tc.auth || meta.Module != "" || meta.Permission != "" || meta.Scope != tc.scope ||
+			meta.CSRF != tc.csrf || meta.Elevation != httpx.MetaElevationNone || meta.RateLimit != tc.rate ||
+			meta.Concurrency != httpx.MetaConcurrencyNone || meta.Idempotency != httpx.MetaIdempotencyNone ||
+			meta.InOpenAPI() || strings.Join(meta.Audit, ",") != strings.Join(tc.audit, ",") {
+			t.Errorf("page route %s meta drifted: %+v", tc.id, meta)
+		}
+	}
 
 	// Worker 角色只登记固定探针，不暴露用户路由。
 	worker, err := server.New(serverTestConfig(config.RoleWorker), slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithAssets(testUIAssets()))
@@ -505,7 +545,8 @@ func TestServerAccessSurfaceIntegrationWithInjectedGateServices(t *testing.T) {
 			t.Errorf("API key principal must not see session-only settings routes, found %q in %s", unwanted, allowed)
 		}
 	}
-	if len(data.Menu) != 1 || data.Menu[0].ID != "page.home" || data.Menu[0].Path != "/" {
+	if len(data.Menu) != 3 || data.Menu[0].ID != "page.auth.login" ||
+		data.Menu[1].ID != "page.auth.register" || data.Menu[2].ID != "page.home" {
 		t.Fatalf("menu = %+v", data.Menu)
 	}
 	// 会话主体（settings:read）访问面包含设置页面与刷新片段，写路由仍需 settings:update。
@@ -547,8 +588,14 @@ func TestServerAccessSurfaceIntegrationWithInjectedGateServices(t *testing.T) {
 	if strings.Contains(sessAllowed, "page.admin.settings.post") {
 		t.Errorf("session with settings:read must not see settings update route: %s", sessAllowed)
 	}
-	if len(sessData.Menu) != 2 || sessData.Menu[0].ID != "page.admin.settings.get" || sessData.Menu[1].ID != "page.home" {
-		t.Fatalf("session menu = %+v", sessData.Menu)
+	wantMenu := []string{"page.admin.settings.get", "page.auth.login", "page.auth.register", "page.home", "page.profile", "page.profile.totp.redirect", "page.totp"}
+	if len(sessData.Menu) != len(wantMenu) {
+		t.Fatalf("session menu = %+v, want %v", sessData.Menu, wantMenu)
+	}
+	for i, want := range wantMenu {
+		if sessData.Menu[i].ID != want {
+			t.Fatalf("session menu[%d] = %q, want %q (full=%+v)", i, sessData.Menu[i].ID, want, sessData.Menu)
+		}
 	}
 	// 跨源同源校验在 server 组装后同样生效。
 	rec = do(h, http.MethodGet, "/api/v1/access-surface", map[string]string{

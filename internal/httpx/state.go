@@ -52,10 +52,12 @@ type RequestState struct {
 	actorID   string
 	module    string
 
-	skipAccessLog bool
-	skipMetrics   bool
-	streaming     bool
-	nonRoutine    bool
+	skipAccessLog     bool
+	skipMetrics       bool
+	streaming         bool
+	nonRoutine        bool
+	bodyLimitOverride bool
+	bodyTooLarge      bool
 
 	inFlightRelease func()
 }
@@ -293,6 +295,58 @@ func (s *RequestState) streamingValue() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.streaming
+}
+
+// MarkBodyLimitOverride 标记当前路由声明了独立请求体上限（例如头像 multipart）。
+func (s *RequestState) MarkBodyLimitOverride() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.bodyLimitOverride = true
+	s.mu.Unlock()
+}
+
+func (s *RequestState) bodyLimitOverrideValue() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.bodyLimitOverride
+}
+
+// MarkRequestBodyTooLarge 标记表单解析过程中遇到请求体超限（MaxBytesError）。
+// 网关据此把超限从 CSRF 403 中分离，交由端点渲染本地化 413 响应面。
+func (s *RequestState) MarkRequestBodyTooLarge() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.bodyTooLarge = true
+	s.mu.Unlock()
+}
+
+// BodyLimitOverridden 报告当前路由是否声明了独立请求体上限。
+func BodyLimitOverridden(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	return StateFromContext(ctx).bodyLimitOverrideValue()
+}
+
+// RequestBodyTooLarge 报告当前请求已检测到请求体超限。
+func RequestBodyTooLarge(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	st := StateFromContext(ctx)
+	if st == nil {
+		return false
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.bodyTooLarge
 }
 
 // MarkNonRoutine 标记安全/失败/降级等非例行结果，访问日志永不采样。

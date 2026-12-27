@@ -242,13 +242,21 @@ func submittedCSRFToken(r *http.Request) string {
 		}
 		return values[0]
 	}
-	// 仅 POST 表单体；GET/HEAD 等无表单字段。PostFormValue 触发 ParseMultipartForm
-	// （同时覆盖 urlencoded 与 multipart），且 r.PostForm 只含请求体字段，不含查询串。
-	value := r.PostFormValue(CSRFFieldName)
-	if values := r.PostForm[CSRFFieldName]; len(values) != 1 {
+	// 仅 POST 表单体；GET/HEAD 等无表单字段。显式解析以区分“请求体超限”与“CSRF token 缺失”。
+	// MaxBytesReader 超限错误标记到 RequestState，使网关交由端点渲染本地化 413 而非误报 403。
+	if err := r.ParseMultipartForm(32 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		if httpx.MaxBytesError(err) {
+			if st := httpx.StateFromContext(r.Context()); st != nil {
+				st.MarkRequestBodyTooLarge()
+			}
+		}
 		return ""
 	}
-	return value
+	values := r.PostForm[CSRFFieldName]
+	if len(values) != 1 {
+		return ""
+	}
+	return values[0]
 }
 
 func validCSRFTokenFormat(token string) bool {

@@ -281,8 +281,7 @@ func totpEnableHandler(svc *identity.Service) http.Handler {
 			return
 		}
 		// 启用 TOTP 递增代际并轮换当前会话与 CSRF（新会话令牌写入 HttpOnly Cookie）。
-		identity.ClearPreAuthCookieIfPresent(w, r)
-		identity.SetSessionCookies(w, result.Session.Token)
+		svc.ApplySessionRotation(w, r, result.Session)
 		w.Header().Set("Cache-Control", core.CacheControlNoStore)
 		writeAuthSuccess(w, r, http.StatusOK, totpStatusDataDTO{
 			Enabled: result.Enabled, ConfirmedAt: result.ConfirmedAt,
@@ -315,41 +314,12 @@ func totpDisableHandler(svc *identity.Service) http.Handler {
 			writeAuthError(w, r, appErr, "")
 			return
 		}
-		identity.ClearPreAuthCookieIfPresent(w, r)
-		identity.SetSessionCookies(w, result.Session.Token)
+		svc.ApplySessionRotation(w, r, result.Session)
 		w.Header().Set("Cache-Control", core.CacheControlNoStore)
 		writeAuthSuccess(w, r, http.StatusOK, totpStatusDataDTO{
 			Enabled: result.Enabled, ConfirmedAt: result.ConfirmedAt,
 		}, "")
 	})
-}
-
-// extractPreAuthChallengeToken 读取预认证挑战令牌：响应字段 challenge_token 优先，
-// 否则读取单一 __Host-containix_preauth Cookie；两者同时存在但不同/多值 Cookie 时返回 false。
-func extractPreAuthChallengeToken(r *http.Request, fieldToken string) (string, bool) {
-	cookieCount := 0
-	cookieToken := ""
-	if r != nil {
-		for _, c := range r.Cookies() {
-			if c.Name == identity.PreAuthCookieName {
-				cookieCount++
-				cookieToken = c.Value
-			}
-		}
-	}
-	if cookieCount > 1 {
-		return "", false
-	}
-	if fieldToken != "" {
-		if cookieToken != "" && cookieToken != fieldToken {
-			return "", false
-		}
-		return fieldToken, true
-	}
-	if cookieCount == 1 && cookieToken != "" {
-		return cookieToken, true
-	}
-	return "", true
 }
 
 func authVerifyMFAHandler(svc *identity.Service) http.Handler {
@@ -358,7 +328,7 @@ func authVerifyMFAHandler(svc *identity.Service) http.Handler {
 		// 特性开关/挑战错误）或过期后一律清除；网关产生的 4xx（如 CSRF 403/429）
 		// 由 httpx 的 verify-mfa 失败清理包装器统一清除。
 		writeMFAError := func(appErr *core.Error, outcome string) {
-			identity.ClearCookie(w, identity.PreAuthCookieName, true)
+			svc.ApplyMFAFailure(w)
 			writeAuthError(w, r, appErr, outcome)
 		}
 		if appErr := rejectUnknownAuthQuery(r); appErr != nil {
@@ -381,7 +351,7 @@ func authVerifyMFAHandler(svc *identity.Service) http.Handler {
 			writeMFAError(appErr, "")
 			return
 		}
-		challengeToken, ok := extractPreAuthChallengeToken(r, req.ChallengeToken)
+		challengeToken, ok := svc.ResolvePreAuthChallengeToken(r, req.ChallengeToken)
 		if !ok {
 			writeMFAError(core.New(core.CodeUnauthenticated), "auth_failed")
 			return
@@ -398,8 +368,7 @@ func authVerifyMFAHandler(svc *identity.Service) http.Handler {
 			return
 		}
 		// 成功：清除预认证 Cookie，写入全新会话与由其派生的 CSRF Cookie（轮换）。
-		identity.ClearCookie(w, identity.PreAuthCookieName, true)
-		identity.SetSessionCookies(w, result.Session.Token)
+		svc.ApplyMFASuccess(w, r, result)
 		w.Header().Set("Cache-Control", core.CacheControlNoStore)
 		writeAuthSuccess(w, r, http.StatusOK, authVerifyMFADataDTO{User: result.User}, "")
 	})
@@ -427,8 +396,7 @@ func userTOTPDeleteHandler(svc *identity.Service) http.Handler {
 		}
 		if targetID == principal.ActorID {
 			// 管理员解绑自身 TOTP：不签发新会话，清除当前浏览器 Cookie。
-			identity.ClearAuthCookies(w)
-			w.Header().Set("Clear-Site-Data", identity.ClearSiteDataValue)
+			svc.ApplyAuthCookiesCleared(w)
 		}
 		w.Header().Set("Cache-Control", core.CacheControlNoStore)
 		w.WriteHeader(http.StatusNoContent)

@@ -303,9 +303,7 @@ func profilePasswordHandler(svc *identity.Service) http.Handler {
 			return
 		}
 		// 自助改密：递增代际并吊销全部旧会话，不签发新会话，清除 Cookie 要求重新登录。
-		identity.ClearAuthCookies(w)
-		w.Header().Set("Clear-Site-Data", identity.ClearSiteDataValue)
-		w.Header().Set("Cache-Control", core.CacheControlNoStore)
+		svc.ApplyAuthCookiesCleared(w)
 		w.WriteHeader(http.StatusNoContent)
 	})
 }

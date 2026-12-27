@@ -13,6 +13,13 @@ templ systemContent(vm SystemViewModel) {
 			<h1>{ i18n.T(ctx, "system.heading") }</h1>
 			<p class="cx-muted">{ i18n.T(ctx, "system.subtitle") }</p>
 		</header>
+		if vm.FirstAdmin {
+			<section class="cx-panel" aria-labelledby="system-first-admin-title">
+				<h2 id="system-first-admin-title">{ i18n.T(ctx, "register.heading") }</h2>
+				<p>{ i18n.T(ctx, "register.first_admin_notice") }</p>
+				<a class="cx-btn cx-btn-primary" href="/register">{ i18n.T(ctx, "login.register_link") }</a>
+			</section>
+		}
 		@primitive.Tabs(vm.Tabs, i18n.T(ctx, "nav.main"))
 		<section class="cx-panel" aria-labelledby="system-status-title">
 			<h2 id="system-status-title">{ i18n.T(ctx, "system.status") }</h2>

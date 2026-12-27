@@ -38,6 +38,7 @@ import (
 	"github.com/imleafz/containix/internal/ui"
 	"github.com/imleafz/containix/internal/ui/layout"
 	"github.com/imleafz/containix/internal/version"
+	"github.com/imleafz/containix/internal/web"
 )
 
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
@@ -341,11 +342,22 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		}
 		csrfResolver = resolver
 	}
+	brand := layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"})
+	webDeps := web.Deps{
+		Brand:        brand,
+		Assets:       assets,
+		CSRFResolver: csrfResolver,
+		Identity:     so.identity,
+		Settings:     so.settings,
+		Logger:       log,
+	}
 	uiDeps := uiDeps{
-		brand:        layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
+		brand:        brand,
 		assets:       assets,
 		csrfResolver: csrfResolver,
 		settings:     so.settings,
+		identity:     so.identity,
+		webDeps:      webDeps,
 	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
@@ -353,6 +365,8 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		Services:     gateServices,
 	})
 	uiDeps.registry = reg
+	// #55 页面与外部首页/审计页共用同一访问面驱动导航构建器。
+	uiDeps.webDeps.NavSections = uiDeps.navSectionsFor
 	for _, ep := range opsbaseline.OpsEndpoints {
 		meta := probeRouteMeta(ep)
 		var regErr error
@@ -420,7 +434,14 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		PublicOrigin:         cfg.PublicOrigin,
 		Now:                  so.now,
 		MaxBodyBytes:         opsbaseline.DefaultMaxBodyBytes,
-		HTMLErrorRenderer:    uiDeps.errorRenderer(),
+		BodyLimitFor: func(r *http.Request) int64 {
+			// #55 头像表单 multipart 需要 1 MiB 文件 + 包装余量；其余路由保持全局 1 MiB。
+			if r.Method == http.MethodPost && r.URL.Path == "/profile/avatar" {
+				return web.AvatarFormMaxBodyBytes
+			}
+			return 0
+		},
+		HTMLErrorRenderer: uiDeps.errorRenderer(),
 	})
 	return &runtimeDeps{
 		cfg:      cfg,

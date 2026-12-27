@@ -33,6 +33,7 @@ type SystemInput struct {
 
 // SystemViewModel 是系统页与片段共用的 ViewModel；整页与片段复用同一实例。
 type SystemViewModel struct {
+	FirstAdmin  bool
 	Shell       layout.ShellProps
 	Version     string
 	Form        primitive.FormProps

@@ -25,6 +25,22 @@ func bodyLimit(env *middlewareEnv) Middleware {
 	limit := env.opts.MaxBodyBytes
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			routeLimit := int64(0)
+			if env.opts.BodyLimitFor != nil {
+				routeLimit = env.opts.BodyLimitFor(r)
+			}
+			if routeLimit > 0 {
+				// 端点声明独立上限：外侧不提前 413，由 handler 按自身响应面渲染
+				// 本地化 413/422（例如头像卡片的 htmx 片段）。
+				if st := StateFromContext(r.Context()); st != nil {
+					st.MarkBodyLimitOverride()
+				}
+				if r.Body != nil {
+					r.Body = http.MaxBytesReader(w, r.Body, routeLimit)
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
 			if r.ContentLength > limit {
 				if state := StateFromContext(r.Context()); state != nil {
 					state.SetOutcome("rejected")
