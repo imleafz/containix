@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/imleafz/containix/internal/accesssurface"
+	"github.com/imleafz/containix/internal/api"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/i18n"
@@ -20,11 +22,12 @@ import (
 	"github.com/imleafz/containix/internal/version"
 )
 
-// uiDeps 收集基础 UI 页面与错误页渲染所需的纯展示依赖（无 DB/业务服务）。
+// uiDeps 收集基础 UI 页面与错误页渲染所需的依赖；registry 只读用于按访问面过滤导航。
 type uiDeps struct {
 	brand        layout.BrandProps
 	assets       ui.Assets
 	csrfResolver *identity.CSRFResolver
+	registry     *httpx.Registry
 }
 
 func (d uiDeps) locale(r *http.Request) string {
@@ -60,32 +63,89 @@ func (d uiDeps) csrf(w http.ResponseWriter, r *http.Request) string {
 
 func (d uiDeps) errorRenderer() httpx.HTMLErrorRenderer {
 	return errorpage.Renderer(errorpage.Options{
-		LocaleResolver: d.locale,
-		ThemeResolver:  d.theme,
-		CSRFResolver:   d.csrf,
-		NavBuilder:     d.navSections,
-		Brand:          d.brand,
-		Assets:         d.assets,
+		LocaleResolver:    d.locale,
+		ThemeResolver:     d.theme,
+		CSRFResolver:      d.csrf,
+		NavBuilder:        d.navSections,
+		NavRequestBuilder: d.navSectionsFor,
+		Brand:             d.brand,
+		Assets:            d.assets,
 	})
 }
 
-// navSections 是首页与错误页共用的导航构建器（访问面落地后替换为其结果）。
+// navSections 保留无请求上下文的导航构建入口（错误页/组件测试兼容）。
 func (d uiDeps) navSections(locale, currentPath string) []layout.NavSection {
-	active := strings.HasPrefix(currentPath, "/") && !strings.Contains(currentPath, "?")
-	return []layout.NavSection{
-		{
+	return d.navSectionsFor(nil, locale, currentPath)
+}
+
+// navSectionsFor 按当前主体/访问面结果过滤侧边栏入口（与 /api/v1/access-surface 共用
+// internal/accesssurface 过滤逻辑）；授权器缺失/失败/未认证时 fail-closed 仅保留公开首页。
+func (d uiDeps) navSectionsFor(r *http.Request, locale, currentPath string) []layout.NavSection {
+	allowed := d.navMenuAllowed(r)
+	path := currentPath
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	sections := make([]layout.NavSection, 0, 2)
+	if allowed["page.home"] {
+		sections = append(sections, layout.NavSection{
 			ID:    "system",
 			Title: i18n.TFor(locale, "nav.system"),
 			Items: []layout.NavItem{
-				{ID: "page.home", Label: i18n.TFor(locale, "system.nav_overview"), Href: "/", Active: active},
+				{ID: "page.home", Label: i18n.TFor(locale, "system.nav_overview"), Href: "/", Active: path == "/"},
 				{ID: "nav.components", Label: i18n.TFor(locale, "nav.components"), Href: "/#components"},
 			},
-		},
+		})
 	}
+	if allowed[RouteIDAuditLogsPage] {
+		sections = append(sections, layout.NavSection{
+			ID:    "audit",
+			Title: i18n.TFor(locale, "nav.audit"),
+			Items: []layout.NavItem{
+				{ID: RouteIDAuditLogsPage, Label: i18n.TFor(locale, "nav.audit_logs"), Href: page.AuditLogsPath, Active: path == page.AuditLogsPath},
+			},
+		})
+	}
+	return sections
+}
+
+func (d uiDeps) navMenuAllowed(r *http.Request) map[string]bool {
+	allowed := map[string]bool{}
+	if r != nil && d.registry != nil {
+		ctx := r.Context()
+		principal, ok := httpx.PrincipalFromContext(ctx)
+		services := httpx.ServicesFromContext(ctx)
+		if ok && principal.Authenticated() && services.Authorizer != nil {
+			sel := httpx.ScopeSelection{Kind: httpx.AccessScopePlatform}
+			decision, err := services.Authorizer.AccessSurface(ctx, r, sel, principal)
+			if err == nil {
+				svc := accesssurface.Service{Registry: d.registry, Modules: services.ModuleGate}
+				if data, appErr := svc.Resolve(ctx, principal, sel, decision); appErr == nil {
+					for _, item := range data.Menu {
+						allowed[item.ID] = true
+					}
+					return allowed
+				}
+			}
+		}
+	}
+	// fail-closed：未认证、授权器缺失/失败或非平台作用域时只展示公开首页入口。
+	allowed["page.home"] = true
+	return allowed
 }
 
 func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title string) layout.ShellProps {
+	return d.shellProps(w, r, locale, title, nil)
+}
+
+func (d uiDeps) shellProps(w http.ResponseWriter, r *http.Request, locale, title string, breadcrumbs []layout.BreadcrumbItem) layout.ShellProps {
 	currentPath := currentRelativePath(r)
+	if len(breadcrumbs) == 0 {
+		breadcrumbs = []layout.BreadcrumbItem{
+			{Label: i18n.TFor(locale, "nav.home"), Href: "/"},
+			{Label: i18n.TFor(locale, "system.breadcrumb_current")},
+		}
+	}
 	return layout.ShellProps{
 		Nonce:       httpx.CSPNonce(r.Context()),
 		Title:       title,
@@ -95,11 +155,8 @@ func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title s
 		CSRF:        d.csrf(w, r),
 		Assets:      d.assets,
 		CurrentPath: currentPath,
-		NavSections: d.navSections(locale, currentPath),
-		Breadcrumbs: []layout.BreadcrumbItem{
-			{Label: i18n.TFor(locale, "nav.home"), Href: "/"},
-			{Label: i18n.TFor(locale, "system.breadcrumb_current")},
-		},
+		NavSections: d.navSectionsFor(r, locale, currentPath),
+		Breadcrumbs: breadcrumbs,
 	}
 }
 
@@ -114,7 +171,7 @@ func currentRelativePath(r *http.Request) string {
 	return "/"
 }
 
-func registerUIRoutes(reg *httpx.Registry, d uiDeps, log *slog.Logger) error {
+func registerUIRoutes(reg *httpx.Registry, d uiDeps, auditSvc api.AuditService, log *slog.Logger) error {
 	routes := []struct {
 		meta    httpx.RouteMeta
 		handler http.HandlerFunc
@@ -156,7 +213,7 @@ func registerUIRoutes(reg *httpx.Registry, d uiDeps, log *slog.Logger) error {
 			return err
 		}
 	}
-	return nil
+	return registerAuditUIPages(reg, d, auditSvc, log)
 }
 
 func uiHomeHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {

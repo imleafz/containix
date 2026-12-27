@@ -22,6 +22,7 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/server"
@@ -115,6 +116,9 @@ type Fixture struct {
 	Kubeconfig []byte
 	// Helm 仅在 WithFakeHelm() 时非空。
 	Helm *fakehelm.FakeRunner
+	// AuditWriter 与 AuditService 仅在 WithAuditLogs()（同时需要 WithFixtureStore）时非空。
+	AuditWriter  *audit.Writer
+	AuditService *audit.Service
 }
 
 type fixtureConfig struct {
@@ -127,6 +131,7 @@ type fixtureConfig struct {
 	seeds       []SeedFunc
 	seedTimeout time.Duration
 	withStore   bool
+	withAudit   bool
 	dockerOpts  []fakedocker.Option
 	withDocker  bool
 	k8sOpts     []fakek8s.Option
@@ -193,6 +198,12 @@ func WithFixtureSeedTimeout(d time.Duration) FixtureOption {
 // WithFixtureStore 启动 SQLite 临时文件库 Store 并注入 server.WithDB（/ready 可用）。
 func WithFixtureStore() FixtureOption {
 	return func(c *fixtureConfig) { c.withStore = true }
+}
+
+// WithAuditLogs 在 WithFixtureStore 基础上创建 AUD-01 审计查询服务/写入器（页面与 API
+// 共用同一 service）并注入 server.WithAuditService；测试可用 Fixture.AuditWriter 播种。
+func WithAuditLogs() FixtureOption {
+	return func(c *fixtureConfig) { c.withAudit = true }
 }
 
 // WithFakeDocker 启动假 Docker daemon（TCP 监听，Fixture.DockerURL 可访问）。
@@ -311,6 +322,23 @@ func NewAppFixture(t testing.TB, opts ...FixtureOption) *Fixture {
 			t.Fatalf("fixture: settings service: %v", err)
 		}
 		serverOpts = append(serverOpts, server.WithDB(st), server.WithSettingsService(settingsSvc))
+	}
+	if cfg.withAudit {
+		if f.Store == nil {
+			t.Fatal("fixture: WithAuditLogs requires WithFixtureStore")
+		}
+		writer, err := audit.NewWriter(f.Store, audit.WriterOptions{ReplicaID: "replica-e2e"})
+		if err != nil {
+			t.Fatalf("fixture: audit writer: %v", err)
+		}
+		signer, err := audit.NewCursorSigner(nil)
+		if err != nil {
+			t.Fatalf("fixture: audit cursor signer: %v", err)
+		}
+		svc := &audit.Service{DB: f.Store, CursorSigner: signer}
+		f.AuditWriter = writer
+		f.AuditService = svc
+		serverOpts = append(serverOpts, server.WithAuditService(svc))
 	}
 	serverOpts = append(serverOpts, cfg.srvOpts...)
 	if len(cfg.routes) > 0 {

@@ -270,6 +270,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		PublicOrigin: cfg.PublicOrigin,
 		Services:     gateServices,
 	})
+	uiDeps.registry = reg
 	for _, ep := range opsbaseline.OpsEndpoints {
 		meta := probeRouteMeta(ep)
 		var regErr error
@@ -301,7 +302,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		if err := registerAPIRoutes(reg, so.identity, so.settings, api.WithAuditService(so.auditSvc)); err != nil {
 			return nil, err
 		}
-		if err := registerUIRoutes(reg, uiDeps, log); err != nil {
+		if err := registerUIRoutes(reg, uiDeps, so.auditSvc, log); err != nil {
 			return nil, err
 		}
 		staticFS, err := fs.Sub(ui.Static, "static")

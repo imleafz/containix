@@ -19,12 +19,13 @@ type Column struct {
 }
 
 type TableCell struct {
-	Text   string
-	Known  bool // 仅 Numeric 列为 true 时展示数值，false 展示“未知”
-	Count  int64
-	Href   string
-	Badge  *BadgeProps
-	Muted  bool
+	Text     string
+	Known    bool // 仅 Numeric 列为 true 时展示数值，false 展示“未知”
+	Count    int64
+	Href     string
+	Datetime string // 非空时以 <time datetime="..."> 输出（RFC 3339 UTC 等）
+	Badge    *BadgeProps
+	Muted    bool
 }
 
 type TableRow struct {
@@ -92,6 +93,8 @@ templ Table(p TableProps) {
 										} else {
 											{ cell.Text }
 										}
+									} else if cell.Datetime != "" {
+										<time datetime={ cell.Datetime }>{ cell.Text }</time>
 									} else if numericColumn(idx, p.Columns) {
 										if cell.Known {
 											{ formatInt(cell.Count) }

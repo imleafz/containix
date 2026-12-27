@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 35 {
-		t.Fatalf("registered routes = %d, want 35: %+v", len(metas), metas)
+	if len(metas) != 36 {
+		t.Fatalf("registered routes = %d, want 36: %+v", len(metas), metas)
 	}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}
@@ -206,6 +206,19 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		homeMeta.Elevation != httpx.MetaElevationNone || homeMeta.RateLimit != httpx.MetaRateLimitExempt ||
 		homeMeta.InOpenAPI() {
 		t.Errorf("home meta drifted: %+v", homeMeta)
+	}
+	auditPage, ok := byID[server.RouteIDAuditLogsPage]
+	if !ok {
+		t.Fatal("page.audit_logs missing")
+	}
+	if auditPage.OperationID != "" || auditPage.Method != "GET" || auditPage.Path != "/audit-logs" ||
+		auditPage.Surface != httpx.MetaSurfacePage || auditPage.Auth != httpx.MetaAuthSession ||
+		auditPage.Module != "" || auditPage.Permission != "audit:read" || auditPage.Scope != httpx.MetaScopePlatform ||
+		auditPage.CSRF != httpx.MetaCSRFNone || auditPage.Elevation != httpx.MetaElevationNone ||
+		auditPage.RateLimit != httpx.MetaRateLimitExempt || auditPage.Concurrency != httpx.MetaConcurrencyNone ||
+		auditPage.Idempotency != httpx.MetaIdempotencyNone || len(auditPage.Audit) != 1 ||
+		auditPage.Audit[0] != httpx.AuditTokenDenial || auditPage.InOpenAPI() {
+		t.Errorf("audit page meta drifted: %+v", auditPage)
 	}
 
 	// Worker 角色只登记固定探针，不暴露用户路由。

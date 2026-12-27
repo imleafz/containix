@@ -101,14 +101,17 @@ func TranslateFieldErrorsFor(locale string, fields []core.FieldError, labels map
 			msg = i18n.TFor(locale, "validation.generic")
 		}
 		label := labels[f.Field]
+		anchor := ""
 		if label != "" {
 			msg = label + ": " + msg
+			// 只为已知表单字段生成锚点，未知查询参数等没有对应控件时不输出悬空链接。
+			anchor = FieldID(formID, f.Field)
 		}
 		out = append(out, FieldErrorView{
 			Field:   f.Field,
 			Code:    string(f.Code),
 			Message: msg,
-			Anchor:  FieldID(formID, f.Field),
+			Anchor:  anchor,
 		})
 	}
 	return out
