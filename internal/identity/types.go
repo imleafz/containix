@@ -1,9 +1,9 @@
 // Package identity 实现本地用户注册、本地口令登录、不透明 Cookie 会话、
-// 会话轮换/吊销与管理员重置密码服务。
+// 会话轮换/吊销、管理员重置密码、TOTP 双因素与 MFA 预认证服务。
 //
-// 规则事实源为 docs/zh-CN/specs/security-baseline.md（§1/§2/§3.1）与 ADR 0016；
-// 本包不实现 TOTP 验证（#51）与公开自助密码重置（v0.1.0 明确不提供），只提供
-// 会话签发/校验与 MFA 挑战签发的扩展点。
+// 规则事实源为 docs/zh-CN/specs/security-baseline.md（§1/§2/§3.1/§3.2）与 ADR 0016；
+// v0.1.0 不提供公开自助密码重置（auth_challenges.password_reset 仅 schema 保留）；
+// TOTP 校验、重放保护与 mfa_login 挑战消费由 totp.go（#51）实现。
 package identity
 
 import (
@@ -40,7 +40,7 @@ const (
 	SessionLastSeenThrottle = 5 * time.Minute
 	// MFAChallengeTTL 是 mfa_login 预认证挑战有效期 5 分钟。
 	MFAChallengeTTL = 5 * time.Minute
-	// MFAChallengeMaxAttempts 是 mfa_login 挑战最大尝试次数；#51 消费时强制。
+	// MFAChallengeMaxAttempts 是 mfa_login 挑战最大尝试次数；VerifyMFA 消费时强制。
 	MFAChallengeMaxAttempts = 5
 
 	tokenRandomBytes = 32
@@ -154,7 +154,7 @@ type SecuritySettingsProvider interface {
 }
 
 // MFAEvaluator 判断用户登录是否需要 TOTP 预认证挑战；默认实现只读取 user_totp.enabled，
-// 不验证 TOTP 业务（验证与挑战消费由 #51 实现）。
+// 不验证 TOTP 业务（验证与挑战消费由同包 VerifyMFA 实现）。
 type MFAEvaluator interface {
 	RequiresMFA(ctx context.Context, userID string) (bool, error)
 }

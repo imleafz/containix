@@ -672,6 +672,113 @@ func TestVerifyMFAChallengeInvalidationExpiryInactiveAndPasswordChange(t *testin
 	})
 }
 
+func TestVerifyMFATransactionFailureRollsBackChallengeAndReplayState(t *testing.T) {
+	eachTOTPDialect(t, func(t *testing.T, env *totpTestEnv) {
+		env.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":true}}`)
+		user := env.mustRegister("mfa-rollback@example.com", testPassword, "").User
+		secret, _ := env.setupAndEnable(t, user.ID, "mfa-rollback@example.com")
+
+		login, appErr := env.svc.Login(env.ctx, "mfa-rollback@example.com", testPassword)
+		if appErr != nil || !login.MFARequired || login.ChallengeToken == "" {
+			t.Fatalf("mfa login: %+v %v", login, appErr)
+		}
+		token := login.ChallengeToken
+		env.exec("UPDATE user_totp SET last_used_at = NULL WHERE user_id = ?", user.ID)
+		code := totpCodeNow(t, secret, 0)
+		sessionsBefore := env.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", user.ID)
+
+		// 注入事务后段失败：user_sessions INSERT 失败（SQLite/PostgreSQL 双方言 trigger）。
+		if env.st.Dialect() == store.DialectSQLite {
+			env.exec(`CREATE TRIGGER containix_test_fail_session_insert
+				BEFORE INSERT ON user_sessions
+				BEGIN
+					SELECT RAISE(ABORT, 'session insert failed');
+				END`)
+		} else {
+			env.exec(`CREATE OR REPLACE FUNCTION containix_test_fail_session_insert() RETURNS trigger
+				LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'session insert failed'; END $$`)
+			env.exec(`CREATE TRIGGER containix_test_fail_session_insert
+				BEFORE INSERT ON user_sessions
+				FOR EACH ROW EXECUTE FUNCTION containix_test_fail_session_insert()`)
+		}
+		dropFailure := func() {
+			if env.st.Dialect() == store.DialectSQLite {
+				env.exec("DROP TRIGGER IF EXISTS containix_test_fail_session_insert")
+				return
+			}
+			env.exec("DROP TRIGGER IF EXISTS containix_test_fail_session_insert ON user_sessions")
+			env.exec("DROP FUNCTION IF EXISTS containix_test_fail_session_insert()")
+		}
+
+		env.audit.reset()
+		_, appErr = env.svc.VerifyMFA(env.ctx, identity.VerifyMFAInput{ChallengeToken: token, TOTPCode: code})
+		requireCode(t, appErr, core.CodeInternalError)
+		if got := env.queryInt("SELECT COUNT(*) FROM auth_challenges WHERE token_hash = ? AND consumed_at IS NULL AND attempts = 0", identity.HashToken(token)); got != 1 {
+			t.Fatal("failed VerifyMFA transaction consumed/incremented challenge")
+		}
+		if got := env.queryInt("SELECT COUNT(*) FROM user_totp WHERE user_id = ? AND last_used_at IS NULL", user.ID); got != 1 {
+			t.Fatal("failed VerifyMFA transaction persisted last_used_at")
+		}
+		if got := env.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", user.ID); got != sessionsBefore {
+			t.Fatalf("sessions after failed VerifyMFA = %d, want %d", got, sessionsBefore)
+		}
+		for _, ev := range env.audit.snapshot() {
+			if ev.Action == identity.AuditActionMFAVerified {
+				t.Fatalf("failed VerifyMFA transaction wrote verified audit: %+v", ev)
+			}
+		}
+
+		// 移除失败条件后，同一挑战 + 同一验证码（同一步边界）可成功消费并创建会话。
+		dropFailure()
+		result, appErr := env.svc.VerifyMFA(env.ctx, identity.VerifyMFAInput{ChallengeToken: token, TOTPCode: code})
+		if appErr != nil {
+			t.Fatalf("VerifyMFA retry after rollback: %v", appErr)
+		}
+		if result.Session.Token == "" {
+			t.Fatal("VerifyMFA retry did not create session")
+		}
+		if got := env.queryInt("SELECT COUNT(*) FROM auth_challenges WHERE token_hash = ? AND consumed_at IS NOT NULL AND attempts = 0", identity.HashToken(token)); got != 1 {
+			t.Fatal("VerifyMFA retry did not consume challenge")
+		}
+		if got := env.queryInt("SELECT COUNT(*) FROM user_totp WHERE user_id = ? AND last_used_at IS NOT NULL", user.ID); got != 1 {
+			t.Fatal("VerifyMFA retry did not persist last_used_at")
+		}
+		if got := env.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", user.ID); got != sessionsBefore+1 {
+			t.Fatalf("sessions after retry = %d, want %d", got, sessionsBefore+1)
+		}
+	})
+}
+
+func TestVerifyMFAChallengeInvalidatedBySelfPasswordChange(t *testing.T) {
+	eachTOTPDialect(t, func(t *testing.T, env *totpTestEnv) {
+		env.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":true}}`)
+		user := env.mustRegister("mfa-self-pwd@example.com", testPassword, "").User
+		secret, _ := env.setupAndEnable(t, user.ID, "mfa-self-pwd@example.com")
+		login, appErr := env.svc.Login(env.ctx, "mfa-self-pwd@example.com", testPassword)
+		if appErr != nil || !login.MFARequired {
+			t.Fatalf("mfa login: %+v %v", login, appErr)
+		}
+		token := login.ChallengeToken
+		// 确保改密时间晚于挑战创建，避免同毫秒边界使断言不确定。
+		time.Sleep(2 * time.Millisecond)
+		env.exec("UPDATE user_totp SET last_used_at = NULL WHERE user_id = ?", user.ID)
+		if _, appErr := env.svc.ChangePassword(env.ctx, user.ID, identity.ChangePasswordInput{
+			CurrentPassword: testPassword,
+			NewPassword:     testPassword2,
+			TOTPCode:        totpCodeNow(t, secret, 0),
+		}); appErr != nil {
+			t.Fatalf("self ChangePassword: %v", appErr)
+		}
+		_, appErr = env.svc.VerifyMFA(env.ctx, identity.VerifyMFAInput{
+			ChallengeToken: token, TOTPCode: totpCodeNow(t, secret, 30*time.Second),
+		})
+		requireCode(t, appErr, core.CodeUnauthenticated)
+		if got := env.queryInt("SELECT COUNT(*) FROM auth_challenges WHERE token_hash = ? AND consumed_at IS NULL AND attempts = 0", identity.HashToken(token)); got != 1 {
+			t.Fatal("self password change did not invalidate old mfa challenge without consuming it")
+		}
+	})
+}
+
 func TestSetupTOTPEnvelopeContextUsesUserID(t *testing.T) {
 	eachTOTPDialect(t, func(t *testing.T, env *totpTestEnv) {
 		env.writeSettings(`{"security":{"otp_enabled":true}}`)

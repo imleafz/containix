@@ -354,45 +354,47 @@ func extractPreAuthChallengeToken(r *http.Request, fieldToken string) (string, b
 
 func authVerifyMFAHandler(svc *identity.Service) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 安全基线 §2.1/§2.4：预认证 Cookie 在成功、失败（含全部 4xx 输入/认证/
+		// 特性开关/挑战错误）或过期后一律清除；网关产生的 4xx（如 CSRF 403/429）
+		// 由 httpx 的 verify-mfa 失败清理包装器统一清除。
+		writeMFAError := func(appErr *core.Error, outcome string) {
+			identity.ClearCookie(w, identity.PreAuthCookieName, true)
+			writeAuthError(w, r, appErr, outcome)
+		}
 		if appErr := rejectUnknownAuthQuery(r); appErr != nil {
-			writeAuthError(w, r, appErr, "")
+			writeMFAError(appErr, "")
 			return
 		}
 		// 既有有效会话不得用于消费预认证挑战（挑战不可跨会话复用）；登录 MFA 分支
 		// 已清除旧会话 Cookie，正常预认证请求在此为匿名。
 		if principal, ok := httpx.PrincipalFromContext(r.Context()); ok &&
 			principal.Authenticated() && principal.Method == httpx.AuthMethodSession {
-			identity.ClearCookie(w, identity.PreAuthCookieName, true)
-			writeAuthError(w, r, core.New(core.CodeUnauthenticated), "auth_failed")
+			writeMFAError(core.New(core.CodeUnauthenticated), "auth_failed")
 			return
 		}
 		if svc == nil {
-			writeAuthError(w, r, core.New(core.CodeServiceUnavailable), "")
+			writeMFAError(core.New(core.CodeServiceUnavailable), "")
 			return
 		}
 		var req authVerifyMFARequest
 		if appErr := decodeProfileJSON(w, r, &req, authMaxBodyBytes); appErr != nil {
-			writeAuthError(w, r, appErr, "")
+			writeMFAError(appErr, "")
 			return
 		}
 		challengeToken, ok := extractPreAuthChallengeToken(r, req.ChallengeToken)
 		if !ok {
-			identity.ClearCookie(w, identity.PreAuthCookieName, true)
-			writeAuthError(w, r, core.New(core.CodeUnauthenticated), "auth_failed")
+			writeMFAError(core.New(core.CodeUnauthenticated), "auth_failed")
 			return
 		}
 		result, appErr := svc.VerifyMFA(r.Context(), identity.VerifyMFAInput{
 			ChallengeToken: challengeToken, TOTPCode: req.TOTPCode,
 		})
 		if appErr != nil {
-			if appErr.Code == core.CodeUnauthenticated || appErr.Code == core.CodeFeatureDisabled {
-				identity.ClearCookie(w, identity.PreAuthCookieName, true)
-			}
 			outcome := ""
 			if appErr.Code == core.CodeUnauthenticated {
 				outcome = "auth_failed"
 			}
-			writeAuthError(w, r, appErr, outcome)
+			writeMFAError(appErr, outcome)
 			return
 		}
 		// 成功：清除预认证 Cookie，写入全新会话与由其派生的 CSRF Cookie（轮换）。

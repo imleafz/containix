@@ -59,7 +59,7 @@ func WithSecuritySettingsProvider(p SecuritySettingsProvider) Option {
 	}
 }
 
-// WithMFAEvaluator 覆盖 MFA 需求判定实现（#51 可注入正式判定）。
+// WithMFAEvaluator 覆盖 MFA 需求判定实现（默认 StoreMFAEvaluator 读取 user_totp.enabled）。
 func WithMFAEvaluator(e MFAEvaluator) Option {
 	return func(c *serviceConfig) {
 		if e != nil {
@@ -105,8 +105,9 @@ func WithAvatarStore(s AvatarStore) Option {
 	}
 }
 
-// WithTOTPVerifier 注入 TOTP 校验实现（#51 TOTP 服务落地后由组合根注入）。
-// 未注入且 security.otp_enabled=true 且用户已启用 TOTP 时，自助改密按 503 fail-closed。
+// WithTOTPVerifier 注入 TOTP 校验实现（生产组合根可通过 WithBuiltinTOTPVerifier
+// 使用同包实现，或注入自定义 TOTPVerifier）；未注入且 security.otp_enabled=true
+// 且用户已启用 TOTP 时，自助改密按 503 fail-closed。
 func WithTOTPVerifier(v TOTPVerifier) Option {
 	return func(c *serviceConfig) {
 		if v != nil {

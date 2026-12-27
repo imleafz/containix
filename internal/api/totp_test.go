@@ -176,6 +176,16 @@ func validateTOTPContractResponse(t *testing.T, doc *contract.Document, method, 
 	}
 }
 
+type rejectRateLimiter struct{}
+
+func (rejectRateLimiter) AllowPreAuth(context.Context, *http.Request, httpx.RouteMeta, httpx.ClientInfo) httpx.RateLimitResult {
+	return httpx.RateLimitResult{Allowed: false, RetryAfter: 1}
+}
+
+func (rejectRateLimiter) AllowPrincipal(context.Context, *http.Request, httpx.RouteMeta, httpx.Principal) httpx.RateLimitResult {
+	return httpx.RateLimitResult{Allowed: true}
+}
+
 func totpAPICode(t *testing.T, secret string, offset time.Duration) string {
 	t.Helper()
 	code, err := identity.GenerateTOTPCode(secret, time.Now().Add(offset))
@@ -271,11 +281,13 @@ func TestTOTPDisabledFeatureAndKeyringFailClosedAPI(t *testing.T) {
 	}
 	// verify-mfa 在 otp_enabled=false 时拒绝。
 	preCSRF := preAuthCSRF()
+	preAuthCookie := &http.Cookie{Name: identity.PreAuthCookieName, Value: "cnxc_" + strings.Repeat("A", 43)}
 	rec := s.do(http.MethodPost, "/api/v1/auth/verify-mfa", `{"totp_code":"123456"}`,
-		[]*http.Cookie{{Name: identity.CSRFCookieName, Value: preCSRF}}, preCSRF)
+		[]*http.Cookie{preAuthCookie, {Name: identity.CSRFCookieName, Value: preCSRF}}, preCSRF)
 	if rec.Code != http.StatusForbidden || decodeAPIEnvelope(t, rec).Code != core.CodeFeatureDisabled {
 		t.Fatalf("verify-mfa when otp_enabled=false = %d body=%s", rec.Code, rec.Body.String())
 	}
+	assertPreAuthCookieCleared(t, rec)
 	validateTOTPContractResponse(t, doc, http.MethodPost, "/api/v1/auth/verify-mfa", rec)
 
 	// otp_enabled=true 但密钥环缺失：setup 503 fail-closed 且不写行。
@@ -607,6 +619,164 @@ func TestAdminTOTPUnbindPermissionsAuditAndFeatureGateAPI(t *testing.T) {
 	}
 }
 
+func assertPreAuthCookieCleared(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	c := cookiesFrom(rec)[identity.PreAuthCookieName]
+	if c == nil || c.Value != "" || c.MaxAge >= 0 || c.Expires.IsZero() || !c.Expires.Before(time.Now()) ||
+		!c.Secure || c.Path != "/" || c.Domain != "" || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("pre-auth cookie not cleared with secure deletion attributes: %+v (Set-Cookie=%v)", c, rec.Header().Values("Set-Cookie"))
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("failure response headers = Cache-Control:%q WWW-Authenticate:%q", rec.Header().Get("Cache-Control"), rec.Header().Get("WWW-Authenticate"))
+	}
+}
+
+// TestVerifyMFAClearsPreAuthCookieOnAllFailurePathsAPI 固化安全基线 §2.1/§2.4：
+// verify-mfa 的成功、失败（含输入校验 400/415/422、认证/挑战 401、特性/CSRF 403、
+// 限流 429）与过期场景均清除 __Host-containix_preauth，且保留 no-store/无挑战头。
+func TestVerifyMFAClearsPreAuthCookieOnAllFailurePathsAPI(t *testing.T) {
+	s := newTOTPAPITestServer(t, httpx.GateServices{})
+	s.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":true}}`)
+	user, _ := s.registerAndLogin("mfa-cookie-clear@example.com")
+	setup, appErr := s.svc.SetupTOTP(s.ctx, user.ID)
+	if appErr != nil {
+		t.Fatalf("SetupTOTP: %v", appErr)
+	}
+	preLogin, appErr := s.svc.Login(s.ctx, "mfa-cookie-clear@example.com", totpTestPassword)
+	if appErr != nil || preLogin.Session == nil {
+		t.Fatalf("pre-enable login: %+v %v", preLogin, appErr)
+	}
+	if _, appErr := s.svc.EnableTOTP(s.ctx, user.ID, preLogin.Session.ID, totpAPICode(t, setup.Secret, 0)); appErr != nil {
+		t.Fatalf("EnableTOTP: %v", appErr)
+	}
+	secret := setup.Secret
+	origin := "http://app.example.com"
+
+	newChallenge := func() (string, []*http.Cookie, string) {
+		t.Helper()
+		s.exec("UPDATE user_totp SET last_used_at = NULL WHERE user_id = ?", user.ID)
+		login, appErr := s.svc.Login(s.ctx, "mfa-cookie-clear@example.com", totpTestPassword)
+		if appErr != nil || !login.MFARequired || login.ChallengeToken == "" {
+			t.Fatalf("MFA login: %+v %v", login, appErr)
+		}
+		csrf := preAuthCSRF()
+		cookies := []*http.Cookie{
+			{Name: identity.PreAuthCookieName, Value: login.ChallengeToken},
+			{Name: identity.CSRFCookieName, Value: csrf},
+		}
+		return login.ChallengeToken, cookies, csrf
+	}
+	doRaw := func(contentType, body, csrfHeader string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, origin+"/api/v1/auth/verify-mfa", strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if csrfHeader != "" {
+			req.Header.Set(identity.CSRFHeaderName, csrfHeader)
+		}
+		req.Header.Set("Origin", origin)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		s.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 415 缺少 Content-Type。
+	_, cookies, csrf := newChallenge()
+	rec := doRaw("", `{"totp_code":"123456"}`, csrf, cookies)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("verify-mfa missing content-type = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+
+	// 400 非法 JSON。
+	rec = doRaw("application/json", `{"totp_code":`, csrf, cookies)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("verify-mfa malformed json = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+
+	// 422 服务层/字段校验失败（非 6 位数字）。
+	rec = doRaw("application/json", `{"totp_code":"12ab"}`, csrf, cookies)
+	if rec.Code != http.StatusUnprocessableEntity || decodeAPIEnvelope(t, rec).Code != core.CodeValidationError {
+		t.Fatalf("verify-mfa invalid code format = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+	// 422 未知查询参数。
+	req := httptest.NewRequest(http.MethodPost, origin+"/api/v1/auth/verify-mfa?foo=1", strings.NewReader(`{"totp_code":"123456"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(identity.CSRFHeaderName, csrf)
+	req.Header.Set("Origin", origin)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec = httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("verify-mfa unknown query = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+
+	// 403 网关 CSRF/Origin 失败（未到 handler）。
+	rec = doRaw("application/json", `{"totp_code":"123456"}`, "", cookies)
+	if rec.Code != http.StatusForbidden || decodeAPIEnvelope(t, rec).Code != core.CodeCSRFailed {
+		t.Fatalf("verify-mfa missing csrf = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+
+	// 403 特性关闭（handler 返回）。
+	s.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":false}}`)
+	rec = doRaw("application/json", `{"totp_code":"123456"}`, csrf, cookies)
+	if rec.Code != http.StatusForbidden || decodeAPIEnvelope(t, rec).Code != core.CodeFeatureDisabled {
+		t.Fatalf("verify-mfa feature disabled = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+	s.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":true}}`)
+
+	// 401 挑战过期：清除预认证 Cookie。
+	expiredToken, expiredCookies, expiredCSRF := newChallenge()
+	nowExpr := store.CurrentMillisExpr(s.st.Dialect())
+	s.exec("UPDATE auth_challenges SET expires_at = ("+nowExpr+") - 1000 WHERE token_hash = ?", identity.HashToken(expiredToken))
+	rec = doRaw("application/json", `{"totp_code":"`+totpAPICode(t, secret, 0)+`"}`, expiredCSRF, expiredCookies)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("verify-mfa expired challenge = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+
+	// 成功：清除预认证 Cookie，写入新会话/CSRF Cookie。
+	token, successCookies, successCSRF := newChallenge()
+	rec = doRaw("application/json", `{"totp_code":"`+totpAPICode(t, secret, 0)+`"}`, successCSRF, successCookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("verify-mfa success = %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+	if cookiesFrom(rec)[identity.SessionCookieName] == nil || cookiesFrom(rec)[identity.CSRFCookieName] == nil {
+		t.Fatalf("verify-mfa success missing rotated cookies: %v", rec.Result().Cookies())
+	}
+	if got := s.queryInt("SELECT COUNT(*) FROM auth_challenges WHERE token_hash = ? AND consumed_at IS NOT NULL", identity.HashToken(token)); got != 1 {
+		t.Fatal("verify-mfa success did not consume challenge")
+	}
+
+	// 429 网关限流：同样清除预授权 Cookie 并带 Retry-After。
+	rl := newTOTPAPITestServer(t, httpx.GateServices{RateLimiter: rejectRateLimiter{}})
+	oauth := preAuthCSRF()
+	req = httptest.NewRequest(http.MethodPost, origin+"/api/v1/auth/verify-mfa", strings.NewReader(`{"totp_code":"123456"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(identity.CSRFHeaderName, oauth)
+	req.Header.Set("Origin", origin)
+	req.AddCookie(&http.Cookie{Name: identity.PreAuthCookieName, Value: "cnxc_" + strings.Repeat("B", 43)})
+	req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: oauth})
+	rec = httptest.NewRecorder()
+	rl.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("verify-mfa rate limited = %d headers=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
+	}
+	assertPreAuthCookieCleared(t, rec)
+}
+
 func TestVerifyMFAAPIFlowAttemptsCookiesConcurrency(t *testing.T) {
 	s := newTOTPAPITestServer(t, httpx.GateServices{})
 	s.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":true,"single_session":true}}`)
@@ -798,5 +968,55 @@ func TestVerifyMFAAPIFlowAttemptsCookiesConcurrency(t *testing.T) {
 	// 仅一个活跃会话（single_session）。
 	if got := s.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ? AND revoked_at IS NULL", user.ID); got != 1 {
 		t.Fatalf("active sessions after concurrent verify-mfa = %d, want 1", got)
+	}
+}
+
+func TestAdminSelfUnbindClearsAuthCookiesAPI(t *testing.T) {
+	s := newTOTPAPITestServer(t, httpx.GateServices{})
+	s.writeSettings(`{"security":{"registration_enabled":true,"otp_enabled":true}}`)
+	user, _ := s.registerAndLogin("self-unbind@example.com")
+	setup, appErr := s.svc.SetupTOTP(s.ctx, user.ID)
+	if appErr != nil {
+		t.Fatalf("SetupTOTP: %v", appErr)
+	}
+	preLogin, appErr := s.svc.Login(s.ctx, "self-unbind@example.com", totpTestPassword)
+	if appErr != nil || preLogin.Session == nil {
+		t.Fatalf("pre-enable login: %+v %v", preLogin, appErr)
+	}
+	enabled, appErr := s.svc.EnableTOTP(s.ctx, user.ID, preLogin.Session.ID, totpAPICode(t, setup.Secret, 0))
+	if appErr != nil {
+		t.Fatalf("EnableTOTP: %v", appErr)
+	}
+	cookies, csrf := sessionAuthCookies(enabled.Session)
+	s.audit.reset()
+	rec := s.do(http.MethodDelete, "/api/v1/users/"+user.ID+"/totp", "", cookies, csrf)
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("self admin unbind = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Clear-Site-Data") != identity.ClearSiteDataValue || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("self admin unbind headers = %v", rec.Header())
+	}
+	cleared := cookiesFrom(rec)
+	for _, name := range []string{identity.SessionCookieName, identity.CSRFCookieName, identity.PreAuthCookieName} {
+		c := cleared[name]
+		if c == nil || c.Value != "" || c.MaxAge >= 0 || c.Expires.IsZero() || !c.Expires.Before(time.Now()) ||
+			!c.Secure || c.Path != "/" || c.Domain != "" || c.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("self admin unbind did not clear cookie %s: %+v", name, c)
+		}
+	}
+	if cleared[identity.SessionCookieName].HttpOnly != true || cleared[identity.CSRFCookieName].HttpOnly != false ||
+		cleared[identity.PreAuthCookieName].HttpOnly != true {
+		t.Fatalf("self admin unbind cookie HttpOnly flags drifted: %+v", cleared)
+	}
+	if s.queryInt("SELECT COUNT(*) FROM user_totp WHERE user_id = ?", user.ID) != 0 {
+		t.Fatal("self admin unbind left user_totp row")
+	}
+	if _, err := s.svc.ValidateSession(s.ctx, enabled.Session.Token); err == nil {
+		t.Fatal("self admin unbind left old session valid")
+	}
+	events := s.audit.snapshot()
+	if len(events) != 1 || events[0].Action != identity.AuditActionTOTPAdminReset ||
+		events[0].ActorID != user.ID || events[0].ResourceID != user.ID {
+		t.Fatalf("self admin unbind audit = %+v", events)
 	}
 }

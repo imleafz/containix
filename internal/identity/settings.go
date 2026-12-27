@@ -51,7 +51,7 @@ func (p StoreSecuritySettingsProvider) SecuritySettings(ctx context.Context) (Se
 }
 
 // StoreMFAEvaluator 从 user_totp.enabled 判断登录是否需要 TOTP 预认证。
-// 仅读取启用标记，不验证 TOTP 码、不消费挑战（#51 承接）。
+// 仅读取启用标记；TOTP 码校验与挑战消费由同包 totp.go（#51）实现。
 type StoreMFAEvaluator struct {
 	DB store.DB
 }
