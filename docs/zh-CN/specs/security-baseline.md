@@ -5,6 +5,8 @@
 > 状态：**草案，待评审**（issue #32）。本文是 #32 的规范常量与规则表，不表示任何能力已实现或已评审通过。相关决策与理由见 [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md)、[ADR 0017](../adr/0017-authorization-access-surface-and-denial.md)、[ADR 0018](../adr/0018-transport-content-and-security-headers.md)。
 >
 > 关系：产品范围见[产品规格](../spec.md)，功能面与路由见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)，数据不变量见[数据模型](../data-model.md)，架构概览见[系统架构](../architecture.md)。实现由 #49/#50/#51/#52/#53/#54/#57/#58/#60/#69/#42/#43/#121/#122/#124 等承接；错误外壳、线级错误码全集、分页/并发/幂等与 htmx 响应约定由 #33 定稿（[API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，草案，待评审），本文给出状态码与拒绝语义并与该契约保持一致。
+>
+> 当前落地状态（不改变草案状态与其余章节的规范效力）：#49 已落地本地认证/会话服务（`internal/identity`）、Argon2id 口令哈希（`internal/crypto`，锁定 `golang.org/x/crypto v0.62.0`）、AUTH-01 的注册/登录/me/登出/全部登出路由与 `httpx.Authenticator` session 模式；`verify-mfa`/TOTP 由 #51、完整 CSRF/Origin 会话中间件由 #50、限流由 #54 承接（见 [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md) 实现注记）。
 
 ## 1. 令牌、哈希与凭据格式
 
@@ -83,7 +85,7 @@
 ### 3.1 口令
 
 - 新口令策略：12–128 个 Unicode 标量值且 UTF-8 编码不超过 1024 字节；不截断、不裁剪首尾空格；允许所有 Unicode 字符与空格；不强制大小写/数字/符号组合；不做定期强制轮换；注册、改密、重置统一执行。登录仅执行最大长度保护并验证既有哈希。
-- 哈希参数锁定：Argon2id，`m=65536` KiB（64 MiB）、`t=3`、`p=4`、盐 16 字节随机、输出 32 字节；存储为 PHC 字符串 `$argon2id$v=19$m=65536,t=3,p=4$<salt_b64>$<hash_b64>`（base64 raw 标准字母表无填充）。依据 RFC 9106 第二推荐配置，高于 OWASP 最低配置（19 MiB、t=2、p=1）。Go 实现使用 `golang.org/x/crypto/argon2` 的 `IDKey`（2026-12-25 官方文档最新 v0.62.0；实际锁定版本由 #49 引入 `go.mod`/`go.sum` 时记录）。
+- 哈希参数锁定：Argon2id，`m=65536` KiB（64 MiB）、`t=3`、`p=4`、盐 16 字节随机、输出 32 字节；存储为 PHC 字符串 `$argon2id$v=19$m=65536,t=3,p=4$<salt_b64>$<hash_b64>`（base64 raw 标准字母表无填充）。依据 RFC 9106 第二推荐配置，高于 OWASP 最低配置（19 MiB、t=2、p=1）。Go 实现使用 `golang.org/x/crypto/argon2` 的 `IDKey`（2026-12-25 查阅 v0.62.0；2026-12-27 经 pkg.go.dev 与 Go 模块代理核对官方最新稳定版为 v0.62.0、2026-12-15 发布；#49 已在 `go.mod`/`go.sum` 锁定 `golang.org/x/crypto v0.62.0`）。
 - 验证成功但参数低于当前默认值时，在登录事务外重新哈希并更新 `password_hash`。不存在、已停用、已删除与 SSO 空 `password_hash` 用户统一使用同参数预计算 dummy Argon2id 哈希验证并返回相同 401，避免时序与状态枚举。服务端限制并发口令哈希计算数量（如信号量上限），防止登录端点成为内存/CPU 放大器；认证档限流必须同时生效。
 - 口令修改与管理员重置：自助改密 `POST /api/v1/profile/password` 需验证当前口令（`security.otp_enabled=true` 且用户已启用 TOTP 时还需有效 TOTP）；管理员通过 `POST /api/v1/users/{id}/reset-password` 设置符合策略的新口令需 `user:update`，写强制审计；两者均递增 `session_generation`、按第 2.2 节吊销全部旧会话、**不签发新会话并清除 Cookie，要求用户重新登录**。**v0.1.0 不提供公开自助密码重置（忘记密码）页面、端点、邮件/短信投递或令牌流程**；`auth_challenges` 的 `password_reset` 取值仅为 schema 保留，service 不创建、不消费；账户口令恢复路径仅管理员重置或运维急救流程。
 - SSO 用户允许 `password_hash` 为空字符串表示未设置本地口令，此时本地口令登录一律失败（不提供空口令绕过）。

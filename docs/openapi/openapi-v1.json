@@ -141,6 +141,508 @@
         "x-containix-max-body-bytes": 1048576
       }
     },
+    "/api/v1/auth/login": {
+      "post": {
+        "operationId": "login",
+        "summary": "本地口令登录",
+        "description": "公开登录；失败统一 401（dummy Argon2id 抗枚举）。普通成功设置会话与 CSRF Cookie；启用 TOTP 且 otp_enabled=true 时返回 mfa_required=true 与 mfa_login 挑战，不创建会话。",
+        "tags": [
+          "auth"
+        ],
+        "requestBody": {
+          "description": "本地登录请求体（严格 JSON；未知字段 422；认证端点请求体上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthLoginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuthLoginData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [],
+        "x-containix-route-id": "api.auth.login",
+        "x-containix-operation-id": "login",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "auth"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "登出当前会话",
+        "description": "无有效会话时幂等返回 204（不要求 CSRF）；有效会话时校验 CSRF/Origin、吊销当前会话（reason=logout）、清除 Cookie 并返回 Clear-Site-Data。",
+        "tags": [
+          "auth"
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [],
+        "x-containix-route-id": "api.auth.logout",
+        "x-containix-operation-id": "logout",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "auth"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/auth/logout-all": {
+      "post": {
+        "operationId": "logoutAll",
+        "summary": "登出全部会话",
+        "description": "吊销当前用户全部活跃会话（reason=logout_all）；无有效会话时幂等返回 204（不要求 CSRF）；清除 Cookie 并返回 Clear-Site-Data。",
+        "tags": [
+          "auth"
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [],
+        "x-containix-route-id": "api.auth.logout_all",
+        "x-containix-operation-id": "logoutAll",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "auth"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "operationId": "getMe",
+        "summary": "获取当前登录用户",
+        "description": "需要有效 Cookie 会话；返回当前用户安全公开字段，不返回口令哈希或令牌。",
+        "tags": [
+          "auth"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuthUser"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.auth.me",
+        "x-containix-operation-id": "getMe",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "auth"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/auth/register": {
+      "post": {
+        "operationId": "register",
+        "summary": "注册本地用户",
+        "description": "公开注册；无用户时为首管理员引导（自动授予 platform_admin），否则需 security.registration_enabled=true。成功返回 201 与用户资源，不自动签发会话。",
+        "tags": [
+          "auth"
+        ],
+        "requestBody": {
+          "description": "本地注册请求体（严格 JSON；未知字段 422；认证端点请求体上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthRegisterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            },
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuthUser"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [],
+        "x-containix-route-id": "api.auth.register",
+        "x-containix-operation-id": "register",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "auth"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
     "/api/v1/version": {
       "get": {
         "operationId": "getVersion",
@@ -330,6 +832,144 @@
           "path",
           "permission",
           "scope"
+        ],
+        "type": "object"
+      },
+      "AuthLoginData": {
+        "additionalProperties": true,
+        "description": "登录成功 data：普通登录包含 user；MFA 分支包含 challenge_token 与 challenge_expires_at，不创建会话。",
+        "properties": {
+          "challenge_expires_at": {
+            "description": "预认证挑战过期时间；仅 mfa_required=true 时返回。",
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "challenge_token": {
+            "description": "mfa_login 一次性预认证挑战令牌（cnxc_ + 32 字节 base64url）；仅 mfa_required=true 时返回，绝不写日志。",
+            "minLength": 1,
+            "type": "string"
+          },
+          "mfa_required": {
+            "description": "是否需要完成 TOTP 预认证（POST /api/v1/auth/verify-mfa，由 #51 提供）。",
+            "type": "boolean"
+          },
+          "user": {
+            "$ref": "#/components/schemas/AuthUser",
+            "description": "登录成功的用户安全公开对象；mfa_required=true 时省略。"
+          }
+        },
+        "required": [
+          "mfa_required"
+        ],
+        "type": "object"
+      },
+      "AuthLoginRequest": {
+        "additionalProperties": false,
+        "description": "本地登录请求体；严格 JSON，未知字段返回 422。",
+        "properties": {
+          "email": {
+            "description": "登录邮箱（归一化小写查找）。",
+            "maxLength": 254,
+            "minLength": 1,
+            "type": "string"
+          },
+          "password": {
+            "description": "口令原文（不裁剪；UTF-8 超过 1024 字节返回 422）。",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "password"
+        ],
+        "type": "object"
+      },
+      "AuthRegisterRequest": {
+        "additionalProperties": false,
+        "description": "本地注册请求体；严格 JSON，未知字段返回 422。",
+        "properties": {
+          "display_name": {
+            "description": "可选显示名（去首尾空白，最多 100 个字符）。",
+            "maxLength": 100,
+            "type": "string"
+          },
+          "email": {
+            "description": "注册邮箱，服务端去首尾空白、转小写并校验 ASCII 格式；数据库内唯一。",
+            "maxLength": 254,
+            "minLength": 1,
+            "type": "string"
+          },
+          "password": {
+            "description": "新口令：12–128 个 Unicode 标量值且 UTF-8 不超过 1024 字节；不裁剪首尾空格。",
+            "maxLength": 128,
+            "minLength": 12,
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "password"
+        ],
+        "type": "object"
+      },
+      "AuthUser": {
+        "additionalProperties": true,
+        "description": "认证域安全公开用户对象；不含 password_hash 或任何口令/令牌。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "maxLength": 254,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "is_active": {
+            "type": "boolean"
+          },
+          "last_login_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password_changed_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "display_name",
+          "email",
+          "id",
+          "is_active",
+          "last_login_at",
+          "password_changed_at",
+          "updated_at"
         ],
         "type": "object"
       },

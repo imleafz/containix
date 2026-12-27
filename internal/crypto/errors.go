@@ -45,4 +45,8 @@ var (
 	ErrMACInvalid = errors.New("crypto: mac invalid")
 	// ErrRetiredData 表示数据仍引用退役/移除的密钥。
 	ErrRetiredData = errors.New("crypto: data references retired key")
+	// ErrPasswordTooLong 表示口令输入超过安全基线最大字节上限。
+	ErrPasswordTooLong = errors.New("crypto: password too long")
+	// ErrPasswordHashInvalid 表示 PHC 口令哈希字符串非法或参数不受支持。
+	ErrPasswordHashInvalid = errors.New("crypto: password hash invalid")
 )

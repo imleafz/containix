@@ -28,6 +28,7 @@ import (
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/ui"
@@ -45,6 +46,7 @@ type serverOptions struct {
 	now          func() time.Time
 	baseline     *metrics.Baseline
 	gates        httpx.GateServices
+	identity     *identity.Service
 	routeSetup   func(*httpx.Registry) error
 	assets       *ui.Assets
 }
@@ -76,6 +78,12 @@ func WithMetrics(b *metrics.Baseline) Option {
 // 未注入的认证、授权与模块门控按 fail-closed 处理。
 func WithGateServices(gs httpx.GateServices) Option {
 	return func(o *serverOptions) { o.gates = gs }
+}
+
+// WithIdentity 注入本地认证服务（AUTH-01）：作为默认 httpx.Authenticator（session 模式）、
+// Cookie 失效清理器与 /api/v1/auth/* 服务实现。app.NewWithStore 组合根自动注入。
+func WithIdentity(svc *identity.Service) Option {
+	return func(o *serverOptions) { o.identity = svc }
 }
 
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
@@ -201,11 +209,14 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	gateServices := so.gates
 	// RateLimiter 未注入是 #54 落地前的临时占位（不计数）；#54 上线后生产组合根必须在
 	// 启动时强制校验 gateServices.RateLimiter != nil（未配置则 fail-closed）并注入真实限流器。
+	if gateServices.Authenticator == nil && so.identity != nil {
+		gateServices.Authenticator = so.identity
+	}
 	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator}
-	// 过渡期公开表单 double-submit CSRF 校验（仅放行 #45 注册页面动作，其余 fail-closed）；
-	// #50/#55 落地会话后由组合根注入会话派生 HMAC 校验器替换。
+	// 认证域 CSRF（会话派生 HMAC / 预认证 double-submit）与 #45 过渡期页面表单校验组合；
+	// #50 落地完整会话/页面 CSRF 中间件后可替换/简化。
 	if gateServices.CSRFValidator == nil {
-		gateServices.CSRFValidator = csrf.Validator{}
+		gateServices.CSRFValidator = compositeCSRFValidator{identity.CSRFValidator{}, csrf.Validator{}}
 	}
 	assets := ui.Assets{}
 	if so.assets != nil {
@@ -257,7 +268,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 
 	var routes http.Handler = reg
 	if cfg.Role.ServesUsers() {
-		if err := RegisterAPIRoutes(reg); err != nil {
+		if err := registerAPIRoutes(reg, so.identity); err != nil {
 			return nil, err
 		}
 		if err := registerUIRoutes(reg, uiDeps, log); err != nil {
@@ -308,8 +319,14 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 // RegisterAPIRoutes 注册全部进入公开 OpenAPI 契约的业务路由（api/sse/ws/machine）。
 // newRuntime 与 #62 的 tools/openapigen、tools/openapicheck 共用这一入口，避免维护
 // 第二份路由清单；下游新增 API 路由须同时调用 contract.MustRegister 注册契约描述符。
+// 认证路由以 nil 服务注册（供契约生成/校验读取完整 RouteMeta）；生产组合根通过
+// registerAPIRoutes 注入 identity.Service。
 func RegisterAPIRoutes(reg *httpx.Registry) error {
 	return api.Register(reg)
+}
+
+func registerAPIRoutes(reg *httpx.Registry, identitySvc *identity.Service) error {
+	return api.RegisterWithIdentity(reg, identitySvc)
 }
 
 type discardWriter struct{}
@@ -621,6 +638,18 @@ func unauthorized(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
 }
 
+// compositeCSRFValidator 依次尝试多个校验器；任一返回 true 即通过（fail-closed 默认拒绝）。
+type compositeCSRFValidator []httpx.CSRFValidator
+
+func (c compositeCSRFValidator) Validate(ctx context.Context, r *http.Request, principal httpx.Principal) bool {
+	for _, validator := range c {
+		if validator != nil && validator.Validate(ctx, r, principal) {
+			return true
+		}
+	}
+	return false
+}
+
 // serverAuthenticator 在内置探针/内部令牌认证之上委托下游认证实现（#49/#57/#63）。
 type serverAuthenticator struct {
 	cfg  config.Config
@@ -667,6 +696,14 @@ func bearerMatches(r *http.Request, token string) bool {
 	}
 	got, ok := httpx.ParseBearerToken(r)
 	return ok && httpx.BearerTokenEqual(got, token)
+}
+
+// ClearSessionCookie 将 Cookie 清理能力透传给下游 Authenticator（例如 identity.Service），
+// 保证网关在会话无效/过期/吊销时能够清除 __Host- 会话 Cookie。
+func (a serverAuthenticator) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if cleaner, ok := a.next.(httpx.SessionCookieCleaner); ok && cleaner != nil {
+		cleaner.ClearSessionCookie(w, r)
+	}
 }
 
 func probeRouteMeta(ep opsbaseline.Endpoint) httpx.RouteMeta {

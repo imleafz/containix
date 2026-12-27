@@ -487,7 +487,7 @@ func TestAccessSurfaceAuthScopeValidationAndFiltering(t *testing.T) {
 	if data.Scope != "environment" || data.EnvID == nil || *data.EnvID != testUUIDv7 || data.TeamID != nil {
 		t.Fatalf("env scope data = %+v", data)
 	}
-	if strings.Join(data.Allowed, ",") != "api.version.get,fragment.environment.panel,page.environment.helm,page.home,page.session.only" {
+	if strings.Join(data.Allowed, ",") != "api.auth.login,api.auth.logout,api.auth.logout_all,api.auth.me,api.auth.register,api.version.get,fragment.environment.panel,page.environment.helm,page.home,page.session.only" {
 		t.Fatalf("env scope allowed = %v", data.Allowed)
 	}
 	otherID := "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a11"

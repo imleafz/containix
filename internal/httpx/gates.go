@@ -44,6 +44,13 @@ type Authenticator interface {
 	Authenticate(ctx context.Context, r *http.Request, meta RouteMeta, mode AuthMethod) (Principal, error)
 }
 
+// SessionCookieCleaner 由 Authenticator 可选实现：当 Cookie 会话缺失/无效/过期/吊销时
+// （安全基线 §2.2：任一校验失败按未认证处理并清除 Cookie）由网关调用清除会话 Cookie。
+// 混合凭据请求不调用；授权/CSRF 失败不调用。
+type SessionCookieCleaner interface {
+	ClearSessionCookie(w http.ResponseWriter, r *http.Request)
+}
+
 // ModuleGate 判定路由声明的 modules.* 是否开启（#58 等实现）。
 // 返回 false 或任意错误都按关闭处理：认证前返回与未注册路由一致的 404。
 type ModuleGate interface {
@@ -287,6 +294,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	// 3. 认证（混合凭据/缺失/无效一律 401；HTML 整页 GET 可 303 登录）。
 	principal, appErr := g.authenticate(r, meta)
 	if appErr != nil {
+		g.clearInvalidSessionCookie(w, r, meta)
 		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
 		if meta.HasAuditToken(AuditTokenAuth) || meta.HasAuditToken(AuditTokenDenial) {
@@ -302,6 +310,9 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		if st := StateFromContext(r.Context()); st != nil {
 			st.SetActor(principal.ActorType, principal.ActorID)
 		}
+	} else if meta.Auth == MetaAuthPublic {
+		// 公开路由（含登录/登出）携带的会话 Cookie 无效时按匿名处理并清除残留 Cookie。
+		g.clearInvalidSessionCookie(w, r, meta)
 	}
 
 	// 4. CSRF/Origin：仅 csrf=required 的非安全方法；API Key 生效认证跳过 CSRF。
@@ -458,6 +469,40 @@ func hasSessionCookie(r *http.Request) bool {
 	}
 	_, err := r.Cookie(sessionCookieName)
 	return err == nil
+}
+
+// clearInvalidSessionCookie 仅在会话 Cookie 实际参与本次认证判定时通知可选清理器清除 Cookie：
+//   - auth=public：公开路由携带的残留/无效会话 Cookie 需清理；
+//   - auth=session：会话 Cookie 是唯一凭据；
+//   - auth=session_or_api_key：仅当本次选择 Cookie 路径（无 Authorization/混合凭据）时；
+//   - auth=api_key/machine_token/internal_token/ops_token/none：会话 Cookie 未参与认证，
+//     不得因这些路由的认证失败误清有效会话/CSRF Cookie（例如带会话 Cookie 访问 /metrics）。
+func (g *gateEnv) clearInvalidSessionCookie(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
+	if g == nil || g.services.Authenticator == nil || r == nil {
+		return
+	}
+	if !sessionCookieChecked(r, meta) {
+		return
+	}
+	cleaner, ok := g.services.Authenticator.(SessionCookieCleaner)
+	if !ok || cleaner == nil {
+		return
+	}
+	cleaner.ClearSessionCookie(w, r)
+}
+
+func sessionCookieChecked(r *http.Request, meta RouteMeta) bool {
+	if !hasSessionCookie(r) || hasMixedCredentials(r) {
+		return false
+	}
+	switch meta.Auth {
+	case MetaAuthPublic, MetaAuthSession:
+		return true
+	case MetaAuthSessionOrAPIKey:
+		return !hasAuthorizationHeader(r)
+	default:
+		return false
+	}
 }
 
 func hasAuthorizationHeader(r *http.Request) bool {

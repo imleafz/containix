@@ -20,6 +20,15 @@
 - **break-glass**：保留 `X-Containix-Elevation-Reason` 与 `X-Containix-Elevation-Seconds`，仅平台管理员的用户会话可用，单请求生效、不持久化；`Reason` 1–200 个可打印字符，`Seconds` 缺省 300、范围 1–900；缺失/非法返回 403 `ELEVATION_REQUIRED`；不绕过模块门控、环境策略（`allow_node_file_write` 对平台管理员同样生效）、CSRF 或授权，每次使用写审计。不得用 API Key 或无会话的机器凭据触发。
 - **SSO 边界**：OIDC/LDAP/SAML/SCIM 由 M6（#125–#129）实现，不改变本地会话/CSRF/授权模型；OIDC 强制授权码 + PKCE S256、state/nonce 一次性、issuer/JWKS 校验、回调仅返回一次性兑换码（60s）；LDAP 强制 TLS 证书校验；SAML 仅 SP 发起、签名/时间窗/重放去重；SCIM 独立 `cnxt_` token；均不按邮箱自动绑定，组只映射团队，SSO 用户最终建立不透明本地会话。SSO 用户 `password_hash` 为空表示禁用本地口令登录。
 
+## 实现注记（#49，2026-12-27）
+
+- **口令哈希**：`internal/crypto` 标准 provider 注册 `argon2id` 能力（`PasswordHasher`），引入并锁定 `golang.org/x/crypto v0.62.0`（2026-12-15 发布；经 `proxy.golang.org` `@latest` 与 pkg.go.dev 官方页面核对；BSD-3-Clause）。`PasswordHasher` 使用 `argon2.IDKey` 与安全基线 §3.1 锁定参数，生成/严格解析 PHC 字符串（拒绝未知算法/版本、非法参数、非规范 base64 与填充），`Verify` 对低于默认参数返回 `needsRehash=true`，口令超 1024 字节返回 `ErrPasswordTooLong`，随机源失败 fail-closed。
+- **认证服务**：`internal/identity` 实现邮箱归一化（ASCII 小写、唯一）、口令策略 12–128 个 Unicode 标量值且 ≤1024 字节（不裁剪）、并发 KDF 信号量（默认 4）、预计算同参数 dummy 哈希、注册与首管理员引导（首个用户自动分配内置 `platform_admin` 角色、`role_permissions` `*` 与 `user_roles`，由 #57 复用/固定模板；`system_settings` 行缺失时 `registration_enabled`/`single_session`/`otp_enabled` 默认 false，设置不可读 fail-closed 503；注册成功返回 201 + 用户资源，不自动签发会话）、本地登录（四类失败统一 401/dummy 验证、低参数重哈希、`single_session`）、不透明 Cookie 会话（`cnxs_` + 32 字节随机；库内仅存 SHA-256 hex；`__Host-containix_session` 会话 Cookie；绝对 12h/空闲 60m/`last_seen_at` 5m 节流与 NULL 回退 `created_at`，全部使用数据库时间；校验顺序与代际/停用/软删除/吊销原因常量）、登出/全部登出幂等 204 语义与 `Clear-Site-Data`、会话轮换 `RotateSession`（旧会话吊销条件更新影响 1 行才签发新会话，并发轮换仅一个成功）、管理员重置密码服务（校验口令策略、同事务递增 `session_generation`、吊销全部会话 `admin_reset`、不签发会话、不创建 `password_reset` 挑战）。#51/#53/#125 可复用 `IssueSessionTx`/`RevokeSession`/`RevokeUserSessions`/`AuditSink`/`SecuritySettingsProvider`/`MFAEvaluator` 扩展点。
+- **登录 MFA 分支**：`security.otp_enabled=true` 且 `user_totp.enabled=1` 时不创建会话，签发 `auth_challenges(purpose=mfa_login)`（`cnxc_` + 32 字节随机、库内 SHA-256、5 分钟、`attempts=0`）并返回挑战令牌（handler 同时写 `__Host-containix_preauth` Cookie）；不实现 TOTP 校验/挑战消费，`POST /api/v1/auth/verify-mfa` 由 #51 注册。
+- **路由与网关**：新增并注册 `api.auth.register`（`register`）、`api.auth.login`（`login`）、`api.auth.me`（`getMe`）、`api.auth.logout`（`logout`）、`api.auth.logout_all`（`logoutAll`），均声明完整 `RouteMeta`（公开认证路由 `csrf=required`、`rate_limit=auth`、`audit=["auth"]`、`scope=self`；`/auth/me` 为 `session`、`rate_limit=api_default`、`audit=["auth"]`）；无 `/auth/refresh`、无公开自助密码重置。`internal/identity.Service` 实现 `httpx.Authenticator` 的 session 模式与可选 `httpx.SessionCookieCleaner`（仅在会话 Cookie 实际参与认证判定时清除无效/过期/吊销 Cookie：`auth=public` 残留 Cookie、`auth=session`、`auth=session_or_api_key` 且选择 Cookie 路径；`api_key`/`machine_token`/`internal_token`/`ops_token`/`none` 路由认证失败不误清有效会话/CSRF Cookie），由 `app.NewWithStore` 通过 `server.WithIdentity` 默认注入并作为默认认证器；`identity.CSRFValidator` 实现认证路由的预认证 double-submit 与会话派生 HMAC CSRF 校验，与 #45 过渡页面校验器组合；完整 CSRF/Origin 中间件由 #50 替换/完善。
+- **契约集成**：#62 合入后已为 AUTH-01 五条路由注册 `AuthRegisterRequest`/`AuthLoginRequest`/`AuthUser`/`AuthLoginData` DTO 与 `OperationDescriptor`（register 201 + `Location`/`AuthUser`；login 200 `AuthLoginData`，普通登录含 `user`，MFA 分支含 `challenge_token`/`challenge_expires_at`；me 200 `AuthUser`；logout/logout-all 204 无响应体），`internal/contract` 生成器对 204/304/101/HEAD 无体成功响应不再补默认 EnvelopeContent；`docs/openapi/openapi-v1.json` 已重新生成并通过 `mise run openapi-check` 双向覆盖校验。仍待下游：#50 完整会话/CSRF 中间件、#51 TOTP/verify-mfa、#53 管理端路由（含 `POST /api/v1/users/{id}/reset-password` 调用 `AdminResetPassword` 并清除 Cookie）、#55 登录/注册页面。
+- **测试**：`internal/crypto/password_argon2_test.go`（PHC 格式/锁定参数/重哈希/非法 PHC/随机失败）、`internal/identity`（SQLite 与 `CONTAINIX_TEST_POSTGRES_DSN` PostgreSQL 双方言：归一化/口令策略/首管理员与注册开关/并发首注册/登录统一失败与 dummy/时序与 KDF 并发信号量/会话绝对与空闲过期/NULL 回退/节流/代际/单会话/吊销/登出/轮换/管理员重置/MFA 挑战/CSRF Cookie 属性/审计钩子无秘密）、`internal/api/auth_test.go`（AUTH-01 路由元数据、CSRF/Origin、严格 JSON、完整注册/登录/me/登出/全部登出/MFA 挑战流程与不泄露）、`internal/server` 默认注入与 `internal/app` 组合根集成测试。
+
 ## 备选方案
 
 - 保留 JWT/自包含令牌：无浏览器 SPA 消费方，吊销与代际需额外黑名单且易失效，ADR 0004 已否决；本 ADR 不引入双令牌或 refresh。
@@ -36,7 +45,7 @@
 - 反向代理必须提供 HTTPS、准确客户端 IP 与转发协议头，并配置可信代理 CIDR；否则 Secure Cookie、Origin 判定与限流 IP 维度会出错（部署文档已同步说明）。
 - 每个请求至少查一次会话/API Key 与用户状态（可请求内 memoize，不跨请求缓存），带来数据库读放大；换取即时吊销与无粘性副本。
 - 登录端点使用 64 MiB Argon2id 并需限制并发；两阶段限流（预认证 IP/账号兜底 + 认证后主体档）与四类失败登录统一 dummy 校验共同缓解撞库与枚举。管理员丢失 TOTP 且无其他管理员时需运维介入，属已文档化风险。
-- 下游实现与测试：会话/Cookie/CSRF/登录/TOTP 由 #49/#50/#51/#54，API Key 由 #57/#64，SSO 由 #125–#129；验收断言见安全基线第 11 节，均需纳入 `mise run verify`。
+- 下游实现与测试：#49 已落地本地认证/会话服务、Argon2id 口令哈希与 AUTH-01 路由（verify-mfa/TOTP 仍由 #50/#51，完整会话/CSRF 中间件由 #50，限流由 #54），API Key 由 #57/#64，SSO 由 #125–#129；验收断言见安全基线第 11 节，均需纳入 `mise run verify`。
 - 未决/依赖：错误外壳、错误码与 htmx 响应约定由 [ADR 0019](./0019-api-contract-and-route-conventions.md) 与 API 契约规格定稿（草案，待评审）；#36/#38 汇总可信代理/公开源配置变量名；#35 统一 WS 帧/关闭码，#34/#45 做 htmx 浏览器验证；#41 提供信封加密。
 
 ## 来源
@@ -51,5 +60,5 @@
 - RFC 6750 Bearer Token Usage：https://www.rfc-editor.org/rfc/rfc6750.html
 - RFC 7636 PKCE：https://www.rfc-editor.org/rfc/rfc7636.html
 - Go 1.27.5 `net/http.CrossOriginProtection`：https://pkg.go.dev/net/http@go1.27.5#CrossOriginProtection
-- `golang.org/x/crypto/argon2`（2026-12-25 查阅 v0.62.0）：https://pkg.go.dev/golang.org/x/crypto/argon2
+- `golang.org/x/crypto/argon2`（2026-12-25 查阅 v0.62.0；2026-12-27 核对 pkg.go.dev 与 Go 模块代理 `@latest` 最新稳定版均为 v0.62.0，2026-12-15 发布；#49 已在 `go.mod`/`go.sum` 锁定 `golang.org/x/crypto v0.62.0`，BSD-3-Clause）：https://pkg.go.dev/golang.org/x/crypto@v0.62.0/argon2 · https://proxy.golang.org/golang.org/x/crypto/@v/v0.62.0.info
 - NIST SP 800-63B-4：https://pages.nist.gov/800-63-4/sp800-63b.html

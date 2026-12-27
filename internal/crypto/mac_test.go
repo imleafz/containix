@@ -177,7 +177,7 @@ func TestSuiteCapabilitiesAndDelegation(t *testing.T) {
 		t.Fatalf("ProviderID=%q", suite.ProviderID())
 	}
 	algs := suite.Algorithms()
-	if len(algs) != 4 {
+	if len(algs) != 5 {
 		t.Fatalf("Algorithms=%v", algs)
 	}
 	algs[0].ID = "mutated"
@@ -230,8 +230,12 @@ func TestSuiteCapabilitiesAndDelegation(t *testing.T) {
 	if _, err := suite.DeriveKey(AlgHKDFSHA256, key, nil, nil, 65); err == nil {
 		t.Fatal("DeriveKey length 65 unexpectedly succeeded")
 	}
-	if _, err := suite.PasswordHasher(AlgArgon2id); !errors.Is(err, ErrCapabilityUnsupported) {
-		t.Fatalf("PasswordHasher arg2id error=%v", err)
+	hasher, err := suite.PasswordHasher(AlgArgon2id)
+	if err != nil {
+		t.Fatalf("PasswordHasher argon2id: %v", err)
+	}
+	if hasher.ID() != AlgArgon2id {
+		t.Fatalf("PasswordHasher ID=%q", hasher.ID())
 	}
 	if _, err := suite.Sign(AlgEd25519, nil, nil); !errors.Is(err, ErrCapabilityUnsupported) {
 		t.Fatalf("Sign ed25519 error=%v", err)
@@ -254,7 +258,7 @@ func TestSuiteCapabilitiesAndDelegation(t *testing.T) {
 	if out, err := defaultSuite.RandomBytes(12); err != nil || len(out) != 12 {
 		t.Fatalf("default suite RandomBytes: len=%d err=%v", len(out), err)
 	}
-	if _, err := defaultSuite.PasswordHasher(AlgArgon2id); !errors.Is(err, ErrCapabilityUnsupported) {
+	if _, err := defaultSuite.PasswordHasher(AlgArgon2id); err != nil {
 		t.Fatalf("default suite PasswordHasher error=%v", err)
 	}
 
