@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCleanRelativePath(t *testing.T) {
@@ -164,6 +165,12 @@ func TestValidateReturnTo(t *testing.T) {
 	if got := LoginRedirectPath("/environments"); got != "/login?return_to=%2Fenvironments" {
 		t.Fatalf("LoginRedirectPath = %q", got)
 	}
+	// 安全的单层/双层编码仍可接受。
+	for _, ok := range []string{"/a%20b", "/a%2520b"} {
+		if got, err := ValidateReturnTo(ok); err != nil || got != ok {
+			t.Errorf("ValidateReturnTo(%q) = %q, %v", ok, got, err)
+		}
+	}
 	// 任意深度多层编码（4/6/8 层）的斜杠、反斜杠与控制字符都必须拒绝，避免固定轮数绕过。
 	for _, base := range []string{"/a%252525252Fb%zz", "/a%252525252Fb%", "/a%2Fb", "/a%5Cb", "/a%0Db", "/a%00b"} {
 		encoded := base
@@ -182,5 +189,50 @@ func TestValidateReturnTo(t *testing.T) {
 				t.Errorf("LoginRedirectPath(depth=%d) = %q, want fallback", depth, got)
 			}
 		}
+	}
+}
+
+func TestValidateReturnToBoundedLengthAndDecodeWork(t *testing.T) {
+	maxPath := "/" + strings.Repeat("a", MaxReturnToBytes-1)
+	if got, err := ValidateReturnTo(maxPath); err != nil || got != maxPath {
+		t.Fatalf("boundary return_to rejected: err=%v", err)
+	}
+	tooLong := maxPath + "a"
+	if _, err := ValidateReturnTo(tooLong); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("oversized return_to accepted: %v", err)
+	}
+	if _, err := ValidateEncodedReturnTo(tooLong); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("oversized encoded return_to accepted")
+	}
+	if got := LoginRedirectPath(tooLong); got != "/login?return_to=%2F" {
+		t.Fatalf("oversized LoginRedirectPath = %q", got)
+	}
+
+	// 1000 层嵌套编码（约 2 KiB，低于长度上限）必须快速 fail-closed 拒绝并回退 /。
+	nested := "/%" + strings.Repeat("25", 1000) + "2F"
+	start := time.Now()
+	for i := 0; i < 64; i++ {
+		if _, err := ValidateReturnTo(nested); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("deep nested return_to accepted: %v", err)
+		}
+		if _, err := ValidateEncodedReturnTo(nested); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("deep nested encoded return_to accepted")
+		}
+		if got := LoginRedirectPath(nested); got != "/login?return_to=%2F" {
+			t.Fatalf("deep nested LoginRedirectPath = %q", got)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("deep nested return_to validation took %s", elapsed)
+	}
+
+	// 分配量必须受长度/轮数预算约束，不能随嵌套深度线性增长。
+	allocs := testing.AllocsPerRun(10, func() {
+		_, _ = ValidateReturnTo(nested)
+		_, _ = ValidateEncodedReturnTo(tooLong)
+		_ = LoginRedirectPath(tooLong)
+	})
+	if allocs > 100 {
+		t.Fatalf("return_to validation allocations = %.1f, want <= 100", allocs)
 	}
 }

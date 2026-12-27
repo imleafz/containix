@@ -16,13 +16,13 @@ import (
 	"github.com/imleafz/containix/internal/ui/layout"
 )
 
-func newHandler() http.Handler {
+func newHandlerWithCSRFResolver(csrf func(http.ResponseWriter, *http.Request) string) http.Handler {
 	opts := httpx.Options{
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		HTMLErrorRenderer: errorpage.Renderer(errorpage.Options{
 			LocaleResolver: func(r *http.Request) string { return "zh-CN" },
 			ThemeResolver:  func(*http.Request) layout.Theme { return layout.ThemeDark },
-			CSRFResolver:   func(http.ResponseWriter, *http.Request) string { return "csrf-x" },
+			CSRFResolver:   csrf,
 			NavBuilder: func(locale, currentPath string) []layout.NavSection {
 				return []layout.NavSection{{ID: "system", Title: "系统", Items: []layout.NavItem{{ID: "page.home", Label: "总览", Href: "/"}}}}
 			},
@@ -47,6 +47,10 @@ func newHandler() http.Handler {
 			httpx.WriteError(w, r, core.New(core.CodeUnauthenticated), httpx.RequestID(r.Context()))
 		}
 	}))
+}
+
+func newHandler() http.Handler {
+	return newHandlerWithCSRFResolver(func(http.ResponseWriter, *http.Request) string { return "csrf-x" })
 }
 
 func TestErrorPageRendererContract(t *testing.T) {
@@ -140,6 +144,42 @@ func TestErrorFragmentAnd401Redirect(t *testing.T) {
 	if rec.Code != 401 || !strings.HasPrefix(rec.Header().Get("HX-Redirect"), "/login?return_to=") ||
 		rec.Header().Get("WWW-Authenticate") != "" || rec.Header().Get("HX-Trigger") != "" {
 		t.Fatalf("htmx 401 wrong: code=%d headers=%v", rec.Code, rec.Header())
+	}
+}
+
+func TestErrorPageCSRFResolverFailureFailsClosed500(t *testing.T) {
+	h := newHandlerWithCSRFResolver(func(http.ResponseWriter, *http.Request) string { return "" })
+	cases := []struct {
+		name   string
+		path   string
+		header map[string]string
+	}{
+		{"full page", "/404", nil},
+		{"htmx 401", "/401", map[string]string{"HX-Request": "true", "HX-Request-Type": "partial"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test"+tc.path, nil)
+			for k, v := range tc.header {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("error page with failing CSRF resolver = %d body=%s", rec.Code, rec.Body.String())
+			}
+			if len(rec.Result().Cookies()) != 0 {
+				t.Fatalf("error page failing CSRF resolver wrote cookies: %v", rec.Result().Cookies())
+			}
+			if rec.Header().Get("HX-Redirect") != "" || rec.Header().Get("HX-Trigger") != "" ||
+				rec.Header().Get("Location") != "" || rec.Header().Get("WWW-Authenticate") != "" ||
+				rec.Header().Get("Retry-After") != "" {
+				t.Fatalf("error page 500 leaked headers: %v", rec.Header())
+			}
+			if !strings.Contains(rec.Header().Get("Content-Type"), "text/plain") || rec.Body.String() != "500\n" {
+				t.Fatalf("error page 500 body/type = %q %q", rec.Header().Get("Content-Type"), rec.Body.String())
+			}
+		})
 	}
 }
 

@@ -428,6 +428,46 @@ func TestHomePageCSRFResolverFailureFailsClosed(t *testing.T) {
 	if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("home page 500 headers = %v", rec.Header())
 	}
+	// 错误页同样 fail-closed：随机源失败时返回 500（而非原 404）且不写 Cookie。
+	rec = serverDo(f.h, http.MethodGet, "https://app.example.com/not-found-with-failing-rng", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("error page with failing random = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("error page failing random wrote cookies: %v", rec.Result().Cookies())
+	}
+}
+
+func TestHomeAndUnauthenticatedPageReturnToCostBounded(t *testing.T) {
+	f := newProtectedFixture(t, nil)
+	origin := "https://app.example.com"
+	nested := "%" + strings.Repeat("25", 1000) + "2F"
+	huge := strings.Repeat("a", 64*1024)
+	cases := []struct {
+		name     string
+		target   string
+		wantCode int
+		wantLoc  string
+	}{
+		{name: "home deep nested query", target: origin + "/?q=" + nested, wantCode: http.StatusOK},
+		{name: "protected deep nested return_to", target: origin + "/protected?next=" + nested, wantCode: http.StatusSeeOther, wantLoc: "/login?return_to=%2F"},
+		{name: "protected oversized return_to", target: origin + "/protected?next=" + huge, wantCode: http.StatusSeeOther, wantLoc: "/login?return_to=%2F"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			rec := serverDo(f.h, http.MethodGet, tc.target, nil)
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s took %s", tc.name, elapsed)
+			}
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s = %d, want %d (body %.120s)", tc.name, rec.Code, tc.wantCode, rec.Body.String())
+			}
+			if tc.wantLoc != "" && rec.Header().Get("Location") != tc.wantLoc {
+				t.Fatalf("%s Location = %q, want %q", tc.name, rec.Header().Get("Location"), tc.wantLoc)
+			}
+		})
+	}
 }
 
 func TestServerTrustedProxyOriginAndClientInfo(t *testing.T) {

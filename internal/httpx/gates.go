@@ -85,7 +85,8 @@ type CSRFValidator interface {
 
 // AuditEvent 是路由层拒绝/认证失败的可选审计钩子事件（#66 落库/映射）。
 // Reason 只使用固定分类，不包含秘密或内部错误文案；ClientIP 为可信代理解析后的规范 IP。
-// CredentialKind 仅为凭据类别枚举（api_key/machine_token/session/internal_token），
+// CredentialKind 仅为凭据类别枚举（api_key/machine_token/session/internal_token）；
+// 不受支持的旧 X-API-Key 混合凭据按 mixed_credentials 审计但该字段留空。
 // TokenPrefix 仅允许展示前 12 字符（cnx_ + 8），绝不携带完整令牌或哈希。
 type AuditEvent struct {
 	RequestID      string

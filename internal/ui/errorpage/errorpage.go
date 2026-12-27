@@ -49,6 +49,12 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 		if opts.CSRFResolver != nil {
 			csrf = opts.CSRFResolver(w, r)
 		}
+		if csrf == "" {
+			// CSRF 随机源不可用/解析失败时 fail-closed 返回 500，不能把原错误码
+			// （如 404）当成成功渲染；writeFallback 同时清除错误页重定向/重试头。
+			writeFallback(w, http.StatusInternalServerError)
+			return
+		}
 		ctx := i18n.WithLocale(r.Context(), locale)
 		ctx = i18n.WithDefaultLocale(ctx, brand.DefaultLocale)
 
@@ -62,9 +68,10 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 			Label: i18n.T(ctx, "error.return_home"),
 			Href:  "/",
 		}
+		currentPath := safeCurrentPath(r)
 		retry := primitive.ButtonProps{
 			Label: i18n.T(ctx, "common.retry"),
-			Href:  safeCurrentPath(r),
+			Href:  currentPath,
 		}
 		// 描述与标题相同则不重复渲染，避免 h1/p/h3 输出同一句文案。
 		description := ""
@@ -101,7 +108,6 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 			}
 			return
 		}
-		currentPath := safeCurrentPath(r)
 		var nav []layout.NavSection
 		if opts.NavBuilder != nil {
 			nav = opts.NavBuilder(locale, currentPath)
@@ -160,6 +166,9 @@ func writeFallback(w http.ResponseWriter, status int) {
 	w.Header().Del("HX-Trigger")
 	w.Header().Del("HX-Redirect")
 	w.Header().Del("HX-Location")
+	w.Header().Del("Retry-After")
+	w.Header().Del("WWW-Authenticate")
+	w.Header().Del("Location")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, "%d\n", status)

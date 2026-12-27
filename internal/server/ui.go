@@ -85,6 +85,7 @@ func (d uiDeps) navSections(locale, currentPath string) []layout.NavSection {
 }
 
 func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title string) layout.ShellProps {
+	currentPath := currentRelativePath(r)
 	return layout.ShellProps{
 		Nonce:       httpx.CSPNonce(r.Context()),
 		Title:       title,
@@ -93,8 +94,8 @@ func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title s
 		Brand:       d.brand,
 		CSRF:        d.csrf(w, r),
 		Assets:      d.assets,
-		CurrentPath: currentRelativePath(r),
-		NavSections: d.navSections(locale, currentRelativePath(r)),
+		CurrentPath: currentPath,
+		NavSections: d.navSections(locale, currentPath),
 		Breadcrumbs: []layout.BreadcrumbItem{
 			{Label: i18n.TFor(locale, "nav.home"), Href: "/"},
 			{Label: i18n.TFor(locale, "system.breadcrumb_current")},
@@ -176,12 +177,13 @@ func uiHomeHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 			return
 		}
+		query := r.URL.Query()
 		vm := page.BuildSystemViewModel(page.SystemInput{
 			Shell:       shell,
 			Version:     version.Version,
-			FilterQuery: r.URL.Query().Get("q"),
-			Offset:      atoiNonNeg(r.URL.Query().Get("offset")),
-			Limit:       atoiNonNeg(r.URL.Query().Get("limit")),
+			FilterQuery: query.Get("q"),
+			Offset:      atoiNonNeg(query.Get("offset")),
+			Limit:       atoiNonNeg(query.Get("limit")),
 		})
 		comp := page.SystemPage(vm)
 		if htmxresp.IsPartial(r) {
