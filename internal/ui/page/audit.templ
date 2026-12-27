@@ -1,0 +1,126 @@
+package page
+
+import (
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+templ auditLogsContent(vm AuditLogsViewModel) {
+	<div id="audit-logs-content" class="cx-stack">
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "audit.title") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "audit.subtitle") }</p>
+		</header>
+		if vm.Detail != nil {
+			@auditLogDetailPanel(*vm.Detail)
+		} else {
+			<section id={ AuditDetailID }></section>
+		}
+		<section class="cx-panel" aria-labelledby="audit-logs-filter-title">
+			<h2 id="audit-logs-filter-title">{ i18n.T(ctx, "filter.title") }</h2>
+			@primitive.FilterBar(vm.Filter)
+			<div id="audit-logs-indicator" class="htmx-indicator" role="status" aria-live="polite">
+				@primitive.Spinner()
+				<span class="cx-sr-only">{ i18n.T(ctx, "audit.loading") }</span>
+			</div>
+		</section>
+		@auditLogsResults(vm)
+	</div>
+}
+
+templ auditLogsResults(vm AuditLogsViewModel) {
+	<div id={ AuditResultsID } class="cx-stack">
+		if vm.ResultsSummary != "" {
+			<p id="audit-results-summary" class="cx-muted" role="status" aria-live="polite">{ vm.ResultsSummary }</p>
+		}
+		@primitive.Table(vm.Table)
+		if vm.HasCursor {
+			<div class="cx-filter-actions">
+				@primitive.Button(primitive.ButtonProps{Label: i18n.T(ctx, "audit.results.first_page"), Href: vm.FirstPageHref, Variant: primitive.VariantSecondary})
+			</div>
+		}
+		if vm.ShowPagination {
+			@primitive.Pagination(vm.Pagination)
+		}
+	</div>
+}
+
+// AuditFilterErrorsEmpty 是筛选成功（2xx）时随 <hx-partial> 清空旧错误块的空容器。
+templ AuditFilterErrorsEmpty() {
+	<div
+		id={ AuditFilterFormID + "-errors" }
+		class="cx-form-errors"
+		role="alert"
+		aria-live="assertive"
+		aria-atomic="true"
+	></div>
+}
+
+templ auditLogDetailPanel(d AuditLogDetailView) {
+	<section id={ AuditDetailID } class="cx-panel" aria-labelledby="audit-log-detail-title" tabindex="-1">
+		<div class="cx-page-header">
+			<h2 id="audit-log-detail-title">{ i18n.T(ctx, "audit.detail.title") }</h2>
+			if u := primitive.SafePath(d.CloseHref); u != "" {
+				<a href={ u }>{ i18n.T(ctx, "audit.detail.back") }</a>
+			}
+		</div>
+		<dl class="cx-kv">
+			<dt>{ i18n.T(ctx, "audit.detail.field.id") }</dt>
+			<dd><code>{ d.ID }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.occurred_at") }</dt>
+			<dd><time datetime={ d.OccurredAt }>{ auditTimeDisplay(d.OccurredAt, d.OccurredDisplay) }</time></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.created_at") }</dt>
+			<dd><time datetime={ d.CreatedAt }>{ auditTimeDisplay(d.CreatedAt, d.CreatedDisplay) }</time></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.action") }</dt>
+			<dd><code>{ d.Action }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.severity") }</dt>
+			<dd>
+				@primitive.Badge(primitive.BadgeProps{Label: auditEnumLabelCtx(ctx, "audit.severity.", d.Severity), Tone: auditSeverityTone(d.Severity)})
+				<code>{ d.Severity }</code>
+			</dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.outcome") }</dt>
+			<dd>
+				@primitive.Badge(primitive.BadgeProps{Label: auditEnumLabelCtx(ctx, "audit.outcome.", d.Outcome), Tone: auditOutcomeTone(d.Outcome)})
+				<code>{ d.Outcome }</code>
+			</dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.actor_type") }</dt>
+			<dd>
+				{ auditEnumLabelCtx(ctx, "audit.actor_type.", d.ActorType) }
+				<code>{ d.ActorType }</code>
+			</dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.actor_id") }</dt>
+			<dd><code>{ auditOrNoneCtx(ctx, d.ActorID) }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.team_id") }</dt>
+			<dd><code>{ auditOrNoneCtx(ctx, d.TeamID) }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.env_id") }</dt>
+			<dd><code>{ auditOrNoneCtx(ctx, d.EnvID) }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.resource_type") }</dt>
+			<dd><code>{ auditOrNoneCtx(ctx, d.ResourceType) }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.resource_id") }</dt>
+			<dd><code>{ auditOrNoneCtx(ctx, d.ResourceID) }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.request_id") }</dt>
+			<dd><code>{ auditOrNoneCtx(ctx, d.RequestID) }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.chain_id") }</dt>
+			<dd><code>{ d.ChainID }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.chain_seq") }</dt>
+			<dd>{ d.ChainSeq }</dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.prev_hash") }</dt>
+			<dd><code>{ d.PrevHash }</code></dd>
+			<dt>{ i18n.T(ctx, "audit.detail.field.row_hash") }</dt>
+			<dd><code>{ d.RowHash }</code></dd>
+		</dl>
+		<h3>{ i18n.T(ctx, "audit.detail.details") }</h3>
+		if len(d.Details) == 0 {
+			<p class="cx-muted">{ i18n.T(ctx, "audit.detail.no_details") }</p>
+		} else {
+			<div class="cx-table-wrap">
+				<dl class="cx-kv">
+					for _, entry := range d.Details {
+						<dt>{ entry.Key }</dt>
+						<dd><code>{ entry.Value }</code></dd>
+					}
+				</dl>
+			</div>
+		}
+	</section>
+}

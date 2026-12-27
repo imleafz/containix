@@ -9,12 +9,16 @@ import (
 
 // FilterField 是筛选栏中的强类型控件描述；GET 表单提供无 JS 回退。
 type FilterField struct {
-	Name     string
-	Label    string
-	Type     string // text / select
-	Value    string
-	Options  []SelectOption
-	Width    string // cx-field-sm / cx-field-md，仅语义 class，不用内联样式
+	Name        string
+	Label       string
+	Type        string // text / select
+	Value       string
+	Placeholder string
+	Options     []SelectOption
+	Width       string // cx-field-sm / cx-field-md，仅语义 class，不用内联样式
+	Help        string
+	Error       string
+	Invalid     bool
 }
 
 type FilterBarProps struct {
@@ -24,63 +28,114 @@ type FilterBarProps struct {
 	SubmitLabel string
 	ResetHref   string
 	Legend      string
+	Errors      *FormErrorsProps
+	HXGet       string
+	HXTarget    string
+	HXSwap      string
+	HXStatus422 string
+	HXIndicator string
 }
 
 templ FilterBar(p FilterBarProps) {
 	if action := SafePath(p.Action); action != "" {
-		<form id={ p.ID } method="get" action={ action } class="cx-filter-bar">
+		<form
+			id={ p.ID }
+			method="get"
+			action={ action }
+			class="cx-filter-bar"
+			if p.HXGet != "" {
+				hx-get={ SafePath(p.HXGet) }
+			}
+			if p.HXTarget != "" {
+				hx-target={ p.HXTarget }
+			}
+			if p.HXSwap != "" {
+				hx-swap={ p.HXSwap }
+			}
+			if p.HXStatus422 != "" {
+				hx-status:422={ p.HXStatus422 }
+			}
+			if p.HXIndicator != "" {
+				hx-indicator={ p.HXIndicator }
+			}
+		>
+			if p.Errors != nil {
+				@FormErrors(*p.Errors)
+			} else if p.HXStatus422 != "" {
+				<div
+					id={ p.ID + "-errors" }
+					class="cx-form-errors"
+					role="alert"
+					aria-live="assertive"
+					aria-atomic="true"
+				></div>
+			}
 			if p.Legend != "" {
 				<fieldset>
 					<legend class="cx-sr-only">{ p.Legend }</legend>
-					<div class="cx-filter-grid">
-						for _, f := range p.Fields {
-							<div class={ "cx-field " + f.Width }>
-								<label class="cx-label" for={ p.ID + "-" + f.Name }>{ f.Label }</label>
-								if f.Type == "select" {
-									<select id={ p.ID + "-" + f.Name } name={ f.Name } class="cx-input">
-										for _, opt := range f.Options {
-											<option value={ opt.Value } selected?={ opt.Selected }>{ opt.Label }</option>
-										}
-									</select>
-								} else {
-									<input id={ p.ID + "-" + f.Name } name={ f.Name } type="text" value={ f.Value } class="cx-input"/>
-								}
-							</div>
-						}
-						<div class="cx-filter-actions">
-							<button type="submit" class="cx-btn cx-btn-primary">{ p.SubmitLabel }</button>
-							if u := SafePath(p.ResetHref); u != "" {
-								<a href={ u } class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "common.reset") }</a>
-							}
-						</div>
-					</div>
+					@filterFields(p)
 				</fieldset>
 			} else {
-				<div class="cx-filter-grid">
-					for _, f := range p.Fields {
-						<div class={ "cx-field " + f.Width }>
-							<label class="cx-label" for={ p.ID + "-" + f.Name }>{ f.Label }</label>
-							if f.Type == "select" {
-								<select id={ p.ID + "-" + f.Name } name={ f.Name } class="cx-input">
-									for _, opt := range f.Options {
-										<option value={ opt.Value } selected?={ opt.Selected }>{ opt.Label }</option>
-									}
-								</select>
-							} else {
-								<input id={ p.ID + "-" + f.Name } name={ f.Name } type="text" value={ f.Value } class="cx-input"/>
-							}
-						</div>
-					}
-					<div class="cx-filter-actions">
-						<button type="submit" class="cx-btn cx-btn-primary">{ p.SubmitLabel }</button>
-						if u := SafePath(p.ResetHref); u != "" {
-							<a href={ u } class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "common.reset") }</a>
-						}
-					</div>
-				</div>
+				@filterFields(p)
 			}
 		</form>
 	}
+}
+
+templ filterFields(p FilterBarProps) {
+	<div class="cx-filter-grid">
+		for _, f := range p.Fields {
+			<div class={ "cx-field " + f.Width }>
+				<label class="cx-label" for={ p.ID + "-" + f.Name }>{ f.Label }</label>
+				if f.Type == "select" {
+					<select
+						id={ p.ID + "-" + f.Name }
+						name={ f.Name }
+						class="cx-input"
+						if f.Invalid || f.Error != "" {
+							aria-invalid="true"
+						}
+						if f.Help != "" || f.Error != "" {
+							aria-describedby={ describedBy(p.ID+"-"+f.Name, f.Help != "", f.Error != "") }
+						}
+					>
+						for _, opt := range f.Options {
+							<option value={ opt.Value } selected?={ opt.Selected }>{ opt.Label }</option>
+						}
+					</select>
+				} else {
+					<input
+						id={ p.ID + "-" + f.Name }
+						name={ f.Name }
+						type="text"
+						value={ f.Value }
+						class="cx-input"
+						if f.Placeholder != "" {
+							placeholder={ f.Placeholder }
+						}
+						if f.Invalid || f.Error != "" {
+							aria-invalid="true"
+						}
+						if f.Help != "" || f.Error != "" {
+							aria-describedby={ describedBy(p.ID+"-"+f.Name, f.Help != "", f.Error != "") }
+						}
+					/>
+				}
+				if f.Help != "" {
+					<p id={ p.ID + "-" + f.Name + "-help" } class="cx-help">{ f.Help }</p>
+				}
+				if f.Error != "" {
+					<p id={ p.ID + "-" + f.Name + "-error" } class="cx-field-error">{ f.Error }</p>
+				}
+			</div>
+		}
+		<div class="cx-filter-actions">
+			<button type="submit" class="cx-btn cx-btn-primary">{ p.SubmitLabel }</button>
+			if u := SafePath(p.ResetHref); u != "" {
+				<a href={ u } class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "common.reset") }</a>
+			}
+		</div>
+	</div>
 }
 
 // PaginationProps 同时支持 offset 与 cursor 模式（同一端点二选一，由 ViewModel 固定）。
@@ -100,7 +155,14 @@ type PaginationProps struct {
 
 templ Pagination(p PaginationProps) {
 	if base := SafePath(p.BasePath); base != "" {
-		<nav class="cx-pagination" aria-label={ i18n.T(ctx, "pagination.status", i18n.Vars{"page": strconv.Itoa(max(p.Page, 1)), "pages": strconv.Itoa(max(p.Pages, 1))}) }>
+		<nav
+			class="cx-pagination"
+			if p.Mode == PaginationCursor {
+				aria-label={ i18n.T(ctx, "pagination.cursor") }
+			} else {
+				aria-label={ i18n.T(ctx, "pagination.status", i18n.Vars{"page": strconv.Itoa(max(p.Page, 1)), "pages": strconv.Itoa(max(p.Pages, 1))}) }
+			}
+		>
 			if p.Mode == PaginationCursor {
 				if p.PrevCursor != "" {
 					<a class="cx-btn cx-btn-secondary" href={ cursorURL(base, p.Query, p.PrevCursor) }>{ i18n.T(ctx, "pagination.previous") }</a>

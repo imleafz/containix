@@ -140,6 +140,71 @@ func TestTablePaginationAndStates(t *testing.T) {
 	}
 }
 
+func TestFilterBarHTMXAttributesFieldErrorsAndTableTime(t *testing.T) {
+	out := render(t, FilterBar(FilterBarProps{
+		ID: "audit-logs-filter", Action: "/audit-logs", Legend: "Filters",
+		SubmitLabel: "Apply filters", ResetHref: "/audit-logs",
+		HXGet: "/audit-logs", HXTarget: "#audit-logs-results", HXSwap: "outerHTML",
+		HXStatus422: "swap:outerHTML target:#audit-logs-filter-errors",
+		HXIndicator: "#audit-logs-indicator",
+		Errors: &FormErrorsProps{
+			FormID: "audit-logs-filter", ErrorCode: "VALIDATION_ERROR", Title: "Please correct the following errors",
+			Fields: []FieldErrorView{{Field: "action", Code: "unsupported_value", Message: "Action: Unsupported value.", Anchor: "audit-logs-filter-action"}},
+		},
+		Fields: []FilterField{
+			{
+				Name: "action", Label: "Action", Type: "select", Value: "bad", Invalid: true, Error: "Unsupported value.", Width: "cx-field-md",
+				Options: []SelectOption{{Value: "", Label: "All"}, {Value: "bad", Label: "bad", Selected: true}},
+			},
+			{
+				Name: "occurred_from", Label: "From (UTC)", Type: "text", Value: "2026-12-25T09:00:00.000Z",
+				Placeholder: "2026-12-25T09:00:00.000Z", Help: "RFC 3339 UTC", Width: "cx-field-md",
+			},
+			{Name: "limit", Label: "Page size", Type: "select", Value: "50", Options: []SelectOption{{Value: "50", Label: "50", Selected: true}}},
+		},
+	}), "en")
+	for _, want := range []string{
+		`method="get"`, `action="/audit-logs"`, `class="cx-filter-bar"`,
+		`hx-get="/audit-logs"`, `hx-target="#audit-logs-results"`, `hx-swap="outerHTML"`,
+		`hx-status:422="swap:outerHTML target:#audit-logs-filter-errors"`, `hx-indicator="#audit-logs-indicator"`,
+		`id="audit-logs-filter-errors"`, `role="alert"`, `aria-live="assertive"`, `data-field="action"`,
+		`for="audit-logs-filter-action"`, `id="audit-logs-filter-action"`, `aria-invalid="true"`,
+		`aria-describedby="audit-logs-filter-action-error"`, `id="audit-logs-filter-action-error"`,
+		`<option value="bad" selected>bad</option>`,
+		`id="audit-logs-filter-occurred_from"`, `placeholder="2026-12-25T09:00:00.000Z"`,
+		`aria-describedby="audit-logs-filter-occurred_from-help"`, `id="audit-logs-filter-occurred_from-help"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("filter bar missing %q in %s", want, out)
+		}
+	}
+	// 空错误容器：仅声明 hx-status:422 时提供对齐的错误目标，便于 htmx 交换。
+	empty := render(t, FilterBar(FilterBarProps{
+		ID: "f", Action: "/x", Fields: []FilterField{{Name: "q", Label: "Q"}},
+		HXStatus422: "swap:outerHTML target:#f-errors",
+	}), "en")
+	if !strings.Contains(empty, `id="f-errors"`) || strings.Contains(empty, "data-error-fields") {
+		t.Fatalf("empty error container wrong: %s", empty)
+	}
+	table := render(t, Table(TableProps{
+		ID: "audit-logs-table", Caption: "Audit events", CaptionHidden: true, State: StateReady,
+		Columns: []Column{{Key: "occurred_at", Label: "Occurred at (UTC)"}},
+		Rows: []TableRow{{ID: "r1", Cells: []TableCell{{
+			Text: "2026-12-25 10:00:00.000 UTC", Datetime: "2026-12-25T10:00:00.000Z",
+		}}}},
+	}), "en")
+	if !strings.Contains(table, `<time datetime="2026-12-25T10:00:00.000Z">2026-12-25 10:00:00.000 UTC</time>`) {
+		t.Fatalf("table time cell wrong: %s", table)
+	}
+	pager := render(t, Pagination(PaginationProps{
+		Mode: PaginationCursor, BasePath: "/audit-logs", Query: url.Values{"action": {"x"}},
+		HasMore: true, NextCursor: "opaque",
+	}), "en")
+	if !strings.Contains(pager, `aria-label="Pagination"`) || strings.Contains(pager, "Page 1 of 1") {
+		t.Fatalf("cursor pagination label wrong: %s", pager)
+	}
+}
+
 func TestModalToastAndLocalizedStrings(t *testing.T) {
 	out := render(t, ConfirmDialog(ConfirmDialogProps{
 		ID: "demo-confirm", Title: "Confirm", Description: "Cannot undo",

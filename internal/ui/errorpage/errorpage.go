@@ -20,12 +20,13 @@ import (
 
 // Options 由组合根注入 locale/主题/白标/资产、CSRF 读取器与导航构建器（均不访问数据库）。
 type Options struct {
-	LocaleResolver func(*http.Request) string
-	ThemeResolver  func(*http.Request) layout.Theme
-	CSRFResolver   func(http.ResponseWriter, *http.Request) string
-	NavBuilder     func(locale, currentPath string) []layout.NavSection
-	Brand          layout.BrandProps
-	Assets         ui.Assets
+	LocaleResolver    func(*http.Request) string
+	ThemeResolver     func(*http.Request) layout.Theme
+	CSRFResolver      func(http.ResponseWriter, *http.Request) string
+	NavBuilder        func(locale, currentPath string) []layout.NavSection
+	NavRequestBuilder func(r *http.Request, locale, currentPath string) []layout.NavSection
+	Brand             layout.BrandProps
+	Assets            ui.Assets
 }
 
 // Renderer 返回可注入 httpx.Options.HTMLErrorRenderer 的渲染函数。
@@ -109,7 +110,9 @@ func Renderer(opts Options) httpx.HTMLErrorRenderer {
 			return
 		}
 		var nav []layout.NavSection
-		if opts.NavBuilder != nil {
+		if opts.NavRequestBuilder != nil {
+			nav = opts.NavRequestBuilder(r, locale, currentPath)
+		} else if opts.NavBuilder != nil {
 			nav = opts.NavBuilder(locale, currentPath)
 		}
 		shell := layout.ShellProps{
