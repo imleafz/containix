@@ -81,15 +81,16 @@ func WithMetrics(b *metrics.Baseline) Option {
 }
 
 // WithGateServices 注入路由网关的认证/授权/模块门控/限流/CSRF/审计服务；
-// 未注入的认证、授权与模块门控按 fail-closed 处理；未提供限流器时由组合根
-// 默认注入真实 internal/ratelimit 实现（显式 nil/typed nil 启动 fail-closed）。
+// 未注入的认证、授权与模块门控按 fail-closed 处理。GateServices.RateLimiter 为
+// 普通 nil 接口字段时按未提供处理，由组合根默认注入真实 internal/ratelimit 实现；
+// 传入 typed-nil RateLimiter（接口非 nil 但动态值 nil）时启动 fail-closed。
 func WithGateServices(gs httpx.GateServices) Option {
 	return func(o *serverOptions) { o.gates = gs }
 }
 
 // WithRateLimiter 注入自定义限流器（测试或平台适配）；覆盖 WithGateServices 中的
-// RateLimiter。传入 nil 或 typed nil 时构造启动 fail-closed（#54 起生产默认注入
-// 真实按副本本地令牌桶限流器）。
+// RateLimiter。调用 WithRateLimiter(nil) 或传入 typed nil 时构造启动 fail-closed
+// （#54 起生产默认注入真实按副本本地令牌桶限流器）。
 func WithRateLimiter(limiter httpx.RateLimiter) Option {
 	return func(o *serverOptions) {
 		o.rateLimiter = limiter
@@ -238,8 +239,10 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	if gateServices.ModuleGate == nil && so.settings != nil {
 		gateServices.ModuleGate = so.settings
 	}
-	// #54：生产组合根默认注入真实两阶段限流器，并在启动时强制校验非 nil（含 typed nil）
-	// fail-closed，避免生产环境无上限流；低层 httpx.NewRegistry 仅保留 nil 供单元测试装配。
+	// #54：生产组合根默认注入真实两阶段限流器，避免生产环境无上限流；低层
+	// httpx.NewRegistry 仅保留 nil 供单元测试装配。显式 WithRateLimiter(nil)/typed nil
+	// 与 GateServices 中的 typed-nil 接口启动 fail-closed；GateServices.RateLimiter 为
+	// 普通 nil 接口字段时按未提供处理并默认注入真实限流器。
 	if so.rateLimSet {
 		if isNilRateLimiter(so.rateLimiter) {
 			return nil, errors.New("server: rate limiter must not be nil")

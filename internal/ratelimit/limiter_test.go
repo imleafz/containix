@@ -495,6 +495,41 @@ func TestAccountExtractionValidationAndBodyRestore(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate form email uses first value", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 100, Burst: 100}
+		limits.AuthAccount = TierLimit{PerMinute: 10, Burst: 1}
+		limiter, err := New(Options{Limits: limits, Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := httpx.ClientInfo{ClientIP: net.ParseIP("203.0.113.34")}
+		do := func(body string) httpx.RateLimitResult {
+			r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			res := preAuth(limiter, authPostMeta(), r, info)
+			restored, _ := io.ReadAll(r.Body)
+			if restored := string(restored); restored != body {
+				t.Fatalf("body = %q, want %q", restored, body)
+			}
+			return res
+		}
+		body := "email=a%40example.com&email=b%40example.com"
+		if res := do(body); !res.Allowed {
+			t.Fatalf("first duplicate form = %+v", res)
+		}
+		if limiter.Len() != 2 {
+			t.Fatalf("buckets = %d, want 2 (ip+first email account)", limiter.Len())
+		}
+		if res := do("email=a%40example.com"); res.Allowed || res.RetryAfter != 6 {
+			t.Fatalf("first form value should share account bucket: %+v", res)
+		}
+		if res := do("email=b%40example.com"); !res.Allowed {
+			t.Fatalf("second form value is not the extracted identifier: %+v", res)
+		}
+	})
+
 	overlong := strings.Repeat("a", int(MaxAuthBodyBytes)+100)
 	cases := []struct {
 		name        string
@@ -510,7 +545,6 @@ func TestAccountExtractionValidationAndBodyRestore(t *testing.T) {
 		{"non-utf8 body", "application/json", []byte("{\"email\":\"user\xff@example.com\"}"), http.MethodPost, 1},
 		{"overlong email", "application/json", []byte(`{"email":"` + strings.Repeat("a", 250) + `@example.com"}`), http.MethodPost, 1},
 		{"over 64k body", "application/json", []byte(`{"email":"user@example.com","pad":"` + overlong + `"}`), http.MethodPost, 1},
-		{"duplicate form email", "application/x-www-form-urlencoded", []byte("email=a%40example.com&email=b%40example.com"), http.MethodPost, 1},
 		{"unsupported content type", "text/plain", []byte(`{"email":"user@example.com"}`), http.MethodPost, 1},
 		{"GET body ignored", "application/json", []byte(`{"email":"user@example.com"}`), http.MethodGet, 1},
 	}
@@ -539,6 +573,216 @@ func TestAccountExtractionValidationAndBodyRestore(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountExtractionCaseInsensitiveAndDuplicateKeys(t *testing.T) {
+	t.Run("mixed case keys share account bucket", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 1000, Burst: 1000}
+		limiter, err := New(Options{Limits: limits, Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := httpx.ClientInfo{ClientIP: net.ParseIP("203.0.113.70")}
+		do := func(body string) httpx.RateLimitResult {
+			r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			return preAuth(limiter, authPostMeta(), r, info)
+		}
+		bodies := []string{
+			`{"email":"victim@example.com","password":"x"}`,
+			`{"EMAIL":"victim@example.com","password":"x"}`,
+			`{"Email":"Victim@Example.COM","password":"x"}`,
+			`{"eMaIl":"  victim@example.com  ","password":"x"}`,
+			`{"email":"victim@example.com","EMAIL":"VICTIM@example.com","password":"x"}`,
+		}
+		for i := 0; i < 10; i++ {
+			if res := do(bodies[i%len(bodies)]); !res.Allowed {
+				t.Fatalf("request %d (%s) = %+v, want allowed", i+1, bodies[i%len(bodies)], res)
+			}
+		}
+		if limiter.Len() != 2 {
+			t.Fatalf("buckets = %d, want 2 (shared IP + one account bucket)", limiter.Len())
+		}
+		if res := do(`{"email":"victim@example.com","password":"x"}`); res.Allowed || res.RetryAfter != 6 {
+			t.Fatalf("11th mixed-case variant = %+v, want denied retry=6 (same account bucket)", res)
+		}
+	})
+
+	t.Run("duplicate keys last value wins decoy then victim", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 100, Burst: 100}
+		limits.AuthAccount = TierLimit{PerMinute: 10, Burst: 1}
+		limiter, err := New(Options{Limits: limits, Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := httpx.ClientInfo{ClientIP: net.ParseIP("203.0.113.71")}
+		do := func(body string) httpx.RateLimitResult {
+			r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			return preAuth(limiter, authPostMeta(), r, info)
+		}
+		if res := do(`{"email":"decoy@example.com","EMAIL":"victim@example.com","password":"x"}`); !res.Allowed {
+			t.Fatalf("decoy then victim first = %+v", res)
+		}
+		if res := do(`{"email":"victim@example.com","password":"x"}`); res.Allowed || res.RetryAfter != 6 {
+			t.Fatalf("victim should share bucket consumed by last-wins key: %+v", res)
+		}
+		if res := do(`{"email":"decoy@example.com","password":"x"}`); !res.Allowed {
+			t.Fatalf("decoy was overwritten and must not share victim bucket: %+v", res)
+		}
+		if limiter.Len() != 3 {
+			t.Fatalf("buckets = %d, want 3 (IP + victim + decoy)", limiter.Len())
+		}
+	})
+
+	t.Run("duplicate keys last value wins victim then decoy", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 100, Burst: 100}
+		limits.AuthAccount = TierLimit{PerMinute: 10, Burst: 1}
+		limiter, err := New(Options{Limits: limits, Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := httpx.ClientInfo{ClientIP: net.ParseIP("203.0.113.74")}
+		do := func(body string) httpx.RateLimitResult {
+			r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			return preAuth(limiter, authPostMeta(), r, info)
+		}
+		if res := do(`{"email":"victim@example.com","EMAIL":"decoy@example.com","password":"x"}`); !res.Allowed {
+			t.Fatalf("victim then decoy first = %+v", res)
+		}
+		if res := do(`{"email":"victim@example.com","password":"x"}`); !res.Allowed {
+			t.Fatalf("victim was overwritten and must have a fresh bucket: %+v", res)
+		}
+		if res := do(`{"email":"victim@example.com","password":"x"}`); res.Allowed || res.RetryAfter != 6 {
+			t.Fatalf("victim second request = %+v, want denied retry=6", res)
+		}
+		if res := do(`{"email":"decoy@example.com","password":"x"}`); res.Allowed || res.RetryAfter != 6 {
+			t.Fatalf("decoy last-wins key should share its bucket: %+v", res)
+		}
+		if limiter.Len() != 3 {
+			t.Fatalf("buckets = %d, want 3 (IP + victim + decoy)", limiter.Len())
+		}
+	})
+
+	t.Run("concurrent mixed case across IPs", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 1000, Burst: 1000}
+		base := newTestMetrics()
+		limiter, err := New(Options{Limits: limits, Now: clock.Now, Metrics: base})
+		if err != nil {
+			t.Fatal(err)
+		}
+		variants := []string{
+			`{"email":"victim@example.com","password":"x"}`,
+			`{"EMAIL":"victim@example.com","password":"x"}`,
+			`{"Email":"Victim@Example.COM","password":"x"}`,
+			`{"eMaIl":" victim@example.com ","password":"x"}`,
+		}
+		ips := []net.IP{net.ParseIP("203.0.113.75"), net.ParseIP("203.0.113.76")}
+		var allowed, denied, badRetry atomic.Int64
+		var wg sync.WaitGroup
+		const total = 40
+		for i := 0; i < total; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login",
+					strings.NewReader(variants[i%len(variants)]))
+				r.Header.Set("Content-Type", "application/json")
+				res := limiter.AllowPreAuth(context.Background(), r, authPostMeta(), httpx.ClientInfo{ClientIP: ips[i%len(ips)]})
+				if res.Err != nil {
+					t.Errorf("unexpected err: %v", res.Err)
+					return
+				}
+				if res.Allowed {
+					allowed.Add(1)
+					return
+				}
+				denied.Add(1)
+				if res.RetryAfter != 6 {
+					badRetry.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if allowed.Load() != 10 || denied.Load() != 30 || badRetry.Load() != 0 {
+			t.Fatalf("allowed=%d denied=%d badRetry=%d, want 10/30/0", allowed.Load(), denied.Load(), badRetry.Load())
+		}
+		if got := base.RateLimitRejected.Value("auth_account"); got != 30 {
+			t.Fatalf("auth_account rejected = %v, want 30", got)
+		}
+		if limiter.Len() != 3 {
+			t.Fatalf("buckets = %d, want 3 (2 IP + 1 shared account)", limiter.Len())
+		}
+	})
+
+	t.Run("invalid utf8 in another field still counts valid email", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 100, Burst: 100}
+		limits.AuthAccount = TierLimit{PerMinute: 10, Burst: 1}
+		limiter, err := New(Options{Limits: limits, Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := httpx.ClientInfo{ClientIP: net.ParseIP("203.0.113.77")}
+		body := []byte("{\"email\":\"utf8-other@example.com\",\"display_name\":\"bad\xffname\"}")
+		r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		if res := preAuth(limiter, authPostMeta(), r, info); !res.Allowed {
+			t.Fatalf("non-utf8 other field preauth = %+v", res)
+		}
+		if limiter.Len() != 2 {
+			t.Fatalf("buckets = %d, want 2 (valid email still creates account bucket)", limiter.Len())
+		}
+		restored, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(restored, body) {
+			t.Fatalf("restored body mismatch: %q err=%v", restored, err)
+		}
+		if res := preAuth(limiter, authPostMeta(), loginRequest("utf8-other@example.com"), info); res.Allowed || res.RetryAfter != 6 {
+			t.Fatalf("valid email after non-utf8 other field = %+v, want denied retry=6", res)
+		}
+	})
+
+	t.Run("invalid utf8 in email creates no bucket", func(t *testing.T) {
+		clock := newFakeClock()
+		limits := DefaultLimits()
+		limits.AuthIP = TierLimit{PerMinute: 100, Burst: 100}
+		limits.AuthAccount = TierLimit{PerMinute: 10, Burst: 1}
+		limiter, err := New(Options{Limits: limits, Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := httpx.ClientInfo{ClientIP: net.ParseIP("203.0.113.78")}
+		body := []byte("{\"email\":\"user\xff@example.com\"}")
+		r := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		if res := preAuth(limiter, authPostMeta(), r, info); !res.Allowed {
+			t.Fatalf("non-utf8 email preauth = %+v", res)
+		}
+		if limiter.Len() != 1 {
+			t.Fatalf("buckets = %d, want 1 (no account bucket for invalid identifier)", limiter.Len())
+		}
+		restored, _ := io.ReadAll(r.Body)
+		if !bytes.Equal(restored, body) {
+			t.Fatalf("restored body mismatch: %q", restored)
+		}
+		if res := preAuth(limiter, authPostMeta(), loginRequest("user@example.com"), info); !res.Allowed {
+			t.Fatalf("valid email should have fresh bucket: %+v", res)
+		}
+		if limiter.Len() != 2 {
+			t.Fatalf("buckets = %d, want 2 after valid email", limiter.Len())
+		}
+	})
 }
 
 func TestBucketKeysDoNotContainIdentitiesOrTokens(t *testing.T) {

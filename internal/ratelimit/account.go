@@ -50,9 +50,19 @@ func readBoundedBodyRestore(r *http.Request, limit int64) ([]byte, bool) {
 	return buf, true
 }
 
+// authEmailPayload 与认证 handler 的请求结构体保持相同的 JSON 字段匹配语义：
+// encoding/json 对 struct tag "email" 大小写不敏感匹配（EMAIL/Email/eMaIl 等），
+// 重复键按文档顺序后写覆盖前值。仅用于只读取 email，不尝试替代 handler 的严格
+// 已知字段/类型校验。
+type authEmailPayload struct {
+	Email string `json:"email"`
+}
+
 // authAccountKeyFromRequest 在阶段一预认证限流中为公开认证端点有界提取并校验
-// 账号标识（仅 JSON/form 的 email 字段；UTF-8、长度与严格格式校验通过后返回
-// 归一化邮箱的哈希键）。缺省/超长/非 UTF-8/畸形标识不创建账号桶。
+// 账号标识（仅 JSON/form 的 email 字段；提取到的标识本身通过 UTF-8、长度与严格
+// 格式校验后返回归一化邮箱的哈希键）。缺省/超长/非 UTF-8/畸形标识不创建账号桶；
+// 其他字段中的非法 UTF-8 按 handler 的 encoding/json 行为（替换为 U+FFFD 后继续
+// 解析）处理，不阻止合法 email 建立账号桶。
 func authAccountKeyFromRequest(r *http.Request) (string, bool) {
 	if r == nil || r.Body == nil || r.Body == http.NoBody || !httpx.IsUnsafeMethod(r.Method) {
 		return "", false
@@ -70,34 +80,25 @@ func authAccountKeyFromRequest(r *http.Request) (string, bool) {
 		return "", false
 	}
 	body, ok := readBoundedBodyRestore(r, MaxAuthBodyBytes)
-	if !ok || len(body) == 0 || !utf8.Valid(body) {
+	if !ok || len(body) == 0 {
 		return "", false
 	}
 
 	var rawEmail string
 	switch mediaType {
 	case "application/json":
-		var payload map[string]json.RawMessage
+		var payload authEmailPayload
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return "", false
 		}
-		raw, exists := payload["email"]
-		if !exists {
-			return "", false
-		}
-		if err := json.Unmarshal(raw, &rawEmail); err != nil {
-			return "", false
-		}
+		rawEmail = payload.Email
 	case "application/x-www-form-urlencoded":
 		values, err := url.ParseQuery(string(body))
 		if err != nil {
 			return "", false
 		}
-		emails, exists := values["email"]
-		if !exists || len(emails) != 1 {
-			return "", false
-		}
-		rawEmail = emails[0]
+		// 与 net/http Request.PostFormValue/FormValue（取首个值）保持一致。
+		rawEmail = values.Get("email")
 	}
 	if !utf8.ValidString(rawEmail) {
 		return "", false
