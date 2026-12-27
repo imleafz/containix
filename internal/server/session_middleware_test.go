@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
@@ -32,14 +34,14 @@ type protectedFixture struct {
 	user identity.User
 }
 
-func newProtectedFixture(t *testing.T, configure func(*config.Config)) *protectedFixture {
+func newProtectedFixture(t *testing.T, configure func(*config.Config), identityOpts ...identity.Option) *protectedFixture {
 	t.Helper()
 	st := testdb.SQLite(t).Open(t)
 	suite, err := crypto.NewDefaultSuite("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := identity.New(st, suite)
+	svc, err := identity.New(st, suite, identityOpts...)
 	if err != nil {
 		t.Fatalf("identity.New: %v", err)
 	}
@@ -67,13 +69,28 @@ func newProtectedFixture(t *testing.T, configure func(*config.Config)) *protecte
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte("<p>protected-ok</p>"))
 	})
+	verifyMFAMeta := httpx.RouteMeta{
+		ID: "api.auth.verify_mfa_test", OperationID: "verifyMfaTest", Method: http.MethodPost, Path: "/api/v1/auth/verify-mfa",
+		Surface: httpx.MetaSurfaceAPI, Auth: httpx.MetaAuthPublic, Scope: httpx.MetaScopeSelf,
+		CSRF: httpx.MetaCSRFRequired, Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenAuth},
+		RateLimit: httpx.MetaRateLimitAuth, Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
+	}
+	verifyMFAHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := httpx.PrincipalFromContext(r.Context()); ok && p.Authenticated() {
+			t.Errorf("verify-mfa placeholder must be anonymous, got principal %+v", p)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		server.WithAssets(testUIAssets()), server.WithIdentity(svc),
 		server.WithRouteSetup(func(reg *httpx.Registry) error {
 			if err := reg.Register(pageMeta, protectedHandler); err != nil {
 				return err
 			}
-			return reg.Register(fragmentMeta, protectedHandler)
+			if err := reg.Register(fragmentMeta, protectedHandler); err != nil {
+				return err
+			}
+			return reg.Register(verifyMFAMeta, verifyMFAHandler)
 		}))
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -314,6 +331,102 @@ func TestServerCSRFFailureSurfaces(t *testing.T) {
 		map[string]string{"Origin": "http://example.com"})
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
 		t.Fatalf("valid same-origin form = %d Location=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+}
+
+func TestMFALoginClearsExistingSessionAndUsesPreAuthCSRF(t *testing.T) {
+	f := newProtectedFixture(t, nil)
+	origin := "https://app.example.com"
+	oldSession := f.login()
+	oldCSRF := identity.SessionCSRFToken(oldSession)
+	ctx := context.Background()
+	if _, err := f.st.Exec(ctx,
+		`INSERT INTO user_totp (user_id, secret_encrypted, enabled, confirmed_at, last_used_at, created_at, updated_at)
+		 VALUES (?, '{"v":1}', 1, 1, NULL, 1, 1)`, f.user.ID); err != nil {
+		t.Fatalf("insert user_totp: %v", err)
+	}
+	if _, err := f.st.Exec(ctx,
+		`INSERT INTO system_settings (id, version, document, updated_by, created_at, updated_at)
+		 VALUES (1, 1, '{"security":{"otp_enabled":true}}', 'test', 1, 1)
+		 ON CONFLICT(id) DO UPDATE SET document=excluded.document`); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	doPost := func(path, body, csrfHeader string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, origin+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		req.Header.Set(identity.CSRFHeaderName, csrfHeader)
+		for _, c := range cookies {
+			req.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
+		}
+		rec := httptest.NewRecorder()
+		f.h.ServeHTTP(rec, req)
+		return rec
+	}
+	// 已登录用户再次登录进入 MFA 分支：清除旧会话 Cookie，写入预认证 Cookie 并轮换随机 CSRF。
+	rec := doPost("/api/v1/auth/login",
+		`{"email":"session@example.com","password":"`+testPassword+`"}`,
+		oldCSRF,
+		[]*http.Cookie{
+			{Name: identity.SessionCookieName, Value: oldSession},
+			{Name: identity.CSRFCookieName, Value: oldCSRF},
+		})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mfa_required":true`) {
+		t.Fatalf("MFA re-login = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var clearedSession, preauth, newCSRF *http.Cookie
+	var nextCookies []*http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		switch c.Name {
+		case identity.SessionCookieName:
+			clearedSession = c
+		case identity.PreAuthCookieName:
+			preauth = c
+		case identity.CSRFCookieName:
+			newCSRF = c
+		}
+		if c.Name != identity.SessionCookieName && c.MaxAge >= 0 {
+			nextCookies = append(nextCookies, &http.Cookie{Name: c.Name, Value: c.Value})
+		}
+	}
+	if clearedSession == nil || clearedSession.Value != "" || clearedSession.MaxAge >= 0 ||
+		clearedSession.Expires.IsZero() || !clearedSession.Expires.Before(time.Now()) ||
+		!clearedSession.Secure || clearedSession.Path != "/" || clearedSession.Domain != "" ||
+		!clearedSession.HttpOnly || clearedSession.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("MFA branch did not clear existing persistent session cookie: %+v", clearedSession)
+	}
+	if preauth == nil || preauth.Value == "" || preauth.MaxAge != 300 {
+		t.Fatalf("MFA branch preauth cookie = %+v", preauth)
+	}
+	if newCSRF == nil || newCSRF.Value == oldCSRF || !identity.ValidCSRFTokenFormat(newCSRF.Value) {
+		t.Fatalf("MFA branch did not rotate preauth CSRF: %+v", newCSRF)
+	}
+	// 清除后的 Cookie 集合（无会话、含新预认证 CSRF）访问公开 verify-mfa：按 double-submit 通过。
+	rec = doPost("/api/v1/auth/verify-mfa", `{"code":"123456"}`, newCSRF.Value, nextCookies)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("verify-mfa with cleared session + new preauth CSRF = %d body=%s", rec.Code, rec.Body.String())
+	}
+	// 若仍携带旧会话 Cookie，同一新预认证 CSRF 会被旧会话按派生 HMAC 校验而拒绝（回归确认冲突场景）。
+	rec = doPost("/api/v1/auth/verify-mfa", `{"code":"123456"}`, newCSRF.Value,
+		append(nextCookies, &http.Cookie{Name: identity.SessionCookieName, Value: oldSession}))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("verify-mfa with stale session cookie = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHomePageCSRFResolverFailureFailsClosed(t *testing.T) {
+	f := newProtectedFixture(t, nil, identity.WithRandomBytes(func(int) ([]byte, error) {
+		return nil, errors.New("rng unavailable")
+	}))
+	rec := serverDo(f.h, http.MethodGet, "https://app.example.com/", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("home page with failing random = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("home page failing random wrote cookies: %v", rec.Result().Cookies())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("home page 500 headers = %v", rec.Header())
 	}
 }
 

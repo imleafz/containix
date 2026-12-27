@@ -2,40 +2,65 @@ package identity
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 
+	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/httpx"
 )
 
 const csrfRandomBytes = 32
 
-// NewPreAuthCSRFToken 生成预认证阶段的随机 double-submit CSRF token：
-// 32 字节 crypto/rand，无填充 base64url（43 字符）。
-func NewPreAuthCSRFToken() (string, error) {
-	raw := make([]byte, csrfRandomBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
+var errCSRFRandomUnavailable = errors.New("identity: csrf random source unavailable")
+
+// CSRFResolver 使用注入随机源生成/解析预认证 double-submit CSRF token。
+// 生产路径统一来自 identity.Service 的 CryptoSuite.RandomBytes（或 WithRandomBytes 测试注入）；
+// 随机源失败或返回错误长度时 fail-closed（返回空串/错误，绝不写 Cookie）。
+type CSRFResolver struct {
+	random func(int) ([]byte, error)
 }
 
-// SetCSRFCookie 写入 __Host-containix_csrf Cookie（Secure; SameSite=Lax; Path=/；
-// 无 Domain、非 HttpOnly；由调用方保证 token 为合法 43 字符格式）。
-func SetCSRFCookie(w http.ResponseWriter, token string) {
-	if w == nil {
-		return
+// NewCSRFResolver 使用给定随机源构造 CSRF token 解析器；random 为 nil 返回错误。
+func NewCSRFResolver(random func(int) ([]byte, error)) (*CSRFResolver, error) {
+	if random == nil {
+		return nil, errCSRFRandomUnavailable
 	}
-	http.SetCookie(w, CSRFSetCookie(token))
+	return &CSRFResolver{random: random}, nil
+}
+
+// NewDefaultCSRFResolver 使用标准 CryptoSuite 随机源构造解析器（仅用于未注入
+// identity.Service 的装配/测试路径；生产组合根始终经 identity.Service 注入）。
+func NewDefaultCSRFResolver() (*CSRFResolver, error) {
+	suite, err := crypto.NewDefaultSuite("")
+	if err != nil {
+		return nil, err
+	}
+	return NewCSRFResolver(suite.RandomBytes)
+}
+
+// PreAuthCSRFToken 生成预认证阶段的随机 double-submit CSRF token：
+// 32 字节 CryptoSuite 随机值（无填充 base64url，43 字符）；失败/长度异常返回错误。
+func (c *CSRFResolver) PreAuthCSRFToken() (string, error) {
+	if c == nil || c.random == nil {
+		return "", errCSRFRandomUnavailable
+	}
+	raw, err := c.random(csrfRandomBytes)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) != csrfRandomBytes {
+		return "", errors.New("identity: csrf random source returned wrong length")
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
 // ResolveCSRFToken 返回当前请求应使用的 CSRF token（不写响应 Cookie）：
 //   - 已认证会话（上下文 principal 为 Cookie 会话）：SessionCSRFToken(session_token)；
 //   - 匿名/预认证：已有合法格式的 __Host-containix_csrf Cookie 或新生成的 32 字节随机 token；
-//   - 随机源失败返回空串（调用方 fail-closed）。
-func ResolveCSRFToken(r *http.Request) string {
+//   - 随机源失败返回空串（调用方 fail-closed，不写 Cookie）。
+func (c *CSRFResolver) ResolveCSRFToken(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
@@ -47,7 +72,7 @@ func ResolveCSRFToken(r *http.Request) string {
 	if cc, err := r.Cookie(CSRFCookieName); err == nil && validCSRFTokenFormat(cc.Value) {
 		return cc.Value
 	}
-	token, err := NewPreAuthCSRFToken()
+	token, err := c.PreAuthCSRFToken()
 	if err != nil {
 		return ""
 	}
@@ -55,9 +80,9 @@ func ResolveCSRFToken(r *http.Request) string {
 }
 
 // EnsureCSRFToken 返回当前请求应使用的 CSRF token，并在 Cookie 缺失或不匹配时写入/刷新
-// __Host-containix_csrf Cookie（规则见 ResolveCSRFToken）。随机源失败返回空串（fail-closed）。
-func EnsureCSRFToken(w http.ResponseWriter, r *http.Request) string {
-	token := ResolveCSRFToken(r)
+// __Host-containix_csrf Cookie（规则见 ResolveCSRFToken）。随机源失败返回空串且不写 Cookie。
+func (c *CSRFResolver) EnsureCSRFToken(w http.ResponseWriter, r *http.Request) string {
+	token := c.ResolveCSRFToken(r)
 	if token == "" {
 		return ""
 	}
@@ -69,13 +94,63 @@ func EnsureCSRFToken(w http.ResponseWriter, r *http.Request) string {
 
 // RotatePreAuthCSRFCookie 在认证状态变化（如登录签发 MFA 预认证挑战）时轮换预认证
 // double-submit CSRF Cookie，返回新 token；随机源失败时不写 Cookie 并返回空串。
-func RotatePreAuthCSRFCookie(w http.ResponseWriter) string {
-	token, err := NewPreAuthCSRFToken()
+func (c *CSRFResolver) RotatePreAuthCSRFCookie(w http.ResponseWriter) string {
+	token, err := c.PreAuthCSRFToken()
 	if err != nil {
 		return ""
 	}
 	SetCSRFCookie(w, token)
 	return token
+}
+
+// CSRFResolver 返回共享该 Service CryptoSuite/可注入随机源的 CSRF token 解析器
+// （供页面渲染与错误页 CSRF token 初始化复用同一随机源）。
+func (s *Service) CSRFResolver() *CSRFResolver {
+	if s == nil {
+		return nil
+	}
+	return s.csrf
+}
+
+// PreAuthCSRFToken 使用所属 Service 的 CryptoSuite/可注入随机源生成预认证 CSRF token。
+func (s *Service) PreAuthCSRFToken() (string, error) {
+	if s == nil || s.csrf == nil {
+		return "", errCSRFRandomUnavailable
+	}
+	return s.csrf.PreAuthCSRFToken()
+}
+
+// ResolveCSRFToken 使用所属 Service 的随机源解析当前请求应使用的 CSRF token。
+func (s *Service) ResolveCSRFToken(r *http.Request) string {
+	if s == nil || s.csrf == nil {
+		return ""
+	}
+	return s.csrf.ResolveCSRFToken(r)
+}
+
+// EnsureCSRFToken 使用所属 Service 的随机源解析/初始化当前请求 CSRF token 与 Cookie。
+func (s *Service) EnsureCSRFToken(w http.ResponseWriter, r *http.Request) string {
+	if s == nil || s.csrf == nil {
+		return ""
+	}
+	return s.csrf.EnsureCSRFToken(w, r)
+}
+
+// RotatePreAuthCSRFCookie 使用所属 Service 的随机源轮换预认证 CSRF Cookie。
+func (s *Service) RotatePreAuthCSRFCookie(w http.ResponseWriter) string {
+	if s == nil || s.csrf == nil {
+		return ""
+	}
+	return s.csrf.RotatePreAuthCSRFCookie(w)
+}
+
+// SetCSRFCookie 写入 __Host-containix_csrf Cookie（Secure; SameSite=Lax; Path=/；
+// 无 Domain、非 HttpOnly；由调用方保证 token 为合法 43 字符格式）。
+func SetCSRFCookie(w http.ResponseWriter, token string) {
+	if w == nil {
+		return
+	}
+	http.SetCookie(w, CSRFSetCookie(token))
 }
 
 // ClearPreAuthCookieIfPresent 在存在残留预认证 Cookie 时写出删除指令。

@@ -1,12 +1,15 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imleafz/containix/internal/api"
 	"github.com/imleafz/containix/internal/core"
@@ -67,7 +70,7 @@ type authTestServer struct {
 	audit   *auditRecorder
 }
 
-func newAuthTestServer(t *testing.T) *authTestServer {
+func newAuthTestServer(t *testing.T, opts ...identity.Option) *authTestServer {
 	t.Helper()
 	db := testdb.SQLite(t)
 	st := db.Open(t)
@@ -75,7 +78,7 @@ func newAuthTestServer(t *testing.T) *authTestServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := identity.New(st, suite)
+	svc, err := identity.New(st, suite, opts...)
 	if err != nil {
 		t.Fatalf("identity.New: %v", err)
 	}
@@ -149,6 +152,14 @@ func cookiesFrom(rec *httptest.ResponseRecorder) map[string]*http.Cookie {
 		out[c.Name] = c
 	}
 	return out
+}
+
+func assertClearedSessionCookie(t *testing.T, c *http.Cookie) {
+	t.Helper()
+	if c == nil || c.Value != "" || c.MaxAge >= 0 || c.Expires.IsZero() || !c.Expires.Before(time.Now()) ||
+		!c.Secure || c.Path != "/" || c.Domain != "" || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("session cookie not cleared with persistent-fallback semantics: %+v", c)
+	}
 }
 
 func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
@@ -504,9 +515,7 @@ func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
 		t.Fatalf("mfa login data = %s err=%v", mfaEnv.Data, err)
 	}
 	mfaCookies := cookiesFrom(rec)
-	if mfaCookies[identity.SessionCookieName] != nil {
-		t.Fatalf("mfa login unexpectedly set session cookie: %v", mfaCookies)
-	}
+	assertClearedSessionCookie(t, mfaCookies[identity.SessionCookieName])
 	pre := mfaCookies[identity.PreAuthCookieName]
 	if pre == nil || pre.Value != mfaData.ChallengeToken || !pre.HttpOnly || !pre.Secure ||
 		pre.SameSite != http.SameSiteLaxMode || pre.Path != "/" || pre.MaxAge != 300 {
@@ -633,9 +642,7 @@ func TestAuthCSRFTokenEndpointAndRotation(t *testing.T) {
 		t.Fatalf("mfa login data = %s err=%v", env.Data, err)
 	}
 	mfaCookies := cookiesFrom(rec)
-	if mfaCookies[identity.SessionCookieName] != nil {
-		t.Fatalf("mfa login unexpectedly set session cookie: %v", mfaCookies)
-	}
+	assertClearedSessionCookie(t, mfaCookies[identity.SessionCookieName])
 	if mfaCookies[identity.PreAuthCookieName] == nil {
 		t.Fatalf("mfa login missing preauth cookie: %v", mfaCookies)
 	}
@@ -739,6 +746,84 @@ func TestAuthCSRFOriginMatrix(t *testing.T) {
 	s.handler.ServeHTTP(formRec, formReq)
 	if formRec.Code != http.StatusForbidden {
 		t.Fatalf("form missing token = %d body=%s", formRec.Code, formRec.Body.String())
+	}
+}
+
+func TestAuthCSRFTokenRandomSourceFailureFailsClosed(t *testing.T) {
+	s := newAuthTestServer(t, identity.WithRandomBytes(func(int) ([]byte, error) {
+		return nil, errors.New("rng unavailable")
+	}))
+	rec := s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET auth/csrf with failing random = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeInternalError {
+		t.Fatalf("failing random envelope = %+v", env)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("failing random wrote cookies: %v", rec.Result().Cookies())
+	}
+	// 已存在合法 CSRF Cookie 时无需随机源，可直接复用并返回 200。
+	existing := preAuthCSRF()
+	rec = s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.CSRFCookieName, Value: existing}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("existing cookie reuse = %d body=%s", rec.Code, rec.Body.String())
+	}
+	env := decodeAPIEnvelope(t, rec)
+	var data struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil || data.CSRFToken != existing {
+		t.Fatalf("existing cookie reuse data = %s err=%v", env.Data, err)
+	}
+}
+
+func TestAuthMFALoginRandomSourceFailureWritesNoCookies(t *testing.T) {
+	var calls int
+	s := newAuthTestServer(t, identity.WithRandomBytes(func(n int) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return bytes.Repeat([]byte{1}, 32), nil
+		}
+		return nil, errors.New("rng failed")
+	}))
+	csrf := preAuthCSRF()
+	preCookies := []*http.Cookie{{Name: identity.CSRFCookieName, Value: csrf}}
+	origin := "http://app.example.com"
+	rec := s.do(http.MethodPost, "/api/v1/auth/register", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"mfa-rng@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookies, csrfHeader: csrf, origin: origin,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var userID string
+	if err := s.st.QueryRow(context.Background(), "SELECT id FROM users WHERE email = 'mfa-rng@example.com'").Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.st.Exec(context.Background(), "INSERT INTO user_totp (user_id, secret_encrypted, enabled, confirmed_at, last_used_at, created_at, updated_at) VALUES (?, '{\"v\":1}', 1, 1, NULL, 1, 1)", userID); err != nil {
+		t.Fatal(err)
+	}
+	s.writeSettings(`{"security":{"otp_enabled":true}}`)
+	rec = s.do(http.MethodPost, "/api/v1/auth/login", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"mfa-rng@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookies, csrfHeader: csrf, origin: origin,
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("mfa login with failing random = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeInternalError {
+		t.Fatalf("mfa login failing random envelope = %+v", env)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("mfa login failing random wrote cookies: %v", rec.Result().Cookies())
+	}
+	if calls != 2 {
+		t.Fatalf("random source calls = %d, want 2 (challenge token + preauth csrf)", calls)
 	}
 }
 

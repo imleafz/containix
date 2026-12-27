@@ -1,7 +1,10 @@
 package identity_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,8 +13,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/identity"
+	"github.com/imleafz/containix/internal/testutil/testdb"
 )
 
 type csrfTestAuth struct{}
@@ -248,20 +253,56 @@ func TestCSRFValidatorConcurrent(t *testing.T) {
 	}
 }
 
-func TestCSRFTokenGenerationAndFormat(t *testing.T) {
+func TestCSRFTokenGenerationInjectedRandomAndFailure(t *testing.T) {
+	var calls int
+	resolver, err := identity.NewCSRFResolver(func(n int) ([]byte, error) {
+		if n != 32 {
+			t.Fatalf("random source requested %d bytes, want 32", n)
+		}
+		calls++
+		return bytes.Repeat([]byte{byte(calls)}, 32), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	seen := map[string]bool{}
-	for i := 0; i < 4; i++ {
-		tok, err := identity.NewPreAuthCSRFToken()
+	for i := 1; i <= 4; i++ {
+		tok, err := resolver.PreAuthCSRFToken()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !identity.ValidCSRFTokenFormat(tok) || len(tok) != 43 {
-			t.Fatalf("invalid preauth token %q", tok)
+		want := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{byte(i)}, 32))
+		if tok != want || !identity.ValidCSRFTokenFormat(tok) || len(tok) != 43 {
+			t.Fatalf("preauth token %d = %q, want %q", i, tok, want)
 		}
 		if seen[tok] {
 			t.Fatalf("duplicate token generated: %q", tok)
 		}
 		seen[tok] = true
+	}
+	// 随机源错误/长度异常 fail-closed：返回空串/错误且不写 Cookie。
+	for name, random := range map[string]func(int) ([]byte, error){
+		"error": func(int) ([]byte, error) { return nil, errors.New("rng unavailable") },
+		"short": func(int) ([]byte, error) { return []byte{1, 2, 3}, nil },
+	} {
+		r, err := identity.NewCSRFResolver(random)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if tok, err := r.PreAuthCSRFToken(); err == nil || tok != "" {
+			t.Fatalf("%s random: token=%q err=%v, want error and empty", name, tok, err)
+		}
+		rec := httptest.NewRecorder()
+		if tok := r.EnsureCSRFToken(rec, httptest.NewRequest(http.MethodGet, "/", nil)); tok != "" || len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("%s random Ensure = %q cookies=%v", name, tok, rec.Result().Cookies())
+		}
+		rec = httptest.NewRecorder()
+		if tok := r.RotatePreAuthCSRFCookie(rec); tok != "" || len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("%s random Rotate = %q cookies=%v", name, tok, rec.Result().Cookies())
+		}
+	}
+	if _, err := identity.NewCSRFResolver(nil); err == nil {
+		t.Fatal("nil random source accepted")
 	}
 	for _, bad := range []string{
 		"", "short", strings.Repeat("A", 44), strings.Repeat("A", 42) + "=",
@@ -270,5 +311,60 @@ func TestCSRFTokenGenerationAndFormat(t *testing.T) {
 		if identity.ValidCSRFTokenFormat(bad) {
 			t.Errorf("malformed token %q accepted", bad)
 		}
+	}
+}
+
+func TestServiceCSRFTokenUsesInjectedRandomSource(t *testing.T) {
+	st := testdb.SQLite(t).Open(t)
+	suite, err := crypto.NewDefaultSuite("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	svc, err := identity.New(st, suite, identity.WithRandomBytes(func(n int) ([]byte, error) {
+		if n != 32 {
+			t.Fatalf("service random requested %d bytes, want 32", n)
+		}
+		calls++
+		return bytes.Repeat([]byte{byte(10 + calls)}, 32), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := svc.PreAuthCSRFToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{11}, 32))
+	if tok != want || calls != 1 {
+		t.Fatalf("service PreAuthCSRFToken = %q calls=%d, want %q/1", tok, calls, want)
+	}
+	rec := httptest.NewRecorder()
+	if got := svc.EnsureCSRFToken(rec, httptest.NewRequest(http.MethodGet, "/", nil)); got != base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{12}, 32)) {
+		t.Fatalf("service EnsureCSRFToken = %q", got)
+	}
+	if len(rec.Result().Cookies()) != 1 || rec.Result().Cookies()[0].Name != identity.CSRFCookieName {
+		t.Fatalf("service EnsureCSRFToken cookies = %v", rec.Result().Cookies())
+	}
+
+	failSvc, err := identity.New(st, suite, identity.WithRandomBytes(func(int) ([]byte, error) {
+		return nil, errors.New("rng down")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := failSvc.PreAuthCSRFToken(); err == nil || tok != "" {
+		t.Fatalf("failing service random = %q,%v", tok, err)
+	}
+	rec = httptest.NewRecorder()
+	if got := failSvc.ResolveCSRFToken(httptest.NewRequest(http.MethodGet, "/", nil)); got != "" {
+		t.Fatalf("failing service ResolveCSRFToken = %q", got)
+	}
+	if got := failSvc.EnsureCSRFToken(rec, httptest.NewRequest(http.MethodGet, "/", nil)); got != "" || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("failing service EnsureCSRFToken = %q cookies=%v", got, rec.Result().Cookies())
+	}
+	rec = httptest.NewRecorder()
+	if got := failSvc.RotatePreAuthCSRFCookie(rec); got != "" || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("failing service RotatePreAuthCSRFCookie = %q cookies=%v", got, rec.Result().Cookies())
 	}
 }

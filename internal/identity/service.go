@@ -124,6 +124,7 @@ type Service struct {
 	mfa      MFAEvaluator
 	audit    AuditSink
 	random   func(int) ([]byte, error)
+	csrf     *CSRFResolver
 	kdfSem   chan struct{}
 	dummy    string
 	avatar   AvatarStore
@@ -168,6 +169,10 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 	if cfg.random == nil {
 		return nil, errors.New("identity: nil random source")
 	}
+	csrfResolver, err := NewCSRFResolver(cfg.random)
+	if err != nil {
+		return nil, err
+	}
 	s := &Service{
 		db:       db,
 		suite:    suite,
@@ -176,6 +181,7 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		mfa:      cfg.mfa,
 		audit:    cfg.audit,
 		random:   cfg.random,
+		csrf:     csrfResolver,
 		kdfSem:   make(chan struct{}, cfg.kdfConcurrency),
 		avatar:   cfg.avatar,
 		totp:     cfg.totp,

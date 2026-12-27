@@ -247,9 +247,23 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		}
 		assets = loaded
 	}
+	var csrfResolver *identity.CSRFResolver
+	if so.identity != nil {
+		csrfResolver = so.identity.CSRFResolver()
+	}
+	if csrfResolver == nil {
+		// 未注入 identity.Service 的装配/测试路径使用标准 CryptoSuite 随机源；
+		// 生产组合根（app.NewWithStore）始终注入 identity.Service 并共享其 CryptoSuite。
+		resolver, err := identity.NewDefaultCSRFResolver()
+		if err != nil {
+			return nil, fmt.Errorf("server: csrf resolver: %w", err)
+		}
+		csrfResolver = resolver
+	}
 	uiDeps := uiDeps{
-		brand:  layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
-		assets: assets,
+		brand:        layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
+		assets:       assets,
+		csrfResolver: csrfResolver,
 	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,

@@ -14,7 +14,8 @@ import (
 //     回环地址例外）；不输出任何 CORS 允许头。
 //   - 用户 WebSocket：必须携带单一且严格匹配期望源的 Origin（缺失/null/多值/跨源均拒绝），
 //     且为 Cookie 会话；同样要求安全传输与 Fetch Metadata。
-//   - 机器端点例外（meta.Auth=machine_token，例如 /api/v1/agent/tunnel）：不要求 Origin，
+//   - 机器端点例外（meta.Surface=ws 且 meta.Auth=machine_token，例如后续注册的
+//     /api/v1/agent/tunnel 必须声明 surface=ws + auth=machine_token）：不要求 Origin，
 //     出现 Origin 也不参与认证；仍拒绝 Cookie 凭据/混合凭据，凭据只来自 Authorization Bearer。
 //
 // 网关在认证与 CSRF/Origin 之后自动对 surface=sse/ws 路由执行该校验；本文件同时导出

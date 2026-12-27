@@ -161,7 +161,7 @@ func registerAuthRoutes(reg *httpx.Registry, svc *identity.Service) error {
 	}{
 		{AuthRegisterRouteMeta, authRegisterHandler(svc)},
 		{AuthLoginRouteMeta, authLoginHandler(svc)},
-		{AuthCSRFRouteMeta, authCSRFHandler()},
+		{AuthCSRFRouteMeta, authCSRFHandler(svc)},
 		{AuthMeRouteMeta, authMeHandler(svc)},
 		{AuthLogoutRouteMeta, authLogoutHandler(svc)},
 		{AuthLogoutAllRouteMeta, authLogoutAllHandler(svc)},
@@ -248,12 +248,15 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 			return
 		}
 		if result.MFARequired {
-			// 认证状态变化（签发预认证挑战）：轮换预认证 CSRF Cookie，避免旧 token 复用。
-			csrfToken, csrfErr := identity.NewPreAuthCSRFToken()
+			// 认证状态变化（签发预认证挑战）：清除已有会话 Cookie，避免后续公开表单
+			// （如 verify-mfa）被旧会话按会话派生 HMAC 校验；轮换预认证 CSRF Cookie，
+			// 随机源失败 pop 500 且不写任何认证 Cookie。
+			csrfToken, csrfErr := svc.PreAuthCSRFToken()
 			if csrfErr != nil {
 				writeAuthError(w, r, core.New(core.CodeInternalError), "error")
 				return
 			}
+			identity.ClearCookie(w, identity.SessionCookieName, true)
 			identity.SetPreAuthCookie(w, result.ChallengeToken)
 			identity.SetCSRFCookie(w, csrfToken)
 			expiresAt := result.ChallengeExpiresAt
@@ -274,14 +277,19 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 }
 
 // authCSRFHandler 提供公开的预认证 CSRF 预令牌获取入口，确保公开登录/注册表单与
-// htmx 请求可先取得 double-submit token（同源读取 Cookie 值或响应字段）。
-func authCSRFHandler() http.Handler {
+// htmx 请求可先取得 double-submit token（同源读取 Cookie 值或响应字段）；随机源
+// 统一经 identity.Service 的 CryptoSuite，失败返回 500 且不写 Cookie。
+func authCSRFHandler(svc *identity.Service) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if appErr := rejectUnknownAuthQuery(r); appErr != nil {
 			writeAuthError(w, r, appErr, "")
 			return
 		}
-		token := identity.ResolveCSRFToken(r)
+		if svc == nil {
+			writeAuthError(w, r, core.New(core.CodeServiceUnavailable), "")
+			return
+		}
+		token := svc.ResolveCSRFToken(r)
 		if token == "" {
 			writeAuthError(w, r, core.New(core.CodeInternalError), "error")
 			return

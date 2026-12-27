@@ -150,11 +150,12 @@ func hexNibble(c byte) (byte, bool) {
 }
 
 // hasUnsafePercentEscape 逐轮检查 %xx 序列（大小写不敏感）：
-// 拒绝解码字节 <0x20、0x7f、'/' 与 '\'，并最多三轮 PathUnescape 以阻断
-// %2509 / %252F 等双重编码绕过；字面 '+' 与不合法百分号字面量保持不变。
+// 拒绝解码字节 <0x20、0x7f、'/' 与 '\'，并循环解码有效 %xx 至稳定以阻断
+// %2509 / %252F / 多层 %2525252F 等任意深度编码绕过；字面 '+' 与不合法百分号
+// 字面量保持不变（不因局部非法 % 跳过其余有效序列的下一轮检查）。
 func hasUnsafePercentEscape(input string) bool {
 	cur := input
-	for pass := 0; pass < 3; pass++ {
+	for {
 		for i := 0; i+2 < len(cur); i++ {
 			if cur[i] != '%' {
 				continue
@@ -169,13 +170,39 @@ func hasUnsafePercentEscape(input string) bool {
 				return true
 			}
 		}
-		next, err := url.PathUnescape(cur)
-		if err != nil || next == cur {
+		next, changed := decodePercentOnce(cur)
+		if !changed {
 			return false
 		}
 		cur = next
 	}
-	return false
+}
+
+// decodePercentOnce 将所有合法 %xx 解码一次并保留不合法百分号字面量。
+func decodePercentOnce(s string) (string, bool) {
+	if !strings.Contains(s, "%") {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := hexNibble(s[i+1])
+			lo, ok2 := hexNibble(s[i+2])
+			if ok1 && ok2 {
+				b.WriteByte(hi<<4 | lo)
+				i += 2
+				changed = true
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
 }
 
 // ValidateEncodedReturnTo 校验仍为百分号编码的 return_to：

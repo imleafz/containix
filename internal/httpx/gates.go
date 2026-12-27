@@ -38,6 +38,10 @@ func (p Principal) Authenticated() bool { return p.Method != "" }
 // 网关将其统一映射为 401 UNAUTHENTICATED，不向客户端泄露原因。
 var ErrUnauthenticated = errors.New("httpx: unauthenticated")
 
+// errMixedCredentials 表示同一请求同时携带会话 Cookie 与其他凭据载体；网关一律
+// 返回 401（包括整页 HTML GET，禁止 303 登录跳转），不调用 Authenticator。
+var errMixedCredentials = errors.New("httpx: mixed credentials")
+
 // Authenticator 解析路由声明的凭据种类（#49/#57/#63 等后续实现）。
 // mode 为实际要求解析的凭据模式；返回的 Principal.Method 必须与 mode 一致。
 // 任何错误都按未认证 fail-closed（401），不得携带原因到响应。
@@ -166,6 +170,7 @@ type Elevation struct {
 const (
 	sessionCookieName      = "__Host-containix_session"
 	internalTokenHeader    = "X-Containix-Internal-Token"
+	legacyAPIKeyHeader     = "X-API-Key"
 	elevationReasonHeader  = "X-Containix-Elevation-Reason"
 	elevationSecondsHeader = "X-Containix-Elevation-Seconds"
 	defaultElevationSecs   = 300
@@ -308,6 +313,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	// 3. 认证（混合凭据/缺失/无效一律 401；HTML 整页 GET 可 303 登录）。
 	principal, appErr := g.authenticate(r, meta)
 	if appErr != nil {
+		mixed := errors.Is(appErr, errMixedCredentials)
 		g.clearInvalidSessionCookie(w, r, meta)
 		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
@@ -319,7 +325,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 				}
 			}
 		}
-		g.writeUnauthenticated(w, r, meta)
+		g.writeUnauthenticated(w, r, meta, mixed)
 		return
 	}
 	if principal.Authenticated() {
@@ -468,7 +474,7 @@ func stageTwoRateLimitApplies(meta RouteMeta) bool {
 
 func (g *gateEnv) authenticate(r *http.Request, meta RouteMeta) (Principal, error) {
 	if hasMixedCredentials(r) {
-		return Principal{}, ErrUnauthenticated
+		return Principal{}, errMixedCredentials
 	}
 	switch meta.Auth {
 	case MetaAuthNone:
@@ -592,13 +598,13 @@ func hasMixedCredentials(r *http.Request) bool {
 		return true
 	}
 	// X-API-Key 不是受支持的凭据载体，但与会话 Cookie 同时出现时同样按混合凭据拒绝。
-	return len(r.Header.Values("X-API-Key")) > 0
+	return len(r.Header.Values(legacyAPIKeyHeader)) > 0
 }
 
-func (g *gateEnv) writeUnauthenticated(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
+func (g *gateEnv) writeUnauthenticated(w http.ResponseWriter, r *http.Request, meta RouteMeta, mixed bool) {
 	state := StateFromContext(r.Context())
 	if meta.Surface == MetaSurfacePage {
-		if r.Method == http.MethodGet && !isHTMXRequest(r) {
+		if r.Method == http.MethodGet && !isHTMXRequest(r) && !mixed {
 			// 非 htmx 整页 GET 未认证：303 到同源登录页（return_to 严格校验）。
 			if state != nil {
 				state.SetOutcome("auth_failed")
@@ -781,9 +787,10 @@ func authFailureAuditReason(r *http.Request, meta RouteMeta) (reason, credKind, 
 	if r == nil {
 		return "", "", "", false
 	}
-	// 混合凭据：按安全基线 §4 区分合法 API Key 与其它格式合法凭据；
-	// 畸形 Bearer/缺失凭据不写逐次审计。
-	if hasSessionCookie(r) && (hasAuthorizationHeader(r) || len(r.Header.Values(internalTokenHeader)) > 0) {
+	// 混合凭据（含会话 Cookie 与 Authorization/内部令牌/X-API-Key 同时出现）：
+	// 按安全基线 §4 区分凭据类别与展示前缀；仅格式合法的 Bearer API Key 记 api_key，
+	// 机器/内部令牌映射到对应类别，畸形/空载体不写逐次审计，绝不误记 invalid_session。
+	if hasMixedCredentials(r) {
 		if token, ok := ParseBearerToken(r); ok {
 			switch {
 			case IsValidAPIKeyToken(token):
@@ -794,6 +801,9 @@ func authFailureAuditReason(r *http.Request, meta RouteMeta) (reason, credKind, 
 		}
 		if _, ok := SingleHeaderNonEmpty(r, internalTokenHeader); ok {
 			return "mixed_credentials", "internal_token", "", true
+		}
+		if _, ok := SingleHeaderNonEmpty(r, legacyAPIKeyHeader); ok {
+			return "mixed_credentials", "", "", true
 		}
 		return "", "", "", false
 	}

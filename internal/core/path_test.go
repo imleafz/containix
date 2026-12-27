@@ -164,4 +164,23 @@ func TestValidateReturnTo(t *testing.T) {
 	if got := LoginRedirectPath("/environments"); got != "/login?return_to=%2Fenvironments" {
 		t.Fatalf("LoginRedirectPath = %q", got)
 	}
+	// 任意深度多层编码（4/6/8 层）的斜杠、反斜杠与控制字符都必须拒绝，避免固定轮数绕过。
+	for _, base := range []string{"/a%252525252Fb%zz", "/a%252525252Fb%", "/a%2Fb", "/a%5Cb", "/a%0Db", "/a%00b"} {
+		encoded := base
+		for depth := 1; depth <= 8; depth++ {
+			encoded = strings.ReplaceAll(encoded, "%", "%25")
+			if depth < 4 {
+				continue
+			}
+			if _, err := ValidateReturnTo(encoded); !errors.Is(err, ErrUnsafePath) {
+				t.Errorf("ValidateReturnTo(depth=%d %q) accepted: %v", depth, encoded, err)
+			}
+			if _, err := ValidateEncodedReturnTo(encoded); !errors.Is(err, ErrUnsafePath) {
+				t.Errorf("ValidateEncodedReturnTo(depth=%d %q) accepted: %v", depth, encoded, err)
+			}
+			if got := LoginRedirectPath(encoded); got != "/login?return_to=%2F" {
+				t.Errorf("LoginRedirectPath(depth=%d) = %q, want fallback", depth, got)
+			}
+		}
+	}
 }

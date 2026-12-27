@@ -151,12 +151,19 @@ func TestSSEHandshakeValidation(t *testing.T) {
 		{"Origin": "http://localhost:8090"},
 	} {
 		req := streamRequest(http.MethodGet, "http://localhost:8090/api/v1/test/events", headers, sessionCookie)
+		req.RemoteAddr = "127.0.0.1:12345"
 		rec := httptest.NewRecorder()
 		hLocal.ServeHTTP(rec, req)
 		if rec.Code != 200 {
 			t.Fatalf("localhost SSE headers=%v status=%d body=%s", headers, rec.Code, rec.Body.String())
 		}
 	}
+	// Host=localhost 但直连 peer 非回环：不得享受本地开发例外。
+	reqLocal := streamRequest(http.MethodGet, "http://localhost:8090/api/v1/test/events", nil, sessionCookie)
+	reqLocal.RemoteAddr = "203.0.113.9:1234"
+	recLocal := httptest.NewRecorder()
+	hLocal.ServeHTTP(recLocal, reqLocal)
+	decodeStreamError(t, recLocal, 403, core.CodeCSRFailed)
 
 	// 受信代理提供 https/host：合法同源 Origin 通过；非受信直连伪造转发头不生效。
 	trusted := mustCIDR(t, "10.0.0.0/8")
@@ -236,15 +243,22 @@ func TestWebSocketHandshakeValidation(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	decodeStreamError(t, rec, 403, core.CodeCSRFailed)
 
-	// 本地开发回环 http（PublicOrigin 未配置）允许，Origin 仍须精确匹配。
+	// 本地开发回环 http（PublicOrigin 未配置）允许，Origin 仍须精确匹配；peer 非回环拒绝。
 	hLocal, _ := newStreamTestHandler(t, Options{Logger: logger, LogSampleRate: 0})
 	req = streamRequest(http.MethodGet, "http://localhost:8090/api/v1/test/exec", map[string]string{"Origin": "http://localhost:8090"}, sessionCookie)
+	req.RemoteAddr = "127.0.0.1:12345"
 	rec = httptest.NewRecorder()
 	hLocal.ServeHTTP(rec, req)
 	if rec.Code != 200 || rec.Body.String() != "stream-ok" {
 		t.Fatalf("localhost WS status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	req = streamRequest(http.MethodGet, "http://localhost:8090/api/v1/test/exec", map[string]string{"Origin": "http://evil.example"}, sessionCookie)
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec = httptest.NewRecorder()
+	hLocal.ServeHTTP(rec, req)
+	decodeStreamError(t, rec, 403, core.CodeCSRFailed)
+	req = streamRequest(http.MethodGet, "http://localhost:8090/api/v1/test/exec", map[string]string{"Origin": "http://localhost:8090"}, sessionCookie)
+	req.RemoteAddr = "203.0.113.9:1234"
 	rec = httptest.NewRecorder()
 	hLocal.ServeHTTP(rec, req)
 	decodeStreamError(t, rec, 403, core.CodeCSRFailed)
@@ -300,11 +314,17 @@ func TestMachineWebSocketException(t *testing.T) {
 	decodeStreamError(t, rec, 403, core.CodeCSRFailed)
 
 	req = streamRequest(http.MethodGet, "http://localhost:8090/api/v1/agent/tunnel", bearer)
+	req.RemoteAddr = "127.0.0.1:12345"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("machine WS localhost = %d body=%s", rec.Code, rec.Body.String())
 	}
+	req = streamRequest(http.MethodGet, "http://localhost:8090/api/v1/agent/tunnel", bearer)
+	req.RemoteAddr = "203.0.113.9:1234"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	decodeStreamError(t, rec, 403, core.CodeCSRFailed)
 }
 
 func TestStreamHandshakeValidatorsAndMiddleware(t *testing.T) {
@@ -381,17 +401,22 @@ func TestStreamHandshakeValidatorsAndMiddleware(t *testing.T) {
 func TestOriginPolicySecureTransportAndFetchMetadataHelpers(t *testing.T) {
 	for _, tc := range []struct {
 		target string
+		remote string
 		want   bool
 	}{
-		{"https://app.example.com/", true},
-		{"http://localhost:8090/", true},
-		{"http://127.0.0.1:8090/", true},
-		{"http://[::1]:8090/", true},
-		{"http://app.example.com/", false},
+		{"https://app.example.com/", "203.0.113.9:1234", true},
+		{"http://localhost:8090/", "127.0.0.1:12345", true},
+		{"http://127.0.0.1:8090/", "127.0.0.1:12345", true},
+		{"http://[::1]:8090/", "[::1]:12345", true},
+		{"http://localhost:8090/", "203.0.113.9:1234", false},
+		{"http://127.0.0.1:8090/", "203.0.113.9:1234", false},
+		{"http://app.example.com/", "127.0.0.1:12345", false},
+		{"http://app.example.com/", "203.0.113.9:1234", false},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		req.RemoteAddr = tc.remote
 		if got := IsSecureRequest(req); got != tc.want {
-			t.Errorf("IsSecureRequest(%s) = %v, want %v", tc.target, got, tc.want)
+			t.Errorf("IsSecureRequest(%s, remote=%s) = %v, want %v", tc.target, tc.remote, got, tc.want)
 		}
 	}
 	req := httptest.NewRequest(http.MethodPost, "http://app.example.com/", nil)

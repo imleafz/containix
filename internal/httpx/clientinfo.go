@@ -73,7 +73,8 @@ func EffectiveHost(r *http.Request) string {
 }
 
 // IsSecureRequest 报告请求是否处于安全传输语义（内置 TLS 或受信代理 proto=https），
-// 或属于本地开发回环地址（http://localhost / 127.0.0.1 / [::1]，与浏览器 Secure Cookie 例外一致）。
+// 或属于本地开发回环场景：有效 Host 与直连 RemoteAddr 均为回环地址
+// （http://localhost / 127.0.0.1 / [::1]，与浏览器 Secure Cookie 例外一致）。
 func IsSecureRequest(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -81,7 +82,12 @@ func IsSecureRequest(r *http.Request) bool {
 	if EffectiveScheme(r) == "https" {
 		return true
 	}
-	return isLoopbackHost(EffectiveHost(r))
+	return isLoopbackHost(EffectiveHost(r)) && isLoopbackPeer(r.RemoteAddr)
+}
+
+func isLoopbackPeer(remoteAddr string) bool {
+	ip := parsePeerIP(remoteAddr)
+	return ip != nil && ip.IsLoopback()
 }
 
 func isLoopbackHost(host string) bool {

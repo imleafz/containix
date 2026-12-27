@@ -458,6 +458,7 @@ func TestProbeMixedCredentialsAlwaysRejected(t *testing.T) {
 		{"cookie+wrong bearer token", map[string]string{"Authorization": "Bearer wrong-token"}},
 		{"cookie+lowercase bearer", map[string]string{"Authorization": "bearer " + token32}},
 		{"cookie+internal token", map[string]string{"X-Containix-Internal-Token": token32}},
+		{"cookie+x-api-key", map[string]string{"X-API-Key": "legacy-key"}},
 	}
 	for _, path := range []string{"/health", "/metrics", "/debug/pprof/"} {
 		for _, tc := range authHeaders {
