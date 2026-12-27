@@ -588,6 +588,13 @@ func TestAuthzMemberRolesMultiAndClearBrowser(t *testing.T) {
 	if editDialog == "" {
 		t.Fatal("Plain member role edit dialog missing")
 	}
+	// 安装可观察的浏览器侧完成信号：等待 #team-members 交换真正落地后再执行下一次提交，
+	// 避免在 htmx 请求在途（hx-sync="this:drop"）或旧 dialog/form 尚未被替换时重复提交。
+	b.EvalBool(`(() => {
+		window.__authzMemberSwaps = 0;
+		document.addEventListener('htmx:after:swap', () => { window.__authzMemberSwaps += 1; });
+		return true;
+	})()`)
 	b.Click(fmt.Sprintf(`button[data-dialog-open=%q]`, editDialog))
 	b.WaitPredicate(fmt.Sprintf(`document.getElementById(%q)?.open === true`, editDialog))
 	formID := strings.TrimSuffix(editDialog, "-dialog")
@@ -597,14 +604,14 @@ func TestAuthzMemberRolesMultiAndClearBrowser(t *testing.T) {
 		[%q, %q].forEach((id) => { const cb = form.querySelector('input[type=checkbox][name="role_ids"][value="' + id + '"]'); if (cb) cb.checked = true; });
 		form.querySelector('button[type=submit]').click(); return true;
 	})()`, formID, role1, role2))
-	b.WaitPredicate(`document.querySelector('#team-members-table')?.textContent.includes('plain@example.com') === true`)
+	b.WaitPredicate(fmt.Sprintf(`window.__authzMemberSwaps >= 1 && document.getElementById(%q)?.open === false && !!document.querySelector('#team-members-table')?.textContent.includes('Multi Role 1')`, editDialog))
 	for i := 0; i < 20 && countRoles() != 2; i++ {
 		b.Sleep(100 * time.Millisecond)
 	}
 	if got := countRoles(); got != 2 {
 		t.Fatalf("multi role count = %d, want 2", got)
 	}
-	// 取消全部团队角色并保存 → 明确清除。
+	// 取消全部团队角色并保存 → 明确清除（需等待新 DOM 中的编辑按钮就绪）。
 	b.Click(fmt.Sprintf(`button[data-dialog-open=%q]`, editDialog))
 	b.WaitPredicate(fmt.Sprintf(`document.getElementById(%q)?.open === true`, editDialog))
 	b.EvalBool(fmt.Sprintf(`(() => {
@@ -612,6 +619,7 @@ func TestAuthzMemberRolesMultiAndClearBrowser(t *testing.T) {
 		[%q, %q].forEach((id) => { const cb = form.querySelector('input[type=checkbox][name="role_ids"][value="' + id + '"]'); if (cb) cb.checked = false; });
 		form.querySelector('button[type=submit]').click(); return true;
 	})()`, formID, role1, role2))
+	b.WaitPredicate(fmt.Sprintf(`window.__authzMemberSwaps >= 2 && document.getElementById(%q)?.open === false && !document.querySelector('#team-members-table')?.textContent.includes('Multi Role 1')`, editDialog))
 	for i := 0; i < 20 && countRoles() != 0; i++ {
 		b.Sleep(100 * time.Millisecond)
 	}
