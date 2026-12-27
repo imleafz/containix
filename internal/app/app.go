@@ -11,6 +11,7 @@ import (
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/events"
 	"github.com/imleafz/containix/internal/ha"
+	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/worker"
@@ -22,6 +23,7 @@ type App struct {
 	log         *slog.Logger
 	srv         *server.Server
 	cryptoSuite *crypto.Suite
+	identity    *identity.Service
 	runtime     *runtimeState
 	ownsStore   bool
 	closeOnce   sync.Once
@@ -56,7 +58,11 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	if err != nil {
 		return nil, err
 	}
-	srvOpts := append([]server.Option{server.WithDB(st)}, opts...)
+	identitySvc, err := identity.New(st, cryptoSuite)
+	if err != nil {
+		return nil, err
+	}
+	srvOpts := append([]server.Option{server.WithDB(st), server.WithIdentity(identitySvc)}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
 	if err != nil {
 		return nil, err
@@ -66,13 +72,16 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		return nil, err
 	}
 	return &App{
-		cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite,
+		cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite, identity: identitySvc,
 		runtime: rt, ownsStore: true,
 	}, nil
 }
 
 // CryptoSuite 返回组合根构造的密码门面（已含 provider 与只读密钥环）。
 func (a *App) CryptoSuite() crypto.CryptoSuite { return a.cryptoSuite }
+
+// Identity 返回组合根构造的本地认证/会话服务（未注入 Store 时为 nil）。
+func (a *App) Identity() *identity.Service { return a.identity }
 
 // Store 返回组合根持有的 Store（未注入时为 nil）。
 func (a *App) Store() *store.Store {

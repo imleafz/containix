@@ -25,6 +25,7 @@ func TestStandardProviderCatalog(t *testing.T) {
 		AlgHMACSHA256: {CapabilityHMAC, 32},
 		AlgSHA256:     {CapabilityHash, 0},
 		AlgHKDFSHA256: {CapabilityKDF, 0},
+		AlgArgon2id:   {CapabilityPasswordHash, 0},
 	}
 	if len(algs) != len(want) {
 		t.Fatalf("algorithms=%v want %d entries", algs, len(want))
@@ -162,9 +163,6 @@ func TestStandardProviderDeriveKey(t *testing.T) {
 
 func TestStandardProviderReservedCapabilities(t *testing.T) {
 	p := testStandardProvider(t)
-	if _, err := p.PasswordHasher(AlgArgon2id); !errors.Is(err, ErrCapabilityUnsupported) {
-		t.Fatalf("PasswordHasher(argon2id) error=%v, want ErrCapabilityUnsupported", err)
-	}
 	if _, err := p.PasswordHasher("unknown"); !errors.Is(err, ErrUnsupportedAlgorithm) {
 		t.Fatalf("PasswordHasher(unknown) error=%v", err)
 	}

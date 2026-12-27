@@ -6,7 +6,7 @@
 >
 > 关系：数据模型与 `*_encrypted` 列见[数据模型](../data-model.md)；安全基线见[认证、授权与安全基线](./security-baseline.md)；配置与密钥环备份/镜像约束见[部署、可观测性与外挂工具基线](./deployment-observability-baseline.md)（ADR 0023/0024）；审计锚点见 [ADR 0013](../adr/0013-audit-hash-chain.md)；产品范围见[产品规格](../spec.md)。
 >
-> 当前已落地部分：#37 契约常量/错误/检查门禁（`tools/cryptocheck`、`mise run crypto-check`、`mise run build`/Dockerfile 与 CI 接入）保持；#41 已落地标准 provider（AES-256-GCM、HMAC-SHA256、SHA-256、HKDF-SHA256；Go 1.27 标准库 `crypto/hkdf`，无新增外部依赖）、v1 信封严格解析/加解密/AAD/上下文/上限与错误语义、`SignMAC/VerifyMAC`、密钥环严格加载校验与只读状态迁移辅助（`FileKeyringLoader`、`ValidateKeyring`、`GenerateKeyringKey`/`ActivateKeyringKey`/`RetireKeyringKey`，不写文件）、`NewCryptoSuite`/`NewDefaultSuite`、重加密引擎 `EnvelopeRotator`（`RotationBackend`）与 `internal/store` 双方言适配（`NewRotator`/`StoreRotationBackend`），以及在 `internal/config` 复用同一密钥环 loader 与 `internal/app` 启动构造标准套件/日志摘要。Argon2id 口令哈希仍由 #49 接入（#41 不引入 `golang.org/x/crypto`，`PasswordHasher("argon2id")` 当前返回 `ErrCapabilityUnsupported`）；`ed25519` 保留未启用；私有 provider/私有构建流水线、业务 `*_encrypted` 服务层接入（#51/#66/#76/#77/#107/#118/#125/#126/#132/#133/#136/#137）、审计锚点不重签与轮换运维入口（#133/#155）尚未落地。未完成项不得声称已验收。
+> 当前已落地部分：#37 契约常量/错误/检查门禁（`tools/cryptocheck`、`mise run crypto-check`、`mise run build`/Dockerfile 与 CI 接入）保持；#41 已落地标准 provider（AES-256-GCM、HMAC-SHA256、SHA-256、HKDF-SHA256；Go 1.27 标准库 `crypto/hkdf`，无新增外部依赖）、v1 信封严格解析/加解密/AAD/上下文/上限与错误语义、`SignMAC/VerifyMAC`、密钥环严格加载校验与只读状态迁移辅助（`FileKeyringLoader`、`ValidateKeyring`、`GenerateKeyringKey`/`ActivateKeyringKey`/`RetireKeyringKey`，不写文件）、`NewCryptoSuite`/`NewDefaultSuite`、重加密引擎 `EnvelopeRotator`（`RotationBackend`）与 `internal/store` 双方言适配（`NewRotator`/`StoreRotationBackend`），以及在 `internal/config` 复用同一密钥环 loader 与 `internal/app` 启动构造标准套件/日志摘要。#49 已落地 Argon2id 口令哈希（标准 provider 注册 `argon2id` 能力，锁定 `golang.org/x/crypto v0.62.0` 的 `argon2/IDKey` 与安全基线参数；`PasswordHasher("argon2id")` 可用，PHC 严格解析/重哈希/错误 fail-closed）；`ed25519` 保留未启用；私有 provider/私有构建流水线、业务 `*_encrypted` 服务层接入（#51/#66/#76/#77/#107/#118/#125/#126/#132/#133/#136/#137）、审计锚点不重签与轮换运维入口（#133/#155）尚未落地。未完成项不得声称已验收。
 
 ## 1. 范围与术语
 
@@ -30,7 +30,7 @@ CryptoSuite 的能力按显式算法标识暴露；每个持久化消费点必�
 | 哈希 | `sha256` | `CryptoSuite.Hash` | `token_hash`/`code_hash`/`state_hash`/`relay_state_hash` 等 64 字符小写十六进制与审计行哈希在 v0.1 标准 profile 固定为 SHA-256；私有 profile 若改变持久化哈希格式必须先立 ADR 并解决存量兼容，不得静默切换。 |
 | HMAC | `hmac-sha256` | `Provider.NewHMAC`、`CryptoSuite.HMAC`、`CryptoSuite.SignMAC/VerifyMAC` | 审计锚点（`audit_anchor` 用途）与游标签名（`cursor` 用途）使用密钥环条目及其 `alg`；其他按记录 HMAC（如 Webhook HMAC）使用显式算法与解密后的通道密钥。标准 profile 为 HMAC-SHA256；验证使用常量时间比较。 |
 | KDF | `hkdf-sha256` | `CryptoSuite.DeriveKey` | 仅用于从主密钥/秘密派生带用途和长度的子密钥/密钥材料；不得用于口令哈希（口令必须使用口令哈希能力）。输出长度 1..64 字节，派生结果不得落库或写日志。 |
-| 口令哈希 | `argon2id`（PHC 字符串） | `PasswordHasher`（`CryptoSuite.PasswordHasher`） | 参数锁定见安全基线 §3.1（`m=65536` KiB、`t=3`、`p=4`、盐 16 字节、输出 32 字节），由 #49 接入 `golang.org/x/crypto/argon2`；`password_hash` 必须以 PHC 字符串携带算法与参数，验证按 PHC 算法分发，参数低于策略时在事务外重哈希，未知算法/非法 PHC 一律失败（fail-closed）。私有 profile 如注册额外 PHC 算法需独立 ADR/规格并保持不低于现行安全参数。 |
+| 口令哈希 | `argon2id`（PHC 字符串） | `PasswordHasher`（`CryptoSuite.PasswordHasher`） | 参数锁定见安全基线 §3.1（`m=65536` KiB、`t=3`、`p=4`、盐 16 字节、输出 32 字节），由 #49 接入 `golang.org/x/crypto v0.62.0` 的 `argon2/IDKey` 并生成/严格解析 PHC 字符串；`password_hash` 必须以 PHC 字符串携带算法与参数，验证按 PHC 算法分发，参数低于策略时在事务外重哈希，未知算法/非法 PHC 一律失败（fail-closed）。私有 profile 如注册额外 PHC 算法需独立 ADR/规格并保持不低于现行安全参数。 |
 | 签名 | `ed25519`（保留可选，标准 profile 当前不用于认证） | `CryptoSuite.Sign/Verify` | 仅用于未来明确需要的签名制品（如导出清单/来源证明）；v0.1 的会话/令牌/CSRF/TOTP/审计锚点不使用非对称签名。未实现或未注册算法返回 `ErrCapabilityUnsupported`/`ErrUnsupportedAlgorithm`，绝不回退其他算法；私有 profile 可注册 SM2。 |
 
 协议/平台固定算法不因 CryptoSuite 替换：TLS 套件继续按 Go `crypto/tls` 安全默认（ADR 0023）；TOTP 固定 HMAC-SHA1（RFC 6238，安全基线 §3.2）；OIDC `id_token`/SAML 验签按各协议规范；口令会话/API Key/节点凭据的令牌格式与哈希格式按安全基线固定。
@@ -194,10 +194,10 @@ type Rotator interface {
 
 ## 4. 默认构建与标准密码 profile
 
-- 公开仓库默认构建（`go build ./...`、`mise run build`、CI `go` job、公开 release 镜像）只依赖标准 provider；标准算法注册：`aes-256-gcm`（AES-256-GCM，`crypto/aes.NewCipher(32 bytes)` + `crypto/cipher.NewGCM`，12 字节随机 nonce、16 字节标签，参考 NIST SP 800-38D）；`hmac-sha256`（`crypto/hmac` + `crypto/sha256`，32 字节密钥）；`sha256`；`hkdf-sha256`（Go 1.27 标准库 `crypto/hkdf`，#41 已核对）；`argon2id`（#49 引入 `golang.org/x/crypto/argon2`，参数锁定安全基线）；`ed25519` 仅为保留能力（未实现时返回 `ErrCapabilityUnsupported`）。
+- 公开仓库默认构建（`go build ./...`、`mise run build`、CI `go` job、公开 release 镜像）只依赖标准 provider；标准算法注册：`aes-256-gcm`（AES-256-GCM，`crypto/aes.NewCipher(32 bytes)` + `crypto/cipher.NewGCM`，12 字节随机 nonce、16 字节标签，参考 NIST SP 800-38D）；`hmac-sha256`（`crypto/hmac` + `crypto/sha256`，32 字节密钥）；`sha256`；`hkdf-sha256`（Go 1.27 标准库 `crypto/hkdf`，#41 已核对）；`argon2id`（#49 已接入 `golang.org/x/crypto v0.62.0` 的 `argon2/IDKey`，参数锁定安全基线）；`ed25519` 仅为保留能力（未实现时返回 `ErrCapabilityUnsupported`）。
 - AES-256-GCM 使用随机 96 位 nonce 时同一密钥全生命周期最多 2^32 次加密（NIST SP 800-38D §8.3；OWASP 密钥管理指南同限）；运维必须按使用量/时间（`not_after`）轮换并在达到上限前切换主用密钥。应用不持久化跨副本使用计数，故必须通过保守轮换周期（建议默认不超过 90 天及任何高写入量阈值提前轮换；具体 cryptoperiod 由部署/评审确认）和 `not_after` 控制；不得重复使用 nonce。
 - 信封/密钥环契约、限制、错误与检查工具属于公开仓库；**公开仓库不得包含 SM2/SM3/SM4/SM9/ZUC 实现、国密库依赖、国密汇编或私有模块路径**。`CGO_ENABLED=0` 与 `unsafe` 禁用规则继续适用。
-- 标准实现已由 #41 落地（Go 1.27 标准库，无新增外部依赖）：`NewDefaultProvider` 返回 `standard` provider，注册 `aes-256-gcm`/`hmac-sha256`/`sha256`/`hkdf-sha256` 四项能力；`argon2id` 仍待 #49 引入 `golang.org/x/crypto/argon2` 并以 PHC 参数锁定，`ed25519` 保留返回 `ErrCapabilityUnsupported`。
+- 标准实现已由 #41 落地（Go 1.27 标准库，无新增外部依赖），#49 新增 `argon2id`：`NewDefaultProvider` 返回 `standard` provider，注册 `aes-256-gcm`/`hmac-sha256`/`sha256`/`hkdf-sha256`/`argon2id` 五项能力；`golang.org/x/crypto v0.62.0` 仅由标准 provider 的口令哈希实现使用，`ed25519` 保留返回 `ErrCapabilityUnsupported`。
 
 ## 5. 私有实现装配
 
@@ -222,7 +222,7 @@ type Rotator interface {
 
 ### 5.2 依赖与许可边界
 
-- 公开仓库：密码算法优先 Go 标准库；唯一计划中的外部密码依赖是 #49 的 `golang.org/x/crypto/argon2`（记录版本/来源，按 ADR 0005 锁定）；禁止任何 SM 库、C 绑定（CGO 禁用）、Go `plugin`、`unsafe` 密码实现。
+- 公开仓库：密码算法优先 Go 标准库；唯一外部密码依赖是 #49 已锁定并记录来源的 `golang.org/x/crypto v0.62.0`（`argon2/IDKey`，版本/来源见 ADR 0016 与 `go.mod`/`go.sum`）；禁止任何 SM 库、C 绑定（CGO 禁用）、Go `plugin`、`unsafe` 密码实现。
 - 私有仓库：私有 SM 实现/依赖的许可证、版本、来源、已知答案向量与安全评审由私有流程保留并在私有 SBOM/NOTICE 声明；不得把私有代码、版权头、内部地址或私有模块路径带入公开仓库、公开文档示例、公开镜像或公开 SBOM。
 - 公开二进制不得链接任何私有模块；公开 release SBOM 只包含公开模块与公开依赖；私有发行版必须独立生成含私有依赖的 SBOM 与许可声明（#156/#157 的私有流程另行处理；公开仓库仅覆盖公开构建检查）。
 
@@ -300,7 +300,7 @@ type Rotator interface {
   `github.com/tjfoc/gmsm`、`github.com/emmansun/gmsm`、`github.com/deatil/go-cryptobin`、`github.com/ZZMarquis/gm`、`github.com/need-being/gmcrypto`、`github.com/GmSSL/GmSSL-Go`、`github.com/xlcetc/cryptogm`、`github.com/rongzer/gm`、`github.com/weiji-bilibili/SMGo`。
 - 禁用标准库/特殊 import：`C`（cgo）、`plugin`、`unsafe`。
 - 禁用原始二进制标记：上述模块前缀（原始与大小写转义形式）、`internal/crypto/private`、配置的额外私有前缀。
-- Go 标准库 `crypto/*`、`golang.org/x/crypto/argon2`（计划 #49）不在禁用范围；私有模块占位/配置前缀仅用于阻止公开仓库误引用。
+- Go 标准库 `crypto/*`、`golang.org/x/crypto/argon2`（#49 已锁定 v0.62.0）不在禁用范围；私有模块占位/配置前缀仅用于阻止公开仓库误引用。
 
 ### 7.4 通过/失败语义
 
@@ -320,7 +320,8 @@ type Rotator interface {
 ### 7.6 当前测试状态与下游
 
 - 已落地：`internal/crypto/spec_test.go` 校验信封/密钥环 JSON 字段、常量上限、算法/用途/状态与错误哨兵；#41 新增 `provider_standard_test.go`/`envelope_test.go`/`keyring_test.go`/`mac_test.go`/`rotation_test.go` 覆盖标准 provider 能力与失败语义、v1 信封规范/AAD/严格解析/篡改/上下文/上限/过期与退役/随机失效/并发往返、密钥环严格校验与只读状态迁移/脱敏输出、`SignMAC/VerifyMAC` 与双读验签、重加密引擎的 DryRun/FailFast/续跑/CAS 冲突重试/并发/致命错误；`internal/store/rotator_test.go` 在 SQLite 临时文件库与 `CONTAINIX_TEST_POSTGRES_DSN` PostgreSQL 上覆盖全部可写加密列、只读 `stacks.git_auth`、NULL 跳过、幂等/DryRun/FailFast/并发 Rotator 与后端 CAS/只读保护；`internal/app/crypto_test.go` 覆盖启动构造/日志摘要脱敏/非法密钥环 fail-closed；`tools/cryptocheck/main_test.go` 覆盖干净仓库、真实仓库通过、禁用 import（含 `unsafe`/`plugin`/`C`）/模块/replace、go.sum 与 go.mod 大写转义（`!z!z!marquis`）与超长 go.sum 行、构建约束正例/混合/析取/嵌套取反反例与 BOM/超长首行/块注释含 `package`/块注释内标签反例、构建配置规则（含 `GOFLAGS=-tags=`、注释反例、注释不能充当必需命令、Dockerfile `-binary-only` 要求）、`go.work`/`vendor`、默认扫描 `crypto-gm/`/`dist/`/`bin/`/`.tmp/`、`-local-dev` Git 忽略/未跟踪/强制跟踪条件、`-forbid-module` 可配置前缀、build info 规则、二进制 raw string 与符号实测（真实构建）、无符号表跳过与 `go tool nm` 执行错误报告、内部临时模块的 Docker build stage 等价模拟（仅 COPY 文件 + `-binary-only`）与真实 Dockerfile 断言；`mise run crypto-check` 与 `mise run build` 的二进制检查接入 verify/CI/Dockerfile；`-forbid-module` 末尾 `/` 规范化有测试覆盖。
-- 未落地（下游）：#49 口令哈希（Argon2id 与 `golang.org/x/crypto/argon2`）；#51 TOTP 信封；#66/#132/#133 审计锚点与游标业务衔接；#76/#77/#81 Agent 凭据/入网 secret；#107/#118/#125/#126/#136/#137 各秘密字段服务层接入；#153 镜像最终化（保留 binary check）；#156 发布 SBOM/签名（公开 SBOM 无私密模块）；#157 许可/脱敏；私有 provider 叠加层与私有构建流水线；重加密运维入口/调度（#155）。未完成前不得视为全部业务字段或私有构建验收通过。
+- 已落地（#49）：`internal/crypto/password_argon2.go` 标准 provider `argon2id` 实现（`golang.org/x/crypto v0.62.0` `argon2/IDKey`，PHC 格式 `$argon2id$v=19$m=65536,t=3,p=4$<salt_b64>$<hash_b64>`，盐 16 字节/输出 32 字节，严格解析与参数上限、低参数 `needsRehash`、超长口令与随机失败 fail-closed），以及 `password_argon2_test.go` 测试。
+- 未落地（下游）：#51 TOTP 信封；#66/#132/#133 审计锚点与游标业务衔接；#76/#77/#81 Agent 凭据/入网 secret；#107/#118/#125/#126/#136/#137 各秘密字段服务层接入；#153 镜像最终化（保留 binary check）；#156 发布 SBOM/签名（公开 SBOM 无私密模块）；#157 许可/脱敏；私有 provider 叠加层与私有构建流水线；重加密运维入口/调度（#155）。未完成前不得视为全部业务字段或私有构建验收通过。
 
 ## 8. 配置、运维与备份衔接
 
@@ -335,7 +336,7 @@ type Rotator interface {
 | --- | --- |
 | #38 配置与组合根 | 读取 `CONTAINIX_KEYRING_FILE`（空/缺失/不可读/非法/超限 fail-closed）；HA/多进程要求 keyring+cursor 主用；错误不回显材料；无热加载/两阶段重启语义；启动 provider 校验；`mise run crypto-check` 仍通过。 |
 | #41 标准实现与轮换 | **已落地**：标准 provider 注册/能力表；信封字段/严格解析/AAD/上下文/限制/篡改/跨行替换/算法与密钥不匹配/未知版本；nonce 随机且不复用；keyring 严格解析/重复/主用唯一/退役材料/算法校验/不支持算法启动失败；双读单写、CAS 重加密/并发/断点续跑/回滚/失败报告；错误不含秘密；双方言 SQLite 临时文件库/PG 测试；`*_encrypted` 列表与明文仅一次返回仍由下游业务 service（#51/#107/#118/#125/#126/#132/#136/#137）验收。 |
-| #49/#51 认证与 TOTP | Argon2id PHC 参数/重哈希/dummy 校验接入 `PasswordHasher`；TOTP secret 经信封+context `user_totp.secret_encrypted:<user_id>` 存储、仅 setup 响应一次；随机源失败 fail-closed。 |
+| #49/#51 认证与 TOTP | Argon2id PHC 参数/重哈希/dummy 校验接入 `PasswordHasher`（#49 已落地 `internal/crypto` 实现与 `internal/identity` dummy/信号量接入）；TOTP secret 经信封+context `user_totp.secret_encrypted:<user_id>` 存储、仅 setup 响应一次（#51）；随机源失败 fail-closed。 |
 | #54/#57/#64 令牌/会话/API Key | 令牌格式与 `crypto/rand`/随机源能力一致；SHA-256 哈希格式不被 provider 静默改变；生成失败不降级。 |
 | #66/#132/#133 审计 | 锚点 `SignMAC("audit_anchor", ...)` 含 key_id；主用签名/次用验签/未知/退役失败；锚点轮换保留旧 key_id 可验；`prune` 标记；不重签历史锚点；密钥材料不落库/日志。 |
 | #76/#77/#81 Agent 凭据与入网 | `environment_enrollment.secret_encrypted` 信封与轮换；节点凭据仅哈希；Agent `AGENT_CREDENTIAL_FILE` 0600 不依赖服务端 keyring；Agent 二进制 no-SM 检查；入网 secret 轮换与 keyring 轮换独立。 |
@@ -354,7 +355,7 @@ type Rotator interface {
   5. 密钥轮换周期与用量监控（NIST SP 800-57 / SP 800-38D 2^32 限制下应用无法跨副本计数；是否接受仅靠保守周期/`not_after` 与运维监控）；未来 KMS/HSM 接入另立 ADR。
   6. 口令哈希是否允许私有 profile 注册额外 PHC 算法及其参数/合规评估；审计锚点 HMAC 私有算法字段的兼容评测（ADR 0013 现有 HMAC-SHA256 默认）。
   7. 禁用清单与 `tools/cryptocheck` 规则的演进治理（新增库/构建配置形态变更需同 PR 更新规格/工具/测试）。
-- **已知风险**：非热加载导致轮换需要两次滚动重启与运维协调；错误密钥环可在重启时导致 fail-closed 不可用；主用密钥/密钥环丢失不可恢复；跨副本无法精确强制 2^32 次加密次数上限（依赖保守轮换与监控）；兼容只读 `stacks.git_auth` 旧密文仍需 `envelope` 解密能力且不能新写；私有构建的供应链/许可/SBOM 独立治理，公开检查不能替代私有验收；#41 已落地标准 provider/信封/密钥环加载/重加密引擎与测试（见 §7.6），#49 口令哈希、私有 provider/私有构建流水线、业务字段与审计锚点/游标衔接、轮换运维入口（#155）仍待下游落地。no-SM 检查器的残余风险（不分析 `.s`/`.syso`/编译器或链接器注入/本地手写 SM 实现；禁用 import 无法替代代码语义审查）必须由 CODEOWNERS/人工安全评审覆盖；公开仓库只使用 `.invalid` 占位私有前缀，真实私有前缀由私有流水线 `-forbid-module` 配置。`-local-dev` 跳过 `crypto-gm/` 依赖 Git 可验证忽略且未被跟踪，非 Git/强制跟踪/未忽略环境不会跳过。
+- **已知风险**：非热加载导致轮换需要两次滚动重启与运维协调；错误密钥环可在重启时导致 fail-closed 不可用；主用密钥/密钥环丢失不可恢复；跨副本无法精确强制 2^32 次加密次数上限（依赖保守轮换与监控）；兼容只读 `stacks.git_auth` 旧密文仍需 `envelope` 解密能力且不能新写；私有构建的供应链/许可/SBOM 独立治理，公开检查不能替代私有验收；#41 已落地标准 provider/信封/密钥环加载/重加密引擎与测试（见 §7.6），#49 已落地 Argon2id 口令哈希；私有 provider/私有构建流水线、业务字段与审计锚点/游标衔接、轮换运维入口（#155）仍待下游落地。no-SM 检查器的残余风险（不分析 `.s`/`.syso`/编译器或链接器注入/本地手写 SM 实现；禁用 import 无法替代代码语义审查）必须由 CODEOWNERS/人工安全评审覆盖；公开仓库只使用 `.invalid` 占位私有前缀，真实私有前缀由私有流水线 `-forbid-module` 配置。`-local-dev` 跳过 `crypto-gm/` 依赖 Git 可验证忽略且未被跟踪，非 Git/强制跟踪/未忽略环境不会跳过。
 
 ## 11. 来源
 

@@ -33,6 +33,7 @@ func (p *standardProvider) Algorithms() []Algorithm {
 		{ID: AlgHMACSHA256, Capability: CapabilityHMAC, KeyBytes: 32},
 		{ID: AlgSHA256, Capability: CapabilityHash, KeyBytes: 0},
 		{ID: AlgHKDFSHA256, Capability: CapabilityKDF, KeyBytes: 0},
+		{ID: AlgArgon2id, Capability: CapabilityPasswordHash, KeyBytes: 0},
 	}
 }
 
@@ -123,8 +124,7 @@ func (p *standardProvider) DeriveKey(alg string, secret, salt, info []byte, leng
 
 func (p *standardProvider) PasswordHasher(alg string) (PasswordHasher, error) {
 	if alg == AlgArgon2id {
-		// Argon2id 接入与 PHC 参数锁定由 #49 引入 golang.org/x/crypto/argon2 完成。
-		return nil, fmt.Errorf("%w: argon2id is scheduled for #49", ErrCapabilityUnsupported)
+		return &argon2idHasher{provider: p}, nil
 	}
 	return nil, fmt.Errorf("%w", ErrUnsupportedAlgorithm)
 }

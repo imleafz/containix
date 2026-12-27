@@ -1,0 +1,1118 @@
+package identity
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/imleafz/containix/internal/core"
+	"github.com/imleafz/containix/internal/crypto"
+	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/store"
+)
+
+const (
+	// DefaultKDFConcurrency 是并发口令哈希计算的默认信号量容量（与 Argon2id p=4 对齐）。
+	DefaultKDFConcurrency     = 4
+	roleTemplatePlatformAdmin = "platform_admin"
+	roleNamePlatformAdmin     = "Platform Admin"
+	firstUserAdvisoryLockKey  = int64(0x434f4e5458495801)
+	dummyPasswordPlaintext    = "containix-dummy-password-v1"
+)
+
+// ErrSessionInvalid 表示会话令牌格式非法、不存在、已吊销、过期、空闲超时、用户失效或代际不匹配。
+var ErrSessionInvalid = errors.New("identity: invalid session")
+
+type serviceConfig struct {
+	hasher         crypto.PasswordHasher
+	settings       SecuritySettingsProvider
+	mfa            MFAEvaluator
+	audit          AuditSink
+	random         func(int) ([]byte, error)
+	kdfConcurrency int
+}
+
+// Option 配置 Service。
+type Option func(*serviceConfig)
+
+// WithPasswordHasher 覆盖口令哈希实现（测试/私有 provider 注入；默认使用 CryptoSuite 的 argon2id）。
+func WithPasswordHasher(h crypto.PasswordHasher) Option {
+	return func(c *serviceConfig) {
+		if h != nil {
+			c.hasher = h
+		}
+	}
+}
+
+// WithSecuritySettingsProvider 覆盖安全设置读取实现（#68 落地后可注入正式设置服务）。
+func WithSecuritySettingsProvider(p SecuritySettingsProvider) Option {
+	return func(c *serviceConfig) {
+		if p != nil {
+			c.settings = p
+		}
+	}
+}
+
+// WithMFAEvaluator 覆盖 MFA 需求判定实现（#51 可注入正式判定）。
+func WithMFAEvaluator(e MFAEvaluator) Option {
+	return func(c *serviceConfig) {
+		if e != nil {
+			c.mfa = e
+		}
+	}
+}
+
+// WithAuditSink 注入认证审计钩子（#66 审计持久化落地后接入）。
+func WithAuditSink(s AuditSink) Option {
+	return func(c *serviceConfig) {
+		if s != nil {
+			c.audit = s
+		}
+	}
+}
+
+// WithRandomBytes 覆盖随机源（默认 CryptoSuite.RandomBytes，失败 fail-closed）。
+func WithRandomBytes(fn func(int) ([]byte, error)) Option {
+	return func(c *serviceConfig) {
+		if fn != nil {
+			c.random = fn
+		}
+	}
+}
+
+// WithKDFConcurrency 设置并发口令哈希/验证信号量容量（默认 4）。
+func WithKDFConcurrency(n int) Option {
+	return func(c *serviceConfig) {
+		if n > 0 {
+			c.kdfConcurrency = n
+		}
+	}
+}
+
+// Service 是本地认证与不透明会话服务，同时实现 httpx.Authenticator（session 模式）、
+// httpx.SessionCookieCleaner 与 /api/v1/auth/* 所需的 CSRF/审计辅助。
+type Service struct {
+	db       store.DB
+	suite    crypto.CryptoSuite
+	hasher   crypto.PasswordHasher
+	settings SecuritySettingsProvider
+	mfa      MFAEvaluator
+	audit    AuditSink
+	random   func(int) ([]byte, error)
+	kdfSem   chan struct{}
+	dummy    string
+}
+
+var (
+	_ httpx.Authenticator        = (*Service)(nil)
+	_ httpx.SessionCookieCleaner = (*Service)(nil)
+)
+
+// New 构造身份/认证服务并预计算同参数 dummy Argon2id 哈希（抗枚举）。
+// db 与 suite 必填；默认从 suite.PasswordHasher("argon2id") 获取口令哈希能力。
+func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error) {
+	if db == nil {
+		return nil, errors.New("identity: nil store")
+	}
+	if suite == nil {
+		return nil, errors.New("identity: nil crypto suite")
+	}
+	cfg := serviceConfig{
+		settings:       StoreSecuritySettingsProvider{DB: db},
+		mfa:            StoreMFAEvaluator{DB: db},
+		random:         suite.RandomBytes,
+		kdfConcurrency: DefaultKDFConcurrency,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.hasher == nil {
+		hasher, err := suite.PasswordHasher(crypto.AlgArgon2id)
+		if err != nil {
+			return nil, fmt.Errorf("identity: argon2id password hasher unavailable: %w", err)
+		}
+		cfg.hasher = hasher
+	}
+	if cfg.kdfConcurrency <= 0 {
+		cfg.kdfConcurrency = DefaultKDFConcurrency
+	}
+	if cfg.random == nil {
+		return nil, errors.New("identity: nil random source")
+	}
+	s := &Service{
+		db:       db,
+		suite:    suite,
+		hasher:   cfg.hasher,
+		settings: cfg.settings,
+		mfa:      cfg.mfa,
+		audit:    cfg.audit,
+		random:   cfg.random,
+		kdfSem:   make(chan struct{}, cfg.kdfConcurrency),
+	}
+	dummy, err := cfg.hasher.Hash([]byte(dummyPasswordPlaintext))
+	if err != nil {
+		return nil, fmt.Errorf("identity: precompute dummy password hash: %w", err)
+	}
+	if dummy == "" {
+		return nil, errors.New("identity: empty dummy password hash")
+	}
+	s.dummy = dummy
+	return s, nil
+}
+
+// KDFConcurrency 返回当前口令哈希并发上限（供测试/诊断）。
+func (s *Service) KDFConcurrency() int { return cap(s.kdfSem) }
+
+type querier interface {
+	Exec(ctx context.Context, query string, args ...any) (store.Result, error)
+	Query(ctx context.Context, query string, args ...any) (store.Rows, error)
+	QueryRow(ctx context.Context, query string, args ...any) store.Row
+}
+
+func (s *Service) nowExpr() string { return store.CurrentMillisExpr(s.db.Dialect()) }
+
+func errInternal(cause error) *core.Error {
+	return core.New(core.CodeInternalError, core.WithCause(cause))
+}
+
+func errServiceUnavailable(cause error) *core.Error {
+	return core.New(core.CodeServiceUnavailable, core.WithCause(cause))
+}
+
+func invalidCredentialsError() *core.Error {
+	return core.New(core.CodeUnauthenticated)
+}
+
+func registrationDisabledError() *core.Error {
+	return core.New(core.CodeFeatureDisabled)
+}
+
+func invalidReasonError() *core.Error {
+	return core.ValidationError(core.FieldError{
+		Field: "reason", Code: core.FieldNotAllowed, Message: "unsupported session revocation reason",
+	})
+}
+
+func (s *Service) acquireKDF(ctx context.Context) *core.Error {
+	select {
+	case s.kdfSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return errServiceUnavailable(ctx.Err())
+	}
+}
+
+func (s *Service) releaseKDF() { <-s.kdfSem }
+
+func (s *Service) hashPassword(ctx context.Context, password string) (string, *core.Error) {
+	if appErr := s.acquireKDF(ctx); appErr != nil {
+		return "", appErr
+	}
+	defer s.releaseKDF()
+	encoded, err := s.hasher.Hash([]byte(password))
+	if err != nil {
+		return "", errInternal(err)
+	}
+	return encoded, nil
+}
+
+// verifyPassword 在并发信号量内验证口令。任何哈希格式/算法错误均按验证失败处理（401 fail-closed）。
+func (s *Service) verifyPassword(ctx context.Context, password []byte, encoded string) (bool, bool, *core.Error) {
+	if appErr := s.acquireKDF(ctx); appErr != nil {
+		return false, false, appErr
+	}
+	defer s.releaseKDF()
+	ok, needsRehash, err := s.hasher.Verify(password, encoded)
+	if err != nil {
+		if errors.Is(err, crypto.ErrPasswordTooLong) {
+			return false, false, nil
+		}
+		return false, false, nil
+	}
+	return ok, needsRehash, nil
+}
+
+func (s *Service) verifyDummyPassword(ctx context.Context, password []byte) *core.Error {
+	_, _, appErr := s.verifyPassword(ctx, password, s.dummy)
+	return appErr
+}
+
+func (s *Service) randomToken(prefix string) (string, string, error) {
+	raw, err := s.random(tokenRandomBytes)
+	if err != nil {
+		return "", "", errors.New("identity: random source failed")
+	}
+	if len(raw) != tokenRandomBytes {
+		return "", "", errors.New("identity: random source returned wrong length")
+	}
+	token := prefix + base64.RawURLEncoding.EncodeToString(raw)
+	return token, HashToken(token), nil
+}
+
+func (s *Service) recordAudit(ctx context.Context, event AuditEvent) {
+	if s.audit == nil {
+		return
+	}
+	if event.RequestID == "" {
+		event.RequestID = httpx.RequestID(ctx)
+	}
+	if event.Details != nil {
+		copied := make(map[string]any, len(event.Details))
+		for k, v := range event.Details {
+			copied[k] = v
+		}
+		event.Details = copied
+	}
+	s.audit.Record(ctx, event)
+}
+
+func (s *Service) loadSettings(ctx context.Context) (SecuritySettings, *core.Error) {
+	settings, err := s.settings.SecuritySettings(ctx)
+	if err != nil {
+		return SecuritySettings{}, errServiceUnavailable(err)
+	}
+	return settings, nil
+}
+
+func (s *Service) countUsers(ctx context.Context, q querier) (int64, error) {
+	var n int64
+	if err := q.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *Service) lockFirstUserTx(ctx context.Context, tx store.Tx) error {
+	if s.db.Dialect() != store.DialectPostgres {
+		return nil
+	}
+	// SQLite 写事务使用 BEGIN IMMEDIATE 已串行化；PostgreSQL 用事务级 advisory lock
+	// 串行化“首用户/注册开关”判定与插入，避免并发首注册产生两个平台管理员。
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(?)", firstUserAdvisoryLockKey)
+	return err
+}
+
+// Register 创建本地用户。规则：
+//   - 数据库中尚无任何用户（含已软删除）时允许首用户引导注册，且首用户自动获得内置
+//     platform_admin 角色与 `*` 权限；该路径不受 registration_enabled=false 阻断；
+//   - 非首用户仅在 system_settings.security.registration_enabled=true 时允许注册（否则
+//     403 FEATURE_DISABLED）；
+//   - 邮箱归一化小写且唯一（冲突 409 CONFLICT）；口令按 §3.1 策略校验；
+//   - 注册不自动签发会话（不设置 Cookie），登录需调用 Login。
+func (s *Service) Register(ctx context.Context, in RegisterInput) (RegisterResult, *core.Error) {
+	fields := make([]core.FieldError, 0, 4)
+	email, ok := NormalizeEmail(in.Email)
+	if !ok {
+		fields = append(fields, core.FieldError{
+			Field: "email", Code: core.FieldInvalidFormat, Message: "must be a valid email address",
+		})
+	}
+	fields = append(fields, passwordPolicyFields(in.Password)...)
+	displayName, nameFields := validateDisplayName(in.DisplayName)
+	fields = append(fields, nameFields...)
+	if len(fields) > 0 {
+		return RegisterResult{}, core.ValidationError(fields...)
+	}
+
+	settings, appErr := s.loadSettings(ctx)
+	if appErr != nil {
+		return RegisterResult{}, appErr
+	}
+	count, err := s.countUsers(ctx, s.db)
+	if err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	if count > 0 && !settings.RegistrationEnabled {
+		return RegisterResult{}, registrationDisabledError()
+	}
+
+	passwordHash, appErr := s.hashPassword(ctx, in.Password)
+	if appErr != nil {
+		return RegisterResult{}, appErr
+	}
+
+	tx, err := s.db.Begin(ctx, nil)
+	if err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	if err := s.lockFirstUserTx(ctx, tx); err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	count, err = s.countUsers(ctx, tx)
+	if err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	firstUser := count == 0
+	if !firstUser && !settings.RegistrationEnabled {
+		return RegisterResult{}, registrationDisabledError()
+	}
+
+	uid, err := core.NewUUIDv7()
+	if err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	userID := uid.String()
+	now := s.nowExpr()
+	if _, err := tx.Exec(ctx,
+		fmt.Sprintf(`INSERT INTO users (id, email, display_name, password_hash, session_generation, is_active, avatar_key, last_login_at, password_changed_at, created_at, updated_at, deleted_at)
+			VALUES (?, ?, ?, ?, 1, 1, NULL, NULL, %s, %s, %s, NULL)`, now, now, now),
+		userID, email, displayName, passwordHash); err != nil {
+		if errors.Is(err, store.ErrUniqueViolation) {
+			return RegisterResult{}, core.New(core.CodeConflict)
+		}
+		return RegisterResult{}, errInternal(err)
+	}
+	if firstUser {
+		if err := s.provisionPlatformAdminTx(ctx, tx, userID); err != nil {
+			return RegisterResult{}, errInternal(err)
+		}
+	}
+	rec, err := s.findUserByIDWith(ctx, tx, userID)
+	if err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RegisterResult{}, errInternal(err)
+	}
+	committed = true
+
+	s.recordAudit(ctx, AuditEvent{
+		Action:       "auth.register",
+		Outcome:      "success",
+		ActorType:    "user",
+		ActorID:      userID,
+		ResourceType: "user",
+		ResourceID:   userID,
+		Details:      map[string]any{"first_user": firstUser},
+	})
+	return RegisterResult{User: rec.public(), FirstUser: firstUser}, nil
+}
+
+func (s *Service) provisionPlatformAdminTx(ctx context.Context, tx store.Tx, userID string) error {
+	var roleID string
+	err := tx.QueryRow(ctx, "SELECT id FROM roles WHERE team_id IS NULL AND template_key = ?", roleTemplatePlatformAdmin).Scan(&roleID)
+	if errors.Is(err, store.ErrNoRows) {
+		rid, genErr := core.NewUUIDv7()
+		if genErr != nil {
+			return genErr
+		}
+		roleID = rid.String()
+		now := s.nowExpr()
+		if _, err := tx.Exec(ctx,
+			fmt.Sprintf(`INSERT INTO roles (id, team_id, template_key, name, description, is_builtin, created_at, updated_at)
+				VALUES (?, NULL, ?, ?, '', 1, %s, %s)`, now, now),
+			roleID, roleTemplatePlatformAdmin, roleNamePlatformAdmin); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		"INSERT INTO role_permissions (role_id, permission) VALUES (?, '*') ON CONFLICT DO NOTHING", roleID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		fmt.Sprintf("INSERT INTO user_roles (user_id, role_id, assigned_by, created_at) VALUES (?, ?, NULL, %s) ON CONFLICT DO NOTHING", s.nowExpr()),
+		userID, roleID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Login 执行本地口令登录：
+//   - 邮箱归一化查找；用户不存在/停用/软删除/SSO 空口令/口令错误统一执行同参数 dummy
+//     或真实 Argon2id 验证并返回相同 401（不泄露账户状态）；
+//   - 验证成功且参数低于当前默认值时在事务外重新哈希并条件更新 password_hash；
+//   - otp_enabled=true 且用户已启用 TOTP 时不创建会话，签发 mfa_login 挑战（5 分钟）
+//     并返回 ChallengeToken（Cookie 与响应均由 handler 设置）；
+//   - 否则创建全新会话并写入 last_login_at；single_session=true 时同事务吊销其他活跃会话。
+func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginResult, *core.Error) {
+	if appErr := validateLoginPassword(password); appErr != nil {
+		return LoginResult{}, appErr
+	}
+	settings, appErr := s.loadSettings(ctx)
+	if appErr != nil {
+		return LoginResult{}, appErr
+	}
+
+	normalized, validEmail := NormalizeEmail(rawEmail)
+	var rec userRecord
+	found := false
+	if validEmail {
+		foundRec, err := s.findUserByEmail(ctx, s.db, normalized)
+		if err == nil {
+			rec = foundRec
+			found = true
+		} else if !errors.Is(err, store.ErrNoRows) {
+			return LoginResult{}, errInternal(err)
+		}
+	}
+	if !found || !rec.IsActive || !rec.DeletedAt.IsZero() || rec.PasswordHash == "" {
+		if appErr := s.verifyDummyPassword(ctx, []byte(password)); appErr != nil {
+			return LoginResult{}, appErr
+		}
+		s.recordAudit(ctx, AuditEvent{
+			Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
+			Details: map[string]any{"reason": "invalid_credentials"},
+		})
+		return LoginResult{}, invalidCredentialsError()
+	}
+
+	ok, needsRehash, appErr := s.verifyPassword(ctx, []byte(password), rec.PasswordHash)
+	if appErr != nil {
+		return LoginResult{}, appErr
+	}
+	if !ok {
+		s.recordAudit(ctx, AuditEvent{
+			Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
+			Details: map[string]any{"reason": "invalid_credentials"},
+		})
+		return LoginResult{}, invalidCredentialsError()
+	}
+	if needsRehash {
+		if newHash, hErr := s.hashPassword(ctx, password); hErr == nil {
+			_, _ = s.db.Exec(ctx,
+				fmt.Sprintf("UPDATE users SET password_hash = ?, updated_at = %s WHERE id = ? AND password_hash = ? AND deleted_at IS NULL", s.nowExpr()),
+				newHash, rec.ID, rec.PasswordHash)
+		}
+	}
+
+	if settings.OTPEnabled {
+		requiresMFA, err := s.mfa.RequiresMFA(ctx, rec.ID)
+		if err != nil {
+			return LoginResult{}, errServiceUnavailable(err)
+		}
+		if requiresMFA {
+			token, expiresAt, appErr := s.issueMFAChallenge(ctx, rec.ID)
+			if appErr != nil {
+				return LoginResult{}, appErr
+			}
+			s.recordAudit(ctx, AuditEvent{
+				Action: "auth.login.mfa_required", Outcome: "success", ActorType: "user", ActorID: rec.ID,
+				ResourceType: "user", ResourceID: rec.ID,
+				Details: map[string]any{"reason": "mfa_required"},
+			})
+			return LoginResult{
+				User: rec.public(), MFARequired: true, ChallengeToken: token, ChallengeExpiresAt: expiresAt,
+			}, nil
+		}
+	}
+
+	session, appErr := s.createSessionForUser(ctx, rec.ID, settings.SingleSession, true)
+	if appErr != nil {
+		return LoginResult{}, appErr
+	}
+	if refreshed, err := s.findUserByIDWith(ctx, s.db, rec.ID); err == nil {
+		rec = refreshed
+	}
+	s.recordAudit(ctx, AuditEvent{
+		Action: "auth.login", Outcome: "success", ActorType: "user", ActorID: rec.ID,
+		ResourceType: "user", ResourceID: rec.ID,
+	})
+	return LoginResult{User: rec.public(), Session: &session}, nil
+}
+
+func (s *Service) issueMFAChallenge(ctx context.Context, userID string) (string, core.Millis, *core.Error) {
+	token, tokenHash, err := s.randomToken(MFAChallengeTokenPrefix)
+	if err != nil {
+		return "", 0, errInternal(err)
+	}
+	id, err := core.NewUUIDv7()
+	if err != nil {
+		return "", 0, errInternal(err)
+	}
+	challengeID := id.String()
+	now := s.nowExpr()
+	ttlMS := MFAChallengeTTL.Milliseconds()
+
+	tx, err := s.db.Begin(ctx, nil)
+	if err != nil {
+		return "", 0, errInternal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	if _, err := tx.Exec(ctx,
+		fmt.Sprintf(`INSERT INTO auth_challenges (id, user_id, purpose, token_hash, attempts, expires_at, consumed_at, created_at)
+			VALUES (?, ?, 'mfa_login', ?, 0, %s + ?, NULL, %s)`, now, now),
+		challengeID, userID, tokenHash, ttlMS); err != nil {
+		return "", 0, errInternal(err)
+	}
+	var expiresAt core.Millis
+	if err := tx.QueryRow(ctx, "SELECT expires_at FROM auth_challenges WHERE id = ?", challengeID).Scan(&expiresAt); err != nil {
+		return "", 0, errInternal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", 0, errInternal(err)
+	}
+	committed = true
+	return token, expiresAt, nil
+}
+
+func (s *Service) createSessionForUser(ctx context.Context, userID string, singleSession, updateLastLogin bool) (Session, *core.Error) {
+	tx, err := s.db.Begin(ctx, nil)
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	session, appErr := s.issueSessionInTx(ctx, tx, userID, singleSession, updateLastLogin)
+	if appErr != nil {
+		return Session{}, appErr
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Session{}, errInternal(err)
+	}
+	committed = true
+	return session, nil
+}
+
+func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID string, singleSession, updateLastLogin bool) (Session, *core.Error) {
+	var generation, active int64
+	var deletedAt core.Millis
+	err := tx.QueryRow(ctx, "SELECT session_generation, is_active, deleted_at FROM users WHERE id = ?", userID).
+		Scan(&generation, &active, &deletedAt)
+	if errors.Is(err, store.ErrNoRows) {
+		return Session{}, invalidCredentialsError()
+	}
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	if active != 1 || !deletedAt.IsZero() {
+		return Session{}, invalidCredentialsError()
+	}
+
+	token, tokenHash, err := s.randomToken(SessionTokenPrefix)
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	id, err := core.NewUUIDv7()
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	sessionID := id.String()
+	now := s.nowExpr()
+	absTTLMS := SessionAbsoluteTTL.Milliseconds()
+	if _, err := tx.Exec(ctx,
+		fmt.Sprintf(`INSERT INTO user_sessions (id, user_id, token_hash, generation, created_at, expires_at, last_seen_at, revoked_at, revoked_reason)
+			VALUES (?, ?, ?, ?, %s, %s + ?, %s, NULL, NULL)`, now, now, now),
+		sessionID, userID, tokenHash, generation, absTTLMS); err != nil {
+		if errors.Is(err, store.ErrUniqueViolation) {
+			return Session{}, errInternal(err)
+		}
+		return Session{}, errInternal(err)
+	}
+	if singleSession {
+		if _, err := tx.Exec(ctx,
+			fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL AND id <> ?", now),
+			string(RevokeReasonSingleSession), userID, sessionID); err != nil {
+			return Session{}, errInternal(err)
+		}
+	}
+	if updateLastLogin {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("UPDATE users SET last_login_at = %s WHERE id = ?", now), userID); err != nil {
+			return Session{}, errInternal(err)
+		}
+	}
+	var expiresAt core.Millis
+	if err := tx.QueryRow(ctx, "SELECT expires_at FROM user_sessions WHERE id = ?", sessionID).Scan(&expiresAt); err != nil {
+		return Session{}, errInternal(err)
+	}
+	return Session{ID: sessionID, UserID: userID, Token: token, ExpiresAt: expiresAt}, nil
+}
+
+// IssueSessionTx 在调用方事务内签发全新会话（供 #51 verify-mfa/#125 SSO 兑换复用）。
+// 读取用户当前 session_generation 并写入快照；singleSession=true 时同事务吊销其他活跃会话
+// （revoked_reason=single_session）；写入 last_login_at。事务失败由调用方回滚。
+func (s *Service) IssueSessionTx(ctx context.Context, tx store.Tx, userID string, singleSession bool) (Session, *core.Error) {
+	if tx == nil {
+		return Session{}, errInternal(errors.New("identity: nil transaction"))
+	}
+	return s.issueSessionInTx(ctx, tx, userID, singleSession, true)
+}
+
+// IssueSession 按当前 security.single_session 策略签发全新会话（SSO/外部认证完成后的本地会话建立入口）。
+func (s *Service) IssueSession(ctx context.Context, userID string) (Session, *core.Error) {
+	settings, appErr := s.loadSettings(ctx)
+	if appErr != nil {
+		return Session{}, appErr
+	}
+	session, appErr := s.createSessionForUser(ctx, userID, settings.SingleSession, true)
+	if appErr != nil {
+		return Session{}, appErr
+	}
+	s.recordAudit(ctx, AuditEvent{
+		Action: "auth.session.issued", Outcome: "success", ActorType: "user", ActorID: userID,
+		ResourceType: "session", ResourceID: session.ID,
+	})
+	return session, nil
+}
+
+// ValidateSession 按安全基线 §2.2 固定顺序校验不透明会话令牌：
+// 令牌格式 → 按 token_hash 查行 → 未吊销 → 数据库时间下未超过绝对/空闲有效期
+// （空闲基准 COALESCE(last_seen_at, created_at)）→ 用户活跃且未软删除 → 会话代际匹配。
+// 任一失败返回 ErrSessionInvalid。last_seen_at 写入按 5 分钟节流（非权威优化）。
+func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInfo, error) {
+	if !httpx.IsValidSessionToken(token) {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	nowExpr := s.nowExpr()
+	query := fmt.Sprintf(`SELECT s.id, s.user_id, s.generation, s.created_at, s.expires_at, s.last_seen_at,
+			s.revoked_at, COALESCE(s.revoked_reason, ''),
+			u.email, u.display_name, u.password_hash, u.session_generation, u.is_active,
+			u.last_login_at, u.password_changed_at, u.created_at, u.updated_at, u.deleted_at,
+			%s AS now_ms
+		FROM user_sessions s JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = ?`, nowExpr)
+
+	var (
+		sessionID, userID             string
+		sessionGen, userGen           int64
+		sCreated, sExpires, sLastSeen core.Millis
+		sRevoked                      core.Millis
+		sRevokedReason                string
+		uEmail, uDisplay, uPassword   string
+		uLastLogin, uPasswordChanged  core.Millis
+		uCreated, uUpdated, uDeleted  core.Millis
+		userActive                    int64
+		nowMS                         int64
+	)
+	err := s.db.QueryRow(ctx, query, HashToken(token)).Scan(
+		&sessionID, &userID, &sessionGen, &sCreated, &sExpires, &sLastSeen,
+		&sRevoked, &sRevokedReason,
+		&uEmail, &uDisplay, &uPassword, &userGen, &userActive,
+		&uLastLogin, &uPasswordChanged, &uCreated, &uUpdated, &uDeleted,
+		&nowMS,
+	)
+	if errors.Is(err, store.ErrNoRows) {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	if !sRevoked.IsZero() || sRevokedReason != "" {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if int64(sExpires) <= nowMS {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	idleBase := sLastSeen
+	if idleBase.IsZero() {
+		idleBase = sCreated
+	}
+	if nowMS-int64(idleBase) > SessionIdleTimeout.Milliseconds() {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if userActive != 1 || !uDeleted.IsZero() {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+	if sessionGen != userGen {
+		return SessionInfo{}, ErrSessionInvalid
+	}
+
+	// last_seen_at 节流更新：非权威优化，失败不影响本次认证结果。
+	if nowMS-int64(idleBase) >= SessionLastSeenThrottle.Milliseconds() {
+		update := fmt.Sprintf(`UPDATE user_sessions SET last_seen_at = %s
+			WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= %s - ?)`, nowExpr, nowExpr)
+		if _, updateErr := s.db.Exec(ctx, update, sessionID, SessionLastSeenThrottle.Milliseconds()); updateErr == nil {
+			sLastSeen = core.Millis(nowMS)
+		}
+	}
+
+	user := User{
+		ID:                userID,
+		Email:             uEmail,
+		DisplayName:       uDisplay,
+		IsActive:          userActive == 1,
+		LastLoginAt:       uLastLogin,
+		PasswordChangedAt: uPasswordChanged,
+		CreatedAt:         uCreated,
+		UpdatedAt:         uUpdated,
+	}
+	return SessionInfo{
+		SessionID: sessionID, UserID: userID, Generation: sessionGen,
+		CreatedAt: sCreated, ExpiresAt: sExpires, LastSeenAt: sLastSeen,
+		User: user,
+	}, nil
+}
+
+// UserByID 返回未删除用户的安全公开视图；不存在或已删除返回 404 NOT_FOUND。
+func (s *Service) UserByID(ctx context.Context, userID string) (User, *core.Error) {
+	rec, err := s.findUserByIDWith(ctx, s.db, userID)
+	if errors.Is(err, store.ErrNoRows) || (err == nil && !rec.DeletedAt.IsZero()) {
+		return User{}, core.New(core.CodeNotFound)
+	}
+	if err != nil {
+		return User{}, errInternal(err)
+	}
+	if !rec.DeletedAt.IsZero() {
+		return User{}, core.New(core.CodeNotFound)
+	}
+	return rec.public(), nil
+}
+
+// Logout 吊销当前会话（revoked_reason=logout）；会话不存在或已吊销时幂等成功。
+func (s *Service) Logout(ctx context.Context, sessionID string) *core.Error {
+	if sessionID == "" {
+		return nil
+	}
+	userID, err := s.sessionUserID(ctx, sessionID)
+	if err != nil {
+		return errInternal(err)
+	}
+	if userID == "" {
+		return nil
+	}
+	res, err := s.db.Exec(ctx,
+		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL", s.nowExpr()),
+		string(RevokeReasonLogout), sessionID)
+	if err != nil {
+		return errInternal(err)
+	}
+	if affected, _ := res.RowsAffected(); affected > 0 {
+		s.recordAudit(ctx, AuditEvent{
+			Action: "auth.logout", Outcome: "success", ActorType: "user", ActorID: userID,
+			ResourceType: "session", ResourceID: sessionID,
+			Details: map[string]any{"reason": string(RevokeReasonLogout)},
+		})
+	}
+	return nil
+}
+
+// LogoutAll 吊销用户全部活跃会话（revoked_reason=logout_all，generation 不变）。
+func (s *Service) LogoutAll(ctx context.Context, userID string) *core.Error {
+	if userID == "" {
+		return nil
+	}
+	_, appErr := s.revokeAllUserSessions(ctx, userID, RevokeReasonLogoutAll, "auth.logout_all")
+	return appErr
+}
+
+// RevokeSession 按固定原因吊销单个会话（管理/策略吊销复用）；已吊销/不存在时幂等成功。
+func (s *Service) RevokeSession(ctx context.Context, sessionID string, reason RevokeReason) *core.Error {
+	if !reason.Valid() {
+		return invalidReasonError()
+	}
+	if sessionID == "" {
+		return nil
+	}
+	userID, err := s.sessionUserID(ctx, sessionID)
+	if err != nil {
+		return errInternal(err)
+	}
+	if userID == "" {
+		return nil
+	}
+	res, err := s.db.Exec(ctx,
+		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL", s.nowExpr()),
+		string(reason), sessionID)
+	if err != nil {
+		return errInternal(err)
+	}
+	if affected, _ := res.RowsAffected(); affected > 0 {
+		s.recordAudit(ctx, AuditEvent{
+			Action: "auth.session.revoked", Outcome: "success", ActorType: "user", ActorID: userID,
+			ResourceType: "session", ResourceID: sessionID,
+			Details: map[string]any{"reason": string(reason)},
+		})
+	}
+	return nil
+}
+
+// RevokeUserSessions 按固定原因吊销用户全部活跃会话；返回受影响行数。
+func (s *Service) RevokeUserSessions(ctx context.Context, userID string, reason RevokeReason) (int64, *core.Error) {
+	if !reason.Valid() {
+		return 0, invalidReasonError()
+	}
+	if userID == "" {
+		return 0, nil
+	}
+	return s.revokeAllUserSessions(ctx, userID, reason, "auth.sessions.revoked")
+}
+
+func (s *Service) revokeAllUserSessions(ctx context.Context, userID string, reason RevokeReason, action string) (int64, *core.Error) {
+	tx, err := s.db.Begin(ctx, nil)
+	if err != nil {
+		return 0, errInternal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	affected, err := s.revokeUserSessionsTx(ctx, tx, userID, string(reason))
+	if err != nil {
+		return 0, errInternal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, errInternal(err)
+	}
+	committed = true
+	if affected > 0 {
+		s.recordAudit(ctx, AuditEvent{
+			Action: action, Outcome: "success", ActorType: "user", ActorID: userID,
+			ResourceType: "user", ResourceID: userID,
+			Details: map[string]any{"reason": string(reason), "revoked_sessions": affected},
+		})
+	}
+	return affected, nil
+}
+
+func (s *Service) revokeUserSessionsTx(ctx context.Context, tx store.Tx, userID, reason string) (int64, error) {
+	res, err := tx.Exec(ctx,
+		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL", s.nowExpr()),
+		reason, userID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Service) sessionUserID(ctx context.Context, sessionID string) (string, error) {
+	var userID string
+	err := s.db.QueryRow(ctx, "SELECT user_id FROM user_sessions WHERE id = ?", sessionID).Scan(&userID)
+	if errors.Is(err, store.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return userID, nil
+}
+
+// RotateSession 吊销旧会话（写入调用方指定的固定原因）并为同一用户签发全新会话令牌。
+// 旧会话必须存在且未吊销；新会话使用用户当前 session_generation，并遵循
+// security.single_session（同事务吊销其他活跃会话）。旧令牌立即失效。
+func (s *Service) RotateSession(ctx context.Context, oldSessionID string, reason RevokeReason) (Session, *core.Error) {
+	if !reason.Valid() {
+		return Session{}, invalidReasonError()
+	}
+	if oldSessionID == "" {
+		return Session{}, invalidCredentialsError()
+	}
+	settings, appErr := s.loadSettings(ctx)
+	if appErr != nil {
+		return Session{}, appErr
+	}
+	tx, err := s.db.Begin(ctx, nil)
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	var (
+		userID                        string
+		sessionGen, userGen           int64
+		sCreated, sExpires, sLastSeen core.Millis
+		sRevoked                      core.Millis
+		sRevokedReason                string
+		userActive                    int64
+		userDeleted                   core.Millis
+		nowMS                         int64
+	)
+	err = tx.QueryRow(ctx, fmt.Sprintf(`SELECT s.user_id, s.generation, s.created_at, s.expires_at, s.last_seen_at,
+			s.revoked_at, COALESCE(s.revoked_reason, ''), u.session_generation, u.is_active, u.deleted_at,
+			%s AS now_ms
+		FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`, s.nowExpr()), oldSessionID).
+		Scan(&userID, &sessionGen, &sCreated, &sExpires, &sLastSeen, &sRevoked, &sRevokedReason,
+			&userGen, &userActive, &userDeleted, &nowMS)
+	if errors.Is(err, store.ErrNoRows) {
+		return Session{}, invalidCredentialsError()
+	}
+	if err != nil {
+		return Session{}, errInternal(err)
+	}
+	idleBase := sLastSeen
+	if idleBase.IsZero() {
+		idleBase = sCreated
+	}
+	if !sRevoked.IsZero() || sRevokedReason != "" || int64(sExpires) <= nowMS ||
+		nowMS-int64(idleBase) > SessionIdleTimeout.Milliseconds() ||
+		userActive != 1 || !userDeleted.IsZero() || sessionGen != userGen {
+		return Session{}, invalidCredentialsError()
+	}
+	now := s.nowExpr()
+	if _, err := tx.Exec(ctx,
+		fmt.Sprintf("UPDATE user_sessions SET revoked_at = %s, revoked_reason = ? WHERE id = ? AND revoked_at IS NULL", now),
+		string(reason), oldSessionID); err != nil {
+		return Session{}, errInternal(err)
+	}
+	session, appErr := s.issueSessionInTx(ctx, tx, userID, settings.SingleSession, false)
+	if appErr != nil {
+		return Session{}, appErr
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Session{}, errInternal(err)
+	}
+	committed = true
+	s.recordAudit(ctx, AuditEvent{
+		Action: "auth.session.rotated", Outcome: "success", ActorType: "user", ActorID: userID,
+		ResourceType: "session", ResourceID: session.ID,
+		Details: map[string]any{"reason": string(reason), "rotated_from": oldSessionID},
+	})
+	return session, nil
+}
+
+// AdminResetPassword 管理员重置用户口令：
+//   - 新口令执行与注册一致的口令策略（12–128 标量 / ≤1024 字节）；
+//   - 在单一事务内更新 password_hash/password_changed_at、递增 session_generation，
+//     并吊销该用户全部活跃会话（revoked_reason=admin_reset）；
+//   - 不签发新会话、不创建 password_reset 挑战（v0.1.0 不提供公开自助密码重置）。
+//
+// 调用方（#53 管理接口）负责授权（user:update）并在目标是当前浏览器用户时清除 Cookie。
+func (s *Service) AdminResetPassword(ctx context.Context, actorID, targetUserID, newPassword string) *core.Error {
+	if appErr := ValidatePassword(newPassword); appErr != nil {
+		return appErr
+	}
+	passwordHash, appErr := s.hashPassword(ctx, newPassword)
+	if appErr != nil {
+		return appErr
+	}
+	tx, err := s.db.Begin(ctx, nil)
+	if err != nil {
+		return errInternal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	var generation int64
+	err = tx.QueryRow(ctx, "SELECT session_generation FROM users WHERE id = ? AND deleted_at IS NULL", targetUserID).Scan(&generation)
+	if errors.Is(err, store.ErrNoRows) {
+		return core.New(core.CodeNotFound)
+	}
+	if err != nil {
+		return errInternal(err)
+	}
+	now := s.nowExpr()
+	res, err := tx.Exec(ctx,
+		fmt.Sprintf(`UPDATE users SET password_hash = ?, password_changed_at = %s,
+			session_generation = session_generation + 1, updated_at = %s
+			WHERE id = ? AND deleted_at IS NULL`, now, now),
+		passwordHash, targetUserID)
+	if err != nil {
+		return errInternal(err)
+	}
+	if affected, _ := res.RowsAffected(); affected != 1 {
+		return core.New(core.CodeNotFound)
+	}
+	if _, err := s.revokeUserSessionsTx(ctx, tx, targetUserID, string(RevokeReasonAdminReset)); err != nil {
+		return errInternal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return errInternal(err)
+	}
+	committed = true
+	s.recordAudit(ctx, AuditEvent{
+		Action: "auth.password.reset", Outcome: "success", ActorType: "user", ActorID: actorID,
+		ResourceType: "user", ResourceID: targetUserID,
+		Details: map[string]any{"reason": string(RevokeReasonAdminReset), "new_generation": generation + 1},
+	})
+	return nil
+}
+
+// Authenticate 实现 httpx.Authenticator 的 session 模式。
+func (s *Service) Authenticate(ctx context.Context, r *http.Request, meta httpx.RouteMeta, mode httpx.AuthMethod) (httpx.Principal, error) {
+	if mode != httpx.AuthMethodSession || r == nil {
+		return httpx.Principal{}, httpx.ErrUnauthenticated
+	}
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || !httpx.IsValidSessionToken(cookie.Value) {
+		return httpx.Principal{}, httpx.ErrUnauthenticated
+	}
+	info, err := s.ValidateSession(ctx, cookie.Value)
+	if err != nil {
+		return httpx.Principal{}, httpx.ErrUnauthenticated
+	}
+	return httpx.Principal{
+		Method:      httpx.AuthMethodSession,
+		ActorType:   "user",
+		ActorID:     info.UserID,
+		PrincipalID: info.SessionID,
+	}, nil
+}
+
+// ClearSessionCookie 实现 httpx.SessionCookieCleaner：会话无效/过期/吊销时清除 Cookie。
+func (s *Service) ClearSessionCookie(w http.ResponseWriter, _ *http.Request) {
+	ClearSessionCookies(w)
+}
+
+type userRecord struct {
+	ID                string
+	Email             string
+	DisplayName       string
+	PasswordHash      string
+	SessionGeneration int64
+	IsActive          bool
+	LastLoginAt       core.Millis
+	PasswordChangedAt core.Millis
+	CreatedAt         core.Millis
+	UpdatedAt         core.Millis
+	DeletedAt         core.Millis
+}
+
+func (u userRecord) public() User {
+	return User{
+		ID:                u.ID,
+		Email:             u.Email,
+		DisplayName:       u.DisplayName,
+		IsActive:          u.IsActive,
+		LastLoginAt:       u.LastLoginAt,
+		PasswordChangedAt: u.PasswordChangedAt,
+		CreatedAt:         u.CreatedAt,
+		UpdatedAt:         u.UpdatedAt,
+	}
+}
+
+const userSelectColumns = `id, email, display_name, password_hash, session_generation, is_active,
+	last_login_at, password_changed_at, created_at, updated_at, deleted_at`
+
+func scanUserRecord(row interface{ Scan(...any) error }) (userRecord, error) {
+	var (
+		rec    userRecord
+		active int64
+	)
+	err := row.Scan(
+		&rec.ID, &rec.Email, &rec.DisplayName, &rec.PasswordHash, &rec.SessionGeneration, &active,
+		&rec.LastLoginAt, &rec.PasswordChangedAt, &rec.CreatedAt, &rec.UpdatedAt, &rec.DeletedAt,
+	)
+	if err != nil {
+		return userRecord{}, err
+	}
+	rec.IsActive = active == 1
+	return rec, nil
+}
+
+func (s *Service) findUserByEmail(ctx context.Context, q querier, email string) (userRecord, error) {
+	row := q.QueryRow(ctx, "SELECT "+userSelectColumns+" FROM users WHERE email = ?", email)
+	return scanUserRecord(row)
+}
+
+func (s *Service) findUserByIDWith(ctx context.Context, q querier, id string) (userRecord, error) {
+	row := q.QueryRow(ctx, "SELECT "+userSelectColumns+" FROM users WHERE id = ?", id)
+	return scanUserRecord(row)
+}
