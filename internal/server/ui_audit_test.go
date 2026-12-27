@@ -653,7 +653,7 @@ func tamperAuditCursor(cursor string) string {
 
 func TestAuditLogsPageInvalidCursorFromServiceAndPriority(t *testing.T) {
 	f := newAuditPageFixture(t)
-	seedAuditRows(t, f.writer)
+	ids := seedAuditRows(t, f.writer)
 	htmxHeaders := map[string]string{"HX-Request": "true", "HX-Request-Type": "partial"}
 
 	// 真实下一页游标：篡改签名（保持 base64url 格式合法）由 svc.List 返回 INVALID_CURSOR -> 400。
@@ -688,6 +688,17 @@ func TestAuditLogsPageInvalidCursorFromServiceAndPriority(t *testing.T) {
 		strings.Contains(tamperedPartial.Body.String(), "<!doctype") {
 		t.Fatalf("tampered cursor partial wrong: code=%d body=%.700s", tamperedPartial.Code, tamperedPartial.Body.String())
 	}
+	// 详情片段同样复用 Service.List 校验游标：篡改游标 -> 400 且不返回详情。
+	tamperedDetail := auditPageReq(f.handler, http.MethodGet, tamperedPath+"&event="+ids.settingsUpdate, "operator", htmxHeaders)
+	if tamperedDetail.Code != http.StatusBadRequest ||
+		!strings.HasPrefix(tamperedDetail.Body.String(), `<div id="audit-logs-results"`) ||
+		!strings.Contains(tamperedDetail.Body.String(), "Invalid pagination") ||
+		strings.Contains(tamperedDetail.Body.String(), `id="audit-log-detail"`) ||
+		strings.Contains(tamperedDetail.Body.String(), "Event details") ||
+		strings.Contains(tamperedDetail.Body.String(), "cursor=") ||
+		strings.Contains(tamperedDetail.Body.String(), "<!doctype") {
+		t.Fatalf("tampered cursor detail partial wrong: code=%d body=%.700s", tamperedDetail.Code, tamperedDetail.Body.String())
+	}
 
 	// 绑定不匹配（换过滤条件复用同一游标）同样 400 invalid cursor，重置链接保留新过滤且去掉 cursor。
 	mismatchPath := nextPath + "&action=auth.login.failed"
@@ -699,6 +710,14 @@ func TestAuditLogsPageInvalidCursorFromServiceAndPriority(t *testing.T) {
 		!strings.Contains(mismatchBody, `href="/audit-logs?action=auth.login.failed&amp;limit=1&amp;sort=-occurred_at"`) {
 		t.Fatalf("binding mismatch wrong: code=%d body=%.700s", mismatch.Code, mismatchBody)
 	}
+	mismatchDetail := auditPageReq(f.handler, http.MethodGet, mismatchPath+"&event="+ids.settingsUpdate, "operator", htmxHeaders)
+	if mismatchDetail.Code != http.StatusBadRequest ||
+		!strings.HasPrefix(mismatchDetail.Body.String(), `<div id="audit-logs-results"`) ||
+		!strings.Contains(mismatchDetail.Body.String(), "Invalid pagination") ||
+		strings.Contains(mismatchDetail.Body.String(), `id="audit-log-detail"`) ||
+		strings.Contains(mismatchDetail.Body.String(), "cursor=") {
+		t.Fatalf("binding mismatch detail partial wrong: code=%d body=%.700s", mismatchDetail.Code, mismatchDetail.Body.String())
+	}
 
 	// 过期游标：固定服务/验签时钟签发下一页游标后推进超过 TTL -> 400 invalid cursor。
 	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
@@ -709,6 +728,18 @@ func TestAuditLogsPageInvalidCursorFromServiceAndPriority(t *testing.T) {
 		t.Fatalf("expiry page1 = %d body=%.400s", expPage1.Code, expPage1.Body.String())
 	}
 	expNextPath := auditNextHref(t, expPage1.Body.String())
+	// 有效游标 + 详情片段：校验通过后返回 200 详情；未知 id 保持 404。
+	validDetail := auditPageReq(f.handler, http.MethodGet, expNextPath+"&event="+ids.settingsUpdate, "operator", htmxHeaders)
+	if validDetail.Code != http.StatusOK || !strings.HasPrefix(validDetail.Body.String(), `<section id="audit-log-detail"`) ||
+		!strings.Contains(validDetail.Body.String(), "settings.updated") ||
+		strings.Contains(validDetail.Body.String(), "<!doctype") {
+		t.Fatalf("valid cursor detail partial wrong: code=%d body=%.700s", validDetail.Code, validDetail.Body.String())
+	}
+	missingDetail := auditPageReq(f.handler, http.MethodGet, expNextPath+"&event=019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a99", "operator", htmxHeaders)
+	if missingDetail.Code != http.StatusNotFound || !strings.Contains(missingDetail.Body.String(), `id="error-fragment"`) ||
+		strings.Contains(missingDetail.Body.String(), `id="audit-log-detail"`) {
+		t.Fatalf("valid cursor missing detail partial wrong: code=%d body=%.500s", missingDetail.Code, missingDetail.Body.String())
+	}
 	f.signer.NowFunc = func() time.Time { return base.Add(16 * time.Minute) } // > DefaultCursorTTL 15m
 	expired := auditPageReq(f.handler, http.MethodGet, expNextPath, "operator", nil)
 	expiredBody := expired.Body.String()
@@ -717,6 +748,14 @@ func TestAuditLogsPageInvalidCursorFromServiceAndPriority(t *testing.T) {
 		strings.Contains(expiredBody, "cursor=") ||
 		!strings.Contains(expiredBody, `href="/audit-logs?limit=1&amp;sort=-occurred_at"`) {
 		t.Fatalf("expired cursor wrong: code=%d body=%.700s", expired.Code, expiredBody)
+	}
+	expiredDetail := auditPageReq(f.handler, http.MethodGet, expNextPath+"&event="+ids.settingsUpdate, "operator", htmxHeaders)
+	if expiredDetail.Code != http.StatusBadRequest ||
+		!strings.HasPrefix(expiredDetail.Body.String(), `<div id="audit-logs-results"`) ||
+		!strings.Contains(expiredDetail.Body.String(), "Invalid pagination") ||
+		strings.Contains(expiredDetail.Body.String(), `id="audit-log-detail"`) ||
+		strings.Contains(expiredDetail.Body.String(), "cursor=") {
+		t.Fatalf("expired cursor detail partial wrong: code=%d body=%.700s", expiredDetail.Code, expiredDetail.Body.String())
 	}
 
 	// 错误优先级与 API 对齐：格式非法游标 + 字段错误 -> 400 invalid cursor（非 422）。

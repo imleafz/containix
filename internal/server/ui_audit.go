@@ -111,13 +111,19 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 			return
 		}
 
-		if detailRequested && detailInvalid {
-			httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(ctx))
-			return
-		}
-
-		// 详情片段（htmx 定向加载）：查询参数校验通过后按 id 读取；未知/非法 id 统一 404 不泄露。
+		// 详情片段（htmx 定向加载）：查询参数与游标签名/过期/绑定校验全部通过后才读取详情；
+		// 未知/非法 id 统一 404 不泄露。带 cursor 时复用与列表/整页相同的 Service.List 校验路径。
 		if htmxresp.IsPartial(r) && detailRequested {
+			if filter.Cursor != "" {
+				if _, listErr := auditListLogs(ctx, svc, filter, principal); listErr != nil {
+					renderAuditListError(ctx, w, r, d, locale, log, filterValuesRaw, filterValues, actions, resourceTypes, filter.Limit, listErr)
+					return
+				}
+			}
+			if detailInvalid {
+				httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(ctx))
+				return
+			}
 			item, appErr := auditGetLog(ctx, svc, detailID)
 			if appErr != nil {
 				httpx.WriteError(w, r, appErr, httpx.RequestID(ctx))
@@ -128,40 +134,14 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 			return
 		}
 
-		var data audit.ListData
-		var listErr *core.Error
-		if svc == nil {
-			listErr = core.New(core.CodeServiceUnavailable)
-		} else {
-			data, listErr = svc.List(ctx, filter, principal)
+		if detailRequested && detailInvalid {
+			httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(ctx))
+			return
 		}
+
+		data, listErr := auditListLogs(ctx, svc, filter, principal)
 		if listErr != nil {
-			if listErr.Code == core.CodeInvalidCursor {
-				// 签名篡改/过期/绑定不匹配等由服务层返回 INVALID_CURSOR：与 API 一致映射为 400，
-				// 修正/重试链接去掉坏游标。
-				renderAuditInvalidCursor(ctx, w, r, d, locale, log, filterValuesRaw, filterValues, actions, resourceTypes, filter.Limit)
-				return
-			}
-			log.Error("audit logs query failed", "event", "page.audit_logs.query_failed", "error_code", string(listErr.Code))
-			status := listErr.StatusCode()
-			vm := page.BuildAuditLogsViewModel(page.AuditLogsInput{
-				Shell:         d.shellForAudit(w, r, locale),
-				FilterValues:  filterValues,
-				Actions:       actions,
-				ResourceTypes: resourceTypes,
-				Limit:         filter.Limit,
-				ResultsError: &primitive.ErrorStateProps{
-					ID:          "audit-logs-error",
-					Title:       i18n.TFor(locale, "audit.error.load_title"),
-					Description: i18n.TFor(locale, "audit.error.load_description"),
-					Action:      &primitive.ButtonProps{Label: i18n.TFor(locale, "common.retry"), Href: auditListURL(filterValuesRaw)},
-				},
-			})
-			if htmxresp.IsPartial(r) {
-				renderAuditComponent(ctx, w, r, status, log, page.AuditLogsResultsFragment(vm))
-				return
-			}
-			renderAuditComponent(ctx, w, r, status, log, page.AuditLogsPage(vm))
+			renderAuditListError(ctx, w, r, d, locale, log, filterValuesRaw, filterValues, actions, resourceTypes, filter.Limit, listErr)
 			return
 		}
 
@@ -210,6 +190,45 @@ func uiAuditLogsHandler(d uiDeps, svc api.AuditService, log *slog.Logger) http.H
 		}
 		renderAuditComponent(ctx, w, r, http.StatusOK, log, page.AuditLogsPage(vm))
 	}
+}
+
+func auditListLogs(ctx context.Context, svc api.AuditService, filter audit.QueryFilter, principal httpx.Principal) (audit.ListData, *core.Error) {
+	if svc == nil {
+		return audit.ListData{}, core.New(core.CodeServiceUnavailable)
+	}
+	return svc.List(ctx, filter, principal)
+}
+
+func renderAuditListError(ctx context.Context, w http.ResponseWriter, r *http.Request, d uiDeps, locale string, log *slog.Logger, filterValuesRaw url.Values, filterValues page.AuditFilterValues, actions, resourceTypes []string, limit int, listErr *core.Error) {
+	if listErr == nil {
+		listErr = core.New(core.CodeInternalError)
+	}
+	if listErr.Code == core.CodeInvalidCursor {
+		// 签名篡改/过期/绑定不匹配等由服务层返回 INVALID_CURSOR：与 API 一致映射为 400，
+		// 修正/重试链接去掉坏游标。
+		renderAuditInvalidCursor(ctx, w, r, d, locale, log, filterValuesRaw, filterValues, actions, resourceTypes, limit)
+		return
+	}
+	log.Error("audit logs query failed", "event", "page.audit_logs.query_failed", "error_code", string(listErr.Code))
+	status := listErr.StatusCode()
+	vm := page.BuildAuditLogsViewModel(page.AuditLogsInput{
+		Shell:         d.shellForAudit(w, r, locale),
+		FilterValues:  filterValues,
+		Actions:       actions,
+		ResourceTypes: resourceTypes,
+		Limit:         limit,
+		ResultsError: &primitive.ErrorStateProps{
+			ID:          "audit-logs-error",
+			Title:       i18n.TFor(locale, "audit.error.load_title"),
+			Description: i18n.TFor(locale, "audit.error.load_description"),
+			Action:      &primitive.ButtonProps{Label: i18n.TFor(locale, "common.retry"), Href: auditListURL(filterValuesRaw)},
+		},
+	})
+	if htmxresp.IsPartial(r) {
+		renderAuditComponent(ctx, w, r, status, log, page.AuditLogsResultsFragment(vm))
+		return
+	}
+	renderAuditComponent(ctx, w, r, status, log, page.AuditLogsPage(vm))
 }
 
 func renderAuditInvalidCursor(ctx context.Context, w http.ResponseWriter, r *http.Request, d uiDeps, locale string, log *slog.Logger, filterValuesRaw url.Values, filterValues page.AuditFilterValues, actions, resourceTypes []string, limit int) {
