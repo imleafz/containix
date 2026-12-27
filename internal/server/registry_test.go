@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 111 {
-		t.Fatalf("registered routes = %d, want 111: %+v", len(metas), metas)
+	if len(metas) != 155 {
+		t.Fatalf("registered routes = %d, want 155: %+v", len(metas), metas)
 	}
 	if problems := httpx.ValidateRouteCoverage(metas, server.DocumentedRoutePermissionExceptions()); len(problems) != 0 {
 		t.Fatalf("registered route coverage problems: %v", problems)
@@ -320,6 +320,71 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 			meta.Concurrency != httpx.MetaConcurrencyNone || meta.Idempotency != httpx.MetaIdempotencyNone ||
 			meta.InOpenAPI() || strings.Join(meta.Audit, ",") != strings.Join(tc.audit, ",") {
 			t.Errorf("page route %s meta drifted: %+v", tc.id, meta)
+		}
+	}
+
+	// #61 页面/片段路由元数据与非公开契约断言。
+	authzPages := []struct {
+		id         string
+		path       string
+		permission string
+		scope      httpx.MetaScope
+		surface    httpx.MetaSurface
+		csrf       httpx.MetaCSRF
+	}{
+		{server.RouteIDTeamsList, "/admin/teams", "team:list", httpx.MetaScopePlatform, httpx.MetaSurfacePage, httpx.MetaCSRFNone},
+		{server.RouteIDTeamsCreate, "/admin/teams", "team:create", httpx.MetaScopePlatform, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDTeamsDetail, "/admin/teams/{id}", "team:read", httpx.MetaScopeTeam, httpx.MetaSurfacePage, httpx.MetaCSRFNone},
+		{server.RouteIDTeamsUpdate, "/admin/teams/{id}/update", "team:update", httpx.MetaScopeTeam, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDTeamsDelete, "/admin/teams/{id}/delete", "team:delete", httpx.MetaScopeTeam, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDTeamMembersAdd, "/admin/teams/{id}/members", "membership:manage", httpx.MetaScopeTeam, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDTeamMembersUpdate, "/admin/teams/{id}/members/{userId}/update", "membership:manage", httpx.MetaScopeTeam, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDTeamMembersRemove, "/admin/teams/{id}/members/{userId}/delete", "membership:manage", httpx.MetaScopeTeam, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDRolesList, "/admin/roles", "role:list", httpx.MetaScopeSelf, httpx.MetaSurfacePage, httpx.MetaCSRFNone},
+		{server.RouteIDRolesCreate, "/admin/roles", "membership:manage", httpx.MetaScopeSelf, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDRolesUpdate, "/admin/roles/{id}/update", "membership:manage", httpx.MetaScopeSelf, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDRolesDelete, "/admin/roles/{id}/delete", "membership:manage", httpx.MetaScopeSelf, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDEnvAccessGet, "/environments/{envId}/access", "environment:read", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFNone},
+		{server.RouteIDEnvAccessGrantsAdd, "/environments/{envId}/access/grants", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDEnvAccessGrantsBatch, "/environments/{envId}/access/grants/batch", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDEnvAccessGrantsDel, "/environments/{envId}/access/grants/{grantId}/delete", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDEnvAccessExcAdd, "/environments/{envId}/access/exceptions", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDEnvAccessExcDel, "/environments/{envId}/access/exceptions/{exceptionId}/delete", "environment:manage", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDEnvAccessTagsPut, "/environments/{envId}/access/tags", "environment:update", httpx.MetaScopeEnvironment, httpx.MetaSurfacePage, httpx.MetaCSRFRequired},
+		{server.RouteIDObjectClaimPost, "/partials/objects/{kind}/{objectId}/claim", "environment:claim", httpx.MetaScopeObject, httpx.MetaSurfaceFragment, httpx.MetaCSRFRequired},
+	}
+	for _, want := range authzPages {
+		meta, ok := byID[want.id]
+		if !ok {
+			t.Errorf("missing #61 route %q", want.id)
+			continue
+		}
+		if meta.Path != want.path || meta.Permission != want.permission || meta.Scope != want.scope ||
+			meta.Surface != want.surface || meta.CSRF != want.csrf || meta.Auth != httpx.MetaAuthSession ||
+			meta.Module != "" || meta.Elevation != httpx.MetaElevationNone || meta.InOpenAPI() {
+			t.Errorf("#61 route %q meta drifted: %+v", want.id, meta)
+		}
+	}
+	for _, kind := range []string{"container", "image", "volume", "network", "config", "secret"} {
+		objPage := byID[server.RouteIDObjectAccessPage+"."+kind]
+		if objPage.Path != "/environments/{envId}/objects/"+kind+"/{objectId}/access" || objPage.Permission != kind+":list" ||
+			objPage.Scope != httpx.MetaScopeObject || objPage.Surface != httpx.MetaSurfacePage || objPage.InOpenAPI() {
+			t.Errorf("#61 object access page meta drifted for %s: %+v", kind, objPage)
+		}
+		fragment := byID[server.RouteIDObjectAccessFragment+"."+kind]
+		if fragment.Path != "/partials/objects/"+kind+"/{objectId}/access" || fragment.Permission != kind+":list" ||
+			fragment.Scope != httpx.MetaScopeObject || fragment.Surface != httpx.MetaSurfaceFragment || fragment.InOpenAPI() {
+			t.Errorf("#61 object access fragment meta drifted for %s: %+v", kind, fragment)
+		}
+		post := byID[server.RouteIDObjectSharesPost+"."+kind]
+		if post.Path != "/partials/objects/"+kind+"/{objectId}/shares" || post.Permission != kind+":share" ||
+			post.Surface != httpx.MetaSurfaceFragment || post.CSRF != httpx.MetaCSRFRequired || post.InOpenAPI() {
+			t.Errorf("#61 object share post meta drifted for %s: %+v", kind, post)
+		}
+		del := byID[server.RouteIDObjectSharesDelete+"."+kind]
+		if del.Path != "/partials/objects/"+kind+"/{objectId}/shares/{shareId}/delete" || del.Permission != kind+":share" ||
+			del.Surface != httpx.MetaSurfaceFragment || del.CSRF != httpx.MetaCSRFRequired || del.InOpenAPI() {
+			t.Errorf("#61 object share delete meta drifted for %s: %+v", kind, del)
 		}
 	}
 

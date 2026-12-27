@@ -260,6 +260,7 @@ a { color: var(--cx-color-primary); }
 .cx-help { font-size: 0.85rem; color: var(--cx-color-muted-foreground); }
 .cx-field-error { font-size: 0.85rem; color: var(--cx-color-danger); font-weight: 600; }
 .cx-checkbox-field { flex-direction: row; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.cx-checkbox-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: 0.35rem 0.75rem; max-height: 18rem; overflow-y: auto; }
 .cx-form-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }
 .cx-form-grid .cx-field { margin-bottom: 0; min-width: 14rem; }
 .cx-form-errors:not(:empty) { padding: 0.75rem; margin-bottom: 0.75rem; border: 1px solid var(--cx-color-danger); border-radius: var(--cx-radius-control); background: var(--cx-color-muted); }

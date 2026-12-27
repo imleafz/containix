@@ -17,6 +17,7 @@ type ButtonProps struct {
 	HXSwap      string
 	HXStatus422 string
 	HXDisable   string
+	HXConfirm   string // 纯文本确认（不含表达式或脚本前缀）
 	HXSync      string
 	HXIndicator string
 	DialogOpen  string // data-dialog-open，指向原生 <dialog> id
@@ -65,6 +66,9 @@ templ Button(p ButtonProps) {
 			}
 			if p.HXDisable != "" {
 				hx-disable={ p.HXDisable }
+			}
+			if p.HXConfirm != "" {
+				hx-confirm={ p.HXConfirm }
 			}
 			if p.HXSync != "" {
 				hx-sync={ p.HXSync }

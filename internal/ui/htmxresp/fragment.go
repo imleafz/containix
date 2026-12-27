@@ -7,32 +7,140 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/a-h/templ"
 	"github.com/imleafz/containix/internal/core"
 )
 
 var (
-	styleAttrPattern  = regexp.MustCompile(`(?i)<[^>]*\s+style\s*=`)
-	eventAttrPattern  = regexp.MustCompile(`(?i)<[^>]*\s+on[a-z]+\s*=`)
-	hxOnAttrPattern   = regexp.MustCompile(`(?i)<[^>]*\s+hx-on(?:[:=]|\s)`)
-	jsURLPattern      = regexp.MustCompile(`(?i)<[^>]*(?:href|src|action|hx-get|hx-post|hx-put|hx-patch|hx-delete|hx-query|hx-action)\s*=\s*["']\s*(?:js:|javascript:)`)
 	fragmentTagPatt   = regexp.MustCompile(`(?i)<\s*(?:!doctype|html|head|body|script|style)\b`)
 	unsafeCursorChars = regexp.MustCompile(`[\r\n:]`)
 )
 
-// AssertHTMLSafe 检查页面与片段共有的安全约束（无 style 属性、无 on*/hx-on*、
-// 无 js:/javascript: URL）；白标 token 的 nonce <style> 块由 layout 单独允许。
-func AssertHTMLSafe(html []byte) error {
-	for _, re := range []*regexp.Regexp{styleAttrPattern, eventAttrPattern, hxOnAttrPattern, jsURLPattern} {
-		if re.Match(html) {
-			return fmt.Errorf("%w: forbidden inline style/script/url construct", ErrFragmentUnsafe)
+// AssertHTMLSafe 以引号感知的方式扫描标签属性：拒绝真实的 style、on*、hx-on*
+// 属性与 js:/javascript: URL；已转义的用户输入（如 value="&lt;img ... onerror="）
+// 属于属性值文本而非内联处理器，不误报。白标 token 的 nonce <style> 块由 layout 单独允许。
+func AssertHTMLSafe(doc []byte) error {
+	for i := 0; i < len(doc); {
+		if doc[i] != '<' {
+			i++
+			continue
 		}
+		j := i + 1
+		if j < len(doc) && doc[j] == '/' {
+			j++
+		}
+		for j < len(doc) && isTagNameByte(doc[j]) {
+			j++
+		}
+		for j < len(doc) {
+			for j < len(doc) && isHTMLSpace(doc[j]) {
+				j++
+			}
+			if j >= len(doc) {
+				break
+			}
+			if doc[j] == '>' {
+				j++
+				break
+			}
+			if doc[j] == '/' {
+				j++
+				continue
+			}
+			attrStart := j
+			for j < len(doc) && !isHTMLSpace(doc[j]) && doc[j] != '=' && doc[j] != '>' && doc[j] != '/' {
+				j++
+			}
+			attr := strings.ToLower(string(doc[attrStart:j]))
+			k := j
+			for k < len(doc) && isHTMLSpace(doc[k]) {
+				k++
+			}
+			val := ""
+			if k < len(doc) && doc[k] == '=' {
+				k++
+				for k < len(doc) && isHTMLSpace(doc[k]) {
+					k++
+				}
+				if k < len(doc) && (doc[k] == '"' || doc[k] == '\'') {
+					quote := doc[k]
+					k++
+					start := k
+					for k < len(doc) && doc[k] != quote {
+						k++
+					}
+					val = string(doc[start:k])
+					if k < len(doc) {
+						k++
+					}
+				} else {
+					start := k
+					for k < len(doc) && !isHTMLSpace(doc[k]) && doc[k] != '>' {
+						k++
+					}
+					val = string(doc[start:k])
+				}
+			}
+			if isForbiddenAttr(attr, val) {
+				return fmt.Errorf("%w: forbidden inline style/script/url construct", ErrFragmentUnsafe)
+			}
+			j = k
+		}
+		i = max(j, i+1)
 	}
 	return nil
+}
+
+func isTagNameByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+		b == '!' || b == '-' || b == ':' || b == '_'
+}
+
+func isHTMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+func isForbiddenAttr(attr, val string) bool {
+	if attr == "style" || strings.HasPrefix(attr, "on") || attr == "hx-on" || strings.HasPrefix(attr, "hx-on:") {
+		return true
+	}
+	if isURLAttr(attr) {
+		return isDangerousURL(val)
+	}
+	return false
+}
+
+func isURLAttr(attr string) bool {
+	switch attr {
+	case "href", "src", "action", "formaction", "hx-get", "hx-post", "hx-put", "hx-patch", "hx-delete", "hx-query", "hx-action":
+		return true
+	}
+	return false
+}
+
+// isDangerousURL 按浏览器 URL scheme 解析语义做一次 HTML 实体解码并剔除
+// ASCII 控制字符/空白后判定危险 scheme；拒绝 javascript:/js:/vbscript:/data:/file:/blob:，
+// 允许常规 http/https/相对路径与 #anchor。
+func isDangerousURL(raw string) bool {
+	decoded := html.UnescapeString(raw)
+	cleaned := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, decoded)
+	for _, scheme := range []string{"javascript:", "js:", "vbscript:", "data:", "file:", "blob:"} {
+		if strings.HasPrefix(cleaned, scheme) {
+			return true
+		}
+	}
+	return false
 }
 
 // AssertFragmentSafe 额外要求片段不含文档壳、<script> 或 <style>（Web UI 工程规范 §2.2）。

@@ -9,6 +9,7 @@ import (
 
 	"github.com/imleafz/containix/internal/accesssurface"
 	"github.com/imleafz/containix/internal/api"
+	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/i18n"
@@ -34,6 +35,7 @@ type uiDeps struct {
 	settings     *settings.Service
 	identity     *identity.Service
 	webDeps      web.Deps
+	authzAdmin   *authzadmin.Service
 }
 
 func (d uiDeps) locale(r *http.Request) string {
@@ -145,6 +147,26 @@ func (d uiDeps) navSectionsFor(r *http.Request, locale, currentPath string) []la
 			Items: items,
 		})
 	}
+	accessItems := make([]layout.NavItem, 0, 2)
+	if allowed[RouteIDTeamsList] {
+		accessItems = append(accessItems, layout.NavItem{
+			ID: RouteIDTeamsList, Label: i18n.TFor(locale, "nav.teams"), Href: page.TeamsPath,
+			Active: path == page.TeamsPath || strings.HasPrefix(path, page.TeamsPath+"/"),
+		})
+	}
+	if allowed[RouteIDRolesList] {
+		accessItems = append(accessItems, layout.NavItem{
+			ID: RouteIDRolesList, Label: i18n.TFor(locale, "nav.roles"), Href: page.RolesPath,
+			Active: path == page.RolesPath,
+		})
+	}
+	if len(accessItems) > 0 {
+		sections = append(sections, layout.NavSection{
+			ID:    "access",
+			Title: i18n.TFor(locale, "nav.admin"),
+			Items: accessItems,
+		})
+	}
 	if allowed[RouteIDAuditLogsPage] {
 		sections = append(sections, layout.NavSection{
 			ID:    "audit",
@@ -191,8 +213,26 @@ func (d uiDeps) navMenuAllowed(r *http.Request) map[string]bool {
 	return allowed
 }
 
-// allowedRoutes 从同一注册表与访问面决策返回当前主体可访问的全部路由 id（含页面写路由，fail-closed 返回 nil）。
+// allowedRoutes 从同一注册表与访问面决策返回平台作用域可访问的全部路由 id（含页面写路由，fail-closed 返回 nil）。
 func (d uiDeps) allowedRoutes(r *http.Request) map[string]bool {
+	return d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopePlatform})
+}
+
+// allowedRoutesFor 按指定作用域从同一注册表/访问面服务解析允许路由与有效权限，
+// 供团队/环境/对象页面驱动操作按钮显隐（隐藏不等于授权，service 仍逐请求判定）。
+func (d uiDeps) allowedRoutesFor(r *http.Request, sel httpx.ScopeSelection) map[string]bool {
+	data := d.accessSurfaceDataFor(r, sel)
+	if data == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(data.Allowed))
+	for _, id := range data.Allowed {
+		out[id] = true
+	}
+	return out
+}
+
+func (d uiDeps) accessSurfaceDataFor(r *http.Request, sel httpx.ScopeSelection) *accesssurface.Data {
 	if r == nil || d.registry == nil {
 		return nil
 	}
@@ -202,20 +242,15 @@ func (d uiDeps) allowedRoutes(r *http.Request) map[string]bool {
 	if !ok || !principal.Authenticated() || services.Authorizer == nil {
 		return nil
 	}
-	sel := httpx.ScopeSelection{Kind: httpx.AccessScopePlatform}
 	decision, err := services.Authorizer.AccessSurface(ctx, r, sel, principal)
-	if err != nil || !decision.HasPlatformRole {
+	if err != nil {
 		return nil
 	}
 	data, appErr := (accesssurface.Service{Registry: d.registry, Modules: services.ModuleGate}).Resolve(ctx, principal, sel, decision)
 	if appErr != nil {
 		return nil
 	}
-	out := make(map[string]bool, len(data.Allowed))
-	for _, id := range data.Allowed {
-		out[id] = true
-	}
-	return out
+	return &data
 }
 
 func (d uiDeps) canUpdateSettings(r *http.Request) bool {
@@ -305,6 +340,9 @@ func registerUIRoutes(reg *httpx.Registry, d uiDeps, svc *settings.Service, audi
 		return err
 	}
 	if err := registerAuditUIPages(reg, d, auditSvc, log); err != nil {
+		return err
+	}
+	if err := registerAuthzUIRoutes(reg, d, d.authzAdmin, log); err != nil {
 		return err
 	}
 	return web.RegisterRoutes(reg, d.webDeps)
