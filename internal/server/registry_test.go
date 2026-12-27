@@ -43,8 +43,9 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-if len(metas) != 166 {
-		t.Fatalf("registered routes = %d, want 166: %+v", len(metas), metas)	}
+	if len(metas) != 166 {
+		t.Fatalf("registered routes = %d, want 166: %+v", len(metas), metas)
+	}
 	if problems := httpx.ValidateRouteCoverage(metas, server.DocumentedRoutePermissionExceptions()); len(problems) != 0 {
 		t.Fatalf("registered route coverage problems: %v", problems)
 	}
@@ -384,6 +385,8 @@ if len(metas) != 166 {
 		if del.Path != "/partials/objects/"+kind+"/{objectId}/shares/{shareId}/delete" || del.Permission != kind+":share" ||
 			del.Surface != httpx.MetaSurfaceFragment || del.CSRF != httpx.MetaCSRFRequired || del.InOpenAPI() {
 			t.Errorf("#61 object share delete meta drifted for %s: %+v", kind, del)
+		}
+	}
 
 	// #56 管理后台用户列表与详情页面/动作路由：全部为 page 面、平台作用域、完整 user:* 权限，
 	// 不进入公开 OpenAPI，写路由 CSRF 必需且带成功/拒绝审计令牌。
@@ -416,7 +419,8 @@ if len(metas) != 166 {
 			meta.Elevation != httpx.MetaElevationNone || meta.RateLimit != tc.rate ||
 			meta.Concurrency != httpx.MetaConcurrencyNone || meta.Idempotency != httpx.MetaIdempotencyNone ||
 			meta.InOpenAPI() || strings.Join(meta.Audit, ",") != strings.Join(tc.audit, ",") {
-			t.Errorf("admin users route %s meta drifted: %+v", tc.id, meta)		}
+			t.Errorf("admin users route %s meta drifted: %+v", tc.id, meta)
+		}
 	}
 
 	// Worker 角色只登记固定探针，不暴露用户路由。

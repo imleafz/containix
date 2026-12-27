@@ -238,6 +238,9 @@ func adminUsersRefererListQuery(r *http.Request) url.Values {
 		}
 		cleaned[k] = v
 	}
+	// 先归一化表单已知空筛选字段（与列表 GET 同源），再校验解析；
+	// 解析失败降级为空筛选，绝不把零值 query 传给 service。
+	cleaned = normalizeAdminUsersQueryValues(cleaned)
 	if _, fields := identity.ParseUserListQuery(cleaned); len(fields) > 0 {
 		return url.Values{}
 	}

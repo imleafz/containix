@@ -570,3 +570,42 @@ func TestAdminUsersReviewErrorFragmentRootsAnd404(t *testing.T) {
 		t.Fatalf("list enable 404 non-exact Referer = %d body=%s", rec2.Code, rec2.Body.String())
 	}
 }
+
+// TestAdminUsersReviewAlertDedupAndRefererNormalization 验证复核后的两个非阻塞观察项：
+// 整页列表错误提示仅显示一次；Referer 先归一化已知空筛选字段再解析，保留其余合法筛选。
+func TestAdminUsersReviewAlertDedupAndRefererNormalization(t *testing.T) {
+	f := newAdminUsersFixture(t)
+	c := f.newClient(t)
+
+	// 非 htmx 409 重复邮箱整页回退：列表面板与内容区不再重复输出同一 Alert。
+	dup := c.form("/admin/users", url.Values{
+		"email": {"ADMIN@EXAMPLE.COM"}, "display_name": {"Dup"}, "password": {testPassword},
+	}, false)
+	if dup.Code != http.StatusConflict ||
+		strings.Count(dup.Body.String(), `cx-alert-danger`) != 1 {
+		t.Fatalf("full-page 409 alert rendered %d times (want 1): %d", strings.Count(dup.Body.String(), `cx-alert-danger`), dup.Code)
+	}
+
+	target, appErr := f.identity.CreateUser(context.Background(), f.adminID, identity.CreateUserInput{
+		Email: "referer-normalize@example.com", Password: testPassword, DisplayName: "Referer Normalize",
+	})
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://containix.test/admin/users/019bf3d0-7c8a-7b2e-9a41-000000000999/enable",
+		strings.NewReader(url.Values{"_source": {"list"}, "_csrf": {c.csrf()}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Request-Type", "partial")
+	req.Header.Set("Referer", "http://containix.test/admin/users?status=&notice=created&q=referer-normalize")
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: f.adminSess})
+	req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: f.adminCSRF})
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound ||
+		!strings.HasPrefix(rec.Body.String(), `<section id="admin-users-panel"`) ||
+		!strings.Contains(rec.Body.String(), `The user or role was not found.`) ||
+		!strings.Contains(rec.Body.String(), target.Email) {
+		t.Fatalf("Referer normalization before parse failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+}

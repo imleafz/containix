@@ -23,9 +23,6 @@ templ AdminUsersListContent(vm AdminUsersListView) {
 		if vm.Notice != "" {
 			@primitive.Alert(primitive.AlertProps{ID: AdminUsersNoticeID, Level: primitive.LevelSuccess, Message: vm.Notice})
 		}
-		if vm.Alert != nil {
-			@primitive.Alert(*vm.Alert)
-		}
 		@adminUsersFilterBar(vm)
 		<div id="admin-users-filter-indicator" class="htmx-indicator" role="status" aria-live="polite">
 			@primitive.Spinner()
