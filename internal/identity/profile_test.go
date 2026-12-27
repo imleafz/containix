@@ -599,7 +599,7 @@ func TestLoginPasswordChangeAndAdminResetRaceCannotIssueSession(t *testing.T) {
 			t.Fatalf("AdminResetPassword during login race: %v", appErr)
 		}
 		release()
-		assertLoginFailsWithoutSession(second.User.ID, resetLoginCh, "auth.password.reset")
+		assertLoginFailsWithoutSession(second.User.ID, resetLoginCh, identity.AuditActionUserPasswordReset)
 		if res, appErr := env.svc.Login(env.ctx, "race-reset@example.com", "admin reset long passphrase"); appErr != nil || res.Session == nil {
 			t.Fatalf("new password login after admin reset race = %+v err=%v", res, appErr)
 		}

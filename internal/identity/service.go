@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/httpx"
@@ -36,6 +37,7 @@ type serviceConfig struct {
 	avatar         AvatarStore
 	totp           TOTPVerifier
 	builtinTOTP    bool
+	auditWriter    AuditWriter
 }
 
 // Option 配置 Service。
@@ -124,21 +126,40 @@ func WithBuiltinTOTPVerifier() Option {
 	}
 }
 
+// AuditWriter 是 #66 审计写入器的最小接口（*audit.Writer 实现）：
+// AppendTx 在业务事务内追加审计，Commit 提交并计数，Record 独立写入拒绝事件。
+type AuditWriter interface {
+	AppendTx(ctx context.Context, tx store.Tx, entry audit.Entry) (string, error)
+	Commit(ctx context.Context, tx store.Tx) error
+	Record(ctx context.Context, entry audit.Entry) (string, error)
+}
+
+// WithAuditWriter 注入 #66 审计写入器：用户管理写操作与管理员重置密码在同一事务内
+// 追加 audit_logs（fail-closed，事务回滚时不落审计）。未注入时仅经 AuditSink 钩子报告。
+func WithAuditWriter(w AuditWriter) Option {
+	return func(c *serviceConfig) {
+		if w != nil {
+			c.auditWriter = w
+		}
+	}
+}
+
 // Service 是本地认证与不透明会话服务，同时实现 httpx.Authenticator（session 模式）、
 // httpx.SessionCookieCleaner 与 /api/v1/auth/* 所需的 CSRF/审计辅助。
 type Service struct {
-	db       store.DB
-	suite    crypto.CryptoSuite
-	hasher   crypto.PasswordHasher
-	settings SecuritySettingsProvider
-	mfa      MFAEvaluator
-	audit    AuditSink
-	random   func(int) ([]byte, error)
-	csrf     *CSRFResolver
-	kdfSem   chan struct{}
-	dummy    string
-	avatar   AvatarStore
-	totp     TOTPVerifier
+	db          store.DB
+	suite       crypto.CryptoSuite
+	hasher      crypto.PasswordHasher
+	settings    SecuritySettingsProvider
+	mfa         MFAEvaluator
+	audit       AuditSink
+	random      func(int) ([]byte, error)
+	csrf        *CSRFResolver
+	kdfSem      chan struct{}
+	dummy       string
+	avatar      AvatarStore
+	totp        TOTPVerifier
+	auditWriter AuditWriter
 }
 
 var (
@@ -184,17 +205,18 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		return nil, err
 	}
 	s := &Service{
-		db:       db,
-		suite:    suite,
-		hasher:   cfg.hasher,
-		settings: cfg.settings,
-		mfa:      cfg.mfa,
-		audit:    cfg.audit,
-		random:   cfg.random,
-		csrf:     csrfResolver,
-		kdfSem:   make(chan struct{}, cfg.kdfConcurrency),
-		avatar:   cfg.avatar,
-		totp:     cfg.totp,
+		db:          db,
+		suite:       suite,
+		hasher:      cfg.hasher,
+		settings:    cfg.settings,
+		mfa:         cfg.mfa,
+		audit:       cfg.audit,
+		random:      cfg.random,
+		csrf:        csrfResolver,
+		kdfSem:      make(chan struct{}, cfg.kdfConcurrency),
+		avatar:      cfg.avatar,
+		totp:        cfg.totp,
+		auditWriter: cfg.auditWriter,
 	}
 	dummy, err := cfg.hasher.Hash([]byte(dummyPasswordPlaintext))
 	if err != nil {
@@ -1173,17 +1195,32 @@ func (s *Service) AdminResetPassword(ctx context.Context, actorID, targetUserID,
 	if affected, _ := res.RowsAffected(); affected != 1 {
 		return core.New(core.CodeNotFound)
 	}
-	if _, err := s.revokeUserSessionsTx(ctx, tx, targetUserID, string(RevokeReasonAdminReset), nowMS); err != nil {
+	revoked, err := s.revokeUserSessionsTx(ctx, tx, targetUserID, string(RevokeReasonAdminReset), nowMS)
+	if err != nil {
 		return errInternal(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	auditRec := adminAuditRecord{
+		action: AuditActionUserPasswordReset, outcome: audit.OutcomeSuccess,
+		actorID: actorID, resourceID: targetUserID,
+		details: map[string]any{
+			"reason": string(RevokeReasonAdminReset), "new_generation": generation + 1,
+			"revoked_sessions": revoked,
+		},
+	}
+	if appErr := s.appendAdminAuditTx(ctx, tx, auditRec); appErr != nil {
+		return appErr
+	}
+	if err := s.commitAdminTx(ctx, tx, s.auditWriter != nil); err != nil {
 		return errInternal(err)
 	}
 	committed = true
 	s.recordAudit(ctx, AuditEvent{
-		Action: "auth.password.reset", Outcome: "success", ActorType: "user", ActorID: actorID,
+		Action: auditRec.action, Outcome: "success", ActorType: "user", ActorID: actorID,
 		ResourceType: "user", ResourceID: targetUserID,
-		Details: map[string]any{"reason": string(RevokeReasonAdminReset), "new_generation": generation + 1},
+		Details: map[string]any{
+			"reason": string(RevokeReasonAdminReset), "new_generation": generation + 1,
+			"revoked_sessions": revoked,
+		},
 	})
 	return nil
 }

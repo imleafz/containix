@@ -887,6 +887,7 @@ func init() {
 	})
 
 	registerAuditContracts()
+	registerUserContracts()
 }
 
 const (

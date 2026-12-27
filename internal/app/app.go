@@ -3,20 +3,27 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/events"
 	"github.com/imleafz/containix/internal/ha"
 	"github.com/imleafz/containix/internal/identity"
+	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/settings"
 	filestore "github.com/imleafz/containix/internal/storage"
 	"github.com/imleafz/containix/internal/store"
+	"github.com/imleafz/containix/internal/version"
 	"github.com/imleafz/containix/internal/worker"
 )
 
@@ -83,12 +90,33 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		closeAvatar()
 		return nil, err
 	}
+	// 统一副本 ID：审计链、副本注册与 worker/leader 口径一致；生成失败启动 fail-closed。
+	replicaUUID, err := core.NewUUIDv7()
+	if err != nil {
+		closeAvatar()
+		return nil, fmt.Errorf("app: generate replica id: %w", err)
+	}
+	replicaID := replicaUUID.String()
+	baseline := metrics.NewBaseline(version.Version, string(cfg.Role), strings.TrimPrefix(runtime.Version(), "go"))
+	// #66 审计写入器：管理员用户管理与重置密码同事务落库；同一 Writer/Sink 同时
+	// 注入 identity、authzengine 与网关 GateServices.AuditSink（拒绝/CSRF/认证失败落库）。
+	auditWriter, err := audit.NewWriter(st, audit.WriterOptions{
+		ReplicaID: replicaID,
+		Logger:    log,
+		Metrics:   baseline,
+	})
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
+	auditSink := &audit.Sink{Writer: auditWriter, Logger: log, Metrics: baseline}
 	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
 	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）；头像存储未注入时
 	// 头像端点 503 fail-closed。
 	identityOpts := []identity.Option{
 		identity.WithSecuritySettingsProvider(settingsSvc),
 		identity.WithBuiltinTOTPVerifier(),
+		identity.WithAuditWriter(auditWriter),
 	}
 	if avatarStore != nil {
 		identityOpts = append(identityOpts, identity.WithAvatarStore(avatarStore))
@@ -98,23 +126,25 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		closeAvatar()
 		return nil, err
 	}
-	authzSvc, err := authzengine.NewEngine(st)
+	authzSvc, err := authzengine.NewEngine(st, authzengine.WithAuditSink(auditSink))
 	if err != nil {
 		closeAvatar()
 		return nil, err
 	}
 	srvOpts := append([]server.Option{
 		server.WithDB(st),
+		server.WithMetrics(baseline),
 		server.WithIdentity(identitySvc),
 		server.WithSettingsService(settingsSvc),
 		server.WithAuthorizer(authzSvc),
+		server.WithAuditSink(auditSink),
 	}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
 	if err != nil {
 		closeAvatar()
 		return nil, err
 	}
-	rt, err := newRuntimeState(cfg, log, st, srv.Metrics())
+	rt, err := newRuntimeState(cfg, log, st, srv.Metrics(), replicaID)
 	if err != nil {
 		closeAvatar()
 		return nil, err

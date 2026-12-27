@@ -56,6 +56,7 @@ type serverOptions struct {
 	assets       *ui.Assets
 	rateLimiter  httpx.RateLimiter
 	rateLimSet   bool
+	auditSink    httpx.AuditSink
 }
 
 // Option 配置 Server/Handler 构造。
@@ -124,6 +125,13 @@ func WithSettingsService(svc *settings.Service) Option {
 // WithAuditService 注入 AUD-01 页面/API 共用的审计查询服务；未注入时默认 fail-closed。
 func WithAuditService(svc api.AuditService) Option {
 	return func(o *serverOptions) { o.auditSvc = svc }
+}
+
+// WithAuditSink 注入网关拒绝/认证失败/CSRF 等安全事件的默认审计 sink（#66
+// audit.Sink，实现 httpx.ErrorAuditSink 以支持写入失败 fail-closed 503）。
+// 显式 WithGateServices 已设置 AuditSink 时以显式注入为准（不覆盖测试/平台适配）。
+func WithAuditSink(sink httpx.AuditSink) Option {
+	return func(o *serverOptions) { o.auditSink = sink }
 }
 
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
@@ -247,6 +255,9 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	})
 
 	gateServices := so.gates
+	if gateServices.AuditSink == nil && so.auditSink != nil {
+		gateServices.AuditSink = so.auditSink
+	}
 	if gateServices.ModuleGate == nil && so.settings != nil {
 		gateServices.ModuleGate = so.settings
 	}
