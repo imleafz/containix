@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/imleafz/containix/internal/audit"
+	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
@@ -144,6 +145,14 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		return nil, err
 	}
 	apiKeyAuthenticator := identity.NewAPIKeyAuthenticator(identitySvc)
+	authzAdminSvc, err := authzadmin.New(st, authzSvc,
+		authzadmin.WithAuditWriter(auditWriter),
+		authzadmin.WithTeamAPIKeyRevoker(identitySvc),
+	)
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
 	srvOpts := append([]server.Option{
 		server.WithDB(st),
 		server.WithMetrics(baseline),
@@ -152,6 +161,7 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		server.WithSettingsService(settingsSvc),
 		server.WithAuthorizer(authzSvc),
 		server.WithAuditSink(auditSink),
+		server.WithAuthzAdminService(authzAdminSvc),
 	}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
 	if err != nil {

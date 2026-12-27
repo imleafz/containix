@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/imleafz/containix/internal/audit"
+	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/identity"
@@ -105,11 +106,18 @@ type Option func(*apiOptions)
 
 type apiOptions struct {
 	auditService AuditService
+	authzAdmin   *authzadmin.Service
 }
 
 // WithAuditService 注入 AUD-01 共用 service；未注入时默认 fail-closed（503）。
 func WithAuditService(svc AuditService) Option {
 	return func(o *apiOptions) { o.auditService = svc }
+}
+
+// WithAuthzAdminService 注入 #59 团队/角色/环境授权/对象归属共用 service；
+// 未注入时相关路由处理器 fail-closed 返回 503。
+func WithAuthzAdminService(svc *authzadmin.Service) Option {
+	return func(o *apiOptions) { o.authzAdmin = svc }
 }
 
 // Register 注册公开 OpenAPI 业务路由（不含非 /api/v1 的受控文件 fragment 路由）；
@@ -163,6 +171,9 @@ func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, se
 		return err
 	}
 	if err := RegisterWithSettings(reg, settingsSvc); err != nil {
+		return err
+	}
+	if err := registerAuthzAdminRoutes(reg, o.authzAdmin); err != nil {
 		return err
 	}
 	if err := reg.Register(AuditListRouteMeta, auditListHandler(o.auditService)); err != nil {
