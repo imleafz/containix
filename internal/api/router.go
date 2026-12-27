@@ -159,6 +159,9 @@ func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, se
 	if err := registerUserRoutes(reg, identitySvc); err != nil {
 		return err
 	}
+	if err := registerAPIKeyRoutes(reg, identitySvc); err != nil {
+		return err
+	}
 	if err := RegisterWithSettings(reg, settingsSvc); err != nil {
 		return err
 	}

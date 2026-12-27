@@ -52,11 +52,12 @@ type serverOptions struct {
 	identity     *identity.Service
 	settings     *settings.Service
 	auditSvc     api.AuditService
+	auditSink    httpx.AuditSink
+	apiKeyAuth   httpx.Authenticator
 	routeSetup   func(*httpx.Registry) error
 	assets       *ui.Assets
 	rateLimiter  httpx.RateLimiter
 	rateLimSet   bool
-	auditSink    httpx.AuditSink
 }
 
 // Option 配置 Server/Handler 构造。
@@ -127,11 +128,17 @@ func WithAuditService(svc api.AuditService) Option {
 	return func(o *serverOptions) { o.auditSvc = svc }
 }
 
-// WithAuditSink 注入网关拒绝/认证失败/CSRF 等安全事件的默认审计 sink（#66
-// audit.Sink，实现 httpx.ErrorAuditSink 以支持写入失败 fail-closed 503）。
+// WithAuditSink 注入网关拒绝/认证失败/CSRF/API Key 失败等安全事件的默认审计 sink
+// （#66 audit.Sink，实现 httpx.ErrorAuditSink 以支持写入失败 fail-closed 503）。
 // 显式 WithGateServices 已设置 AuditSink 时以显式注入为准（不覆盖测试/平台适配）。
 func WithAuditSink(sink httpx.AuditSink) Option {
 	return func(o *serverOptions) { o.auditSink = sink }
+}
+
+// WithAPIKeyAuthenticator 注入 API Key Bearer 认证器（AuthMethodAPIKey 模式）；
+// 未显式提供且注入 identity.Service 时默认使用 identity.NewAPIKeyAuthenticator。
+func WithAPIKeyAuthenticator(a httpx.Authenticator) Option {
+	return func(o *serverOptions) { o.apiKeyAuth = a }
 }
 
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
@@ -255,9 +262,6 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	})
 
 	gateServices := so.gates
-	if gateServices.AuditSink == nil && so.auditSink != nil {
-		gateServices.AuditSink = so.auditSink
-	}
 	if gateServices.ModuleGate == nil && so.settings != nil {
 		gateServices.ModuleGate = so.settings
 	}
@@ -284,13 +288,20 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	if isNilRateLimiter(gateServices.RateLimiter) {
 		return nil, errors.New("server: rate limiter must not be nil")
 	}
+	if gateServices.AuditSink == nil && so.auditSink != nil {
+		gateServices.AuditSink = so.auditSink
+	}
 	if gateServices.Authorizer == nil && so.authorizer != nil {
 		gateServices.Authorizer = so.authorizer
 	}
 	if gateServices.Authenticator == nil && so.identity != nil {
 		gateServices.Authenticator = so.identity
 	}
-	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator}
+	apiKeyAuth := so.apiKeyAuth
+	if apiKeyAuth == nil && so.identity != nil {
+		apiKeyAuth = identity.NewAPIKeyAuthenticator(so.identity)
+	}
+	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator, apiKey: apiKeyAuth}
 	// 完整 CSRF 校验器（#50）：会话派生 HMAC 与预认证 double-submit 统一覆盖
 	// /api/v1 认证路由、受保护 API 与页面/htmx 表单请求（替换 #45 过渡校验器）。
 	if gateServices.CSRFValidator == nil {
@@ -737,14 +748,25 @@ func unauthorized(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
 }
 
-// serverAuthenticator 在内置探针/内部令牌认证之上委托下游认证实现（#49/#57/#63）。
+// serverAuthenticator 在内置探针/内部令牌认证之上委托下游认证实现（#49/#57/#63）：
+// API Key 模式与 session 模式按 mode 分发（未注入专用 API Key 认证器时回退 next，
+// 兼容直接注入自定义 GateServices.Authenticator 的测试/装配）。
 type serverAuthenticator struct {
-	cfg  config.Config
-	next httpx.Authenticator
+	cfg    config.Config
+	next   httpx.Authenticator
+	apiKey httpx.Authenticator
 }
 
 func (a serverAuthenticator) Authenticate(ctx context.Context, r *http.Request, meta httpx.RouteMeta, mode httpx.AuthMethod) (httpx.Principal, error) {
 	switch mode {
+	case httpx.AuthMethodAPIKey:
+		if a.apiKey != nil {
+			return a.apiKey.Authenticate(ctx, r, meta, mode)
+		}
+		if a.next == nil {
+			return httpx.Principal{}, httpx.ErrUnauthenticated
+		}
+		return a.next.Authenticate(ctx, r, meta, mode)
 	case httpx.AuthMethodOpsToken:
 		var token string
 		switch meta.ID {

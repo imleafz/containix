@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"github.com/imleafz/containix/internal/audit"
+	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/httpx"
@@ -38,6 +39,8 @@ type serviceConfig struct {
 	totp           TOTPVerifier
 	builtinTOTP    bool
 	auditWriter    AuditWriter
+	apiKeyProvider authzengine.APIKeyProvider
+	apiKeyAuthz    APIKeyTeamAuthorizer
 }
 
 // Option 配置 Service。
@@ -147,19 +150,21 @@ func WithAuditWriter(w AuditWriter) Option {
 // Service 是本地认证与不透明会话服务，同时实现 httpx.Authenticator（session 模式）、
 // httpx.SessionCookieCleaner 与 /api/v1/auth/* 所需的 CSRF/审计辅助。
 type Service struct {
-	db          store.DB
-	suite       crypto.CryptoSuite
-	hasher      crypto.PasswordHasher
-	settings    SecuritySettingsProvider
-	mfa         MFAEvaluator
-	audit       AuditSink
-	random      func(int) ([]byte, error)
-	csrf        *CSRFResolver
-	kdfSem      chan struct{}
-	dummy       string
-	avatar      AvatarStore
-	totp        TOTPVerifier
-	auditWriter AuditWriter
+	db             store.DB
+	suite          crypto.CryptoSuite
+	hasher         crypto.PasswordHasher
+	settings       SecuritySettingsProvider
+	mfa            MFAEvaluator
+	audit          AuditSink
+	random         func(int) ([]byte, error)
+	csrf           *CSRFResolver
+	kdfSem         chan struct{}
+	dummy          string
+	avatar         AvatarStore
+	totp           TOTPVerifier
+	auditWriter    AuditWriter
+	apiKeyProvider authzengine.APIKeyProvider
+	apiKeyAuthz    APIKeyTeamAuthorizer
 }
 
 var (
@@ -205,18 +210,20 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		return nil, err
 	}
 	s := &Service{
-		db:          db,
-		suite:       suite,
-		hasher:      cfg.hasher,
-		settings:    cfg.settings,
-		mfa:         cfg.mfa,
-		audit:       cfg.audit,
-		random:      cfg.random,
-		csrf:        csrfResolver,
-		kdfSem:      make(chan struct{}, cfg.kdfConcurrency),
-		avatar:      cfg.avatar,
-		totp:        cfg.totp,
-		auditWriter: cfg.auditWriter,
+		db:             db,
+		suite:          suite,
+		hasher:         cfg.hasher,
+		settings:       cfg.settings,
+		mfa:            cfg.mfa,
+		audit:          cfg.audit,
+		random:         cfg.random,
+		csrf:           csrfResolver,
+		kdfSem:         make(chan struct{}, cfg.kdfConcurrency),
+		avatar:         cfg.avatar,
+		totp:           cfg.totp,
+		auditWriter:    cfg.auditWriter,
+		apiKeyProvider: cfg.apiKeyProvider,
+		apiKeyAuthz:    cfg.apiKeyAuthz,
 	}
 	dummy, err := cfg.hasher.Hash([]byte(dummyPasswordPlaintext))
 	if err != nil {
@@ -228,6 +235,9 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 	s.dummy = dummy
 	if s.totp == nil && cfg.builtinTOTP {
 		s.totp = s
+	}
+	if err := s.configureAPIKeys(db, cfg.apiKeyProvider, cfg.apiKeyAuthz); err != nil {
+		return nil, err
 	}
 	return s, nil
 }

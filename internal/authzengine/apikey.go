@@ -36,6 +36,12 @@ type storeAPIKeyProvider struct {
 	db store.DB
 }
 
+// NewStoreAPIKeyProvider 返回直接读取 api_keys/users/teams/team_members 当前事实的
+// APIKeyProvider；#63 组合根与 APIKeyAuthenticator 共用该实现，避免认证与授权语义分叉。
+func NewStoreAPIKeyProvider(db store.DB) APIKeyProvider {
+	return storeAPIKeyProvider{db: db}
+}
+
 func (p storeAPIKeyProvider) ResolveAPIKey(ctx context.Context, keyID string) (APIKeyFacts, error) {
 	if p.db == nil {
 		return APIKeyFacts{}, errors.New("authzengine: nil store")
@@ -44,25 +50,42 @@ func (p storeAPIKeyProvider) ResolveAPIKey(ctx context.Context, keyID string) (A
 	if expr == "" {
 		return APIKeyFacts{}, store.ErrUnsupportedDialect
 	}
-	query := `SELECT scope, owner_user_id, team_id, permissions, revoked_at,
-		CASE WHEN expires_at IS NULL OR expires_at > ` + expr + ` THEN 1 ELSE 0 END
-		FROM api_keys WHERE id = ?`
+	// 以数据库事实校验凭据有效性：未吊销、未过期、owner 活跃且未软删除；
+	// 团队密钥还要求团队存在未软删除且 owner 仍为团队成员（安全基线 §4）。
+	query := `SELECT k.scope, k.owner_user_id, k.team_id, k.permissions, k.revoked_at,
+		COALESCE(k.revoked_reason, ''),
+		CASE WHEN k.expires_at IS NULL OR k.expires_at > ` + expr + ` THEN 1 ELSE 0 END,
+		CASE WHEN u.is_active = 1 AND u.deleted_at IS NULL THEN 1 ELSE 0 END,
+		CASE WHEN t.id IS NOT NULL AND t.deleted_at IS NULL THEN 1 ELSE 0 END,
+		CASE WHEN tm.user_id IS NOT NULL THEN 1 ELSE 0 END
+		FROM api_keys k
+		JOIN users u ON u.id = k.owner_user_id
+		LEFT JOIN teams t ON t.id = k.team_id
+		LEFT JOIN team_members tm ON tm.team_id = k.team_id AND tm.user_id = k.owner_user_id
+		WHERE k.id = ?`
 	var (
-		scopeRaw string
-		ownerID  string
-		teamID   sql.NullString
-		permsRaw string
-		revoked  sql.NullInt64
-		active   int64
+		scopeRaw      string
+		ownerID       string
+		teamID        sql.NullString
+		permsRaw      string
+		revoked       sql.NullInt64
+		revokedReason string
+		active        int64
+		ownerActive   int64
+		teamActive    int64
+		teamMember    int64
 	)
-	err := p.db.QueryRow(ctx, query, keyID).Scan(&scopeRaw, &ownerID, &teamID, &permsRaw, &revoked, &active)
+	err := p.db.QueryRow(ctx, query, keyID).Scan(
+		&scopeRaw, &ownerID, &teamID, &permsRaw, &revoked, &revokedReason,
+		&active, &ownerActive, &teamActive, &teamMember,
+	)
 	if err != nil {
 		if errors.Is(err, store.ErrNoRows) {
 			return APIKeyFacts{}, ErrAPIKeyInvalid
 		}
 		return APIKeyFacts{}, err
 	}
-	if revoked.Valid || active != 1 {
+	if revoked.Valid || revokedReason != "" || active != 1 || ownerActive != 1 {
 		return APIKeyFacts{}, ErrAPIKeyInvalid
 	}
 	scope := authz.APIKeyScope(scopeRaw)
@@ -72,7 +95,7 @@ func (p storeAPIKeyProvider) ResolveAPIKey(ctx context.Context, keyID string) (A
 			return APIKeyFacts{}, ErrAPIKeyInvalid
 		}
 	case authz.APIKeyScopeTeam:
-		if !teamID.Valid || teamID.String == "" {
+		if !teamID.Valid || teamID.String == "" || teamActive != 1 || teamMember != 1 {
 			return APIKeyFacts{}, ErrAPIKeyInvalid
 		}
 	default:

@@ -487,7 +487,7 @@ func TestAccessSurfaceAuthScopeValidationAndFiltering(t *testing.T) {
 	if data.Scope != "environment" || data.EnvID == nil || *data.EnvID != testUUIDv7 || data.TeamID != nil {
 		t.Fatalf("env scope data = %+v", data)
 	}
-	if got, want := strings.Join(data.Allowed, ","), "api.auth.csrf,api.auth.login,api.auth.logout,api.auth.logout_all,api.auth.me,api.auth.register,api.auth.verify_mfa,api.profile.avatar.delete,api.profile.avatar.upload,api.profile.password.change,api.profile.update,api.settings.public.get,api.totp.disable,api.totp.enable,api.totp.setup,api.totp.verify,api.version.get,fragment.environment.panel,page.environment.helm,page.home,page.session.only"; got != want {
+	if got, want := strings.Join(data.Allowed, ","), "api.apikeys.create,api.apikeys.list,api.apikeys.revoke,api.auth.csrf,api.auth.login,api.auth.logout,api.auth.logout_all,api.auth.me,api.auth.register,api.auth.verify_mfa,api.profile.avatar.delete,api.profile.avatar.upload,api.profile.password.change,api.profile.update,api.settings.public.get,api.totp.disable,api.totp.enable,api.totp.setup,api.totp.verify,api.version.get,fragment.environment.panel,page.environment.helm,page.home,page.session.only"; got != want {
 		t.Fatalf("env scope allowed = %v, want %s", data.Allowed, want)
 	}
 	otherID := "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a11"
