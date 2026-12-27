@@ -472,7 +472,7 @@
   - `permissions`：该作用域有效权限表达式按字典序去重（可含 `*`）。
   - `allowed`：按路由 `id` 排序的可访问路由 `id` 列表；仅来自注册表 `surface ∈ {page, fragment, api, sse, ws}`，排除 `machine`/`internal`/`probe` 与静态资源；模块门控关闭/不可读（fail-closed）的条目省略；非空 `permission` 必须被 `permissions` 精确包含（或 `permissions` 含 `*`）；`auth` 必须与生效认证方式相容（API Key 主体不返回仅限会话的页面/片段路由）；`scope` 过滤：平台作用域排除 `team`，团队作用域排除 `platform`，环境作用域仅包含 `environment`/`object`/`self`/`none`。无消费方的条目不登记。
   - `menu`：上述过滤后 `surface=page` 且 `method=GET` 的页面项，按 `id` 排序，字段为 `id`/`method`/`path`/`module`/`permission`/`scope`（空字符串保留字段）。
-- **权限/依赖边界**：访问面过滤逻辑提取为可复用 service `internal/accesssurface.Service.Resolve`（Web 与 API 共用，不困在 HTTP handler）；service 读取同一注册表 + 当前 `AuthzContext` + 模块门控；授权引擎/模块门控默认未注入时 fail-closed（选择团队/环境返回 403、平台默认返回 422 `team_id required`），实际判定由 #57/#58 注入；拒绝按路由 `audit=["denial"]` 记录内部审计。
+- **权限/依赖边界**：访问面过滤逻辑提取为可复用 service `internal/accesssurface.Service.Resolve`（Web 与 API 共用，不困在 HTTP handler）；service 读取同一注册表 + 当前 `AuthzContext` + 模块门控；授权引擎/模块门控默认未注入时 fail-closed（选择团队/环境返回 403、平台默认返回 422 `team_id required`），实际判定由 #57/#58 注入；拒绝按路由 `audit=["denial"]` 记录内部审计。#58 已落地 `internal/authzengine` 实现 `httpx.Authorizer.AccessSurface`：按当前数据库事实校验平台/团队/环境作用域，不可访问或不存在统一返回 `ScopeAllowed=false`（403，不泄露存在性），有效权限按字典序去重排序、含 `*` 时仅返回 `["*"]`，环境作用域按通道范围级别过滤可用动作；未新增或变更 API 路由/元数据，`docs/openapi/openapi-v1.json` 无需变更。
 
 ## 9. 测试落点与下游承接
 

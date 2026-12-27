@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/events"
@@ -97,10 +98,16 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		closeAvatar()
 		return nil, err
 	}
+	authzSvc, err := authzengine.NewEngine(st)
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
 	srvOpts := append([]server.Option{
 		server.WithDB(st),
 		server.WithIdentity(identitySvc),
 		server.WithSettingsService(settingsSvc),
+		server.WithAuthorizer(authzSvc),
 	}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
 	if err != nil {

@@ -103,6 +103,11 @@ func TestAppWithStoreWiresIdentityAuthRoutes(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"email":"admin@example.com"`) {
 		t.Fatalf("me = %d body=%s", resp.StatusCode, body)
 	}
+	// app.NewWithStore 默认注入真实授权引擎：首用户 platform_admin 可获取平台作用域访问面。
+	resp, body = do(http.MethodGet, "/api/v1/access-surface", "", []*http.Cookie{{Name: identity.SessionCookieName, Value: sessionToken}}, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"scope":"platform"`) || !strings.Contains(body, `"permissions":["*"]`) {
+		t.Fatalf("access-surface = %d body=%s", resp.StatusCode, body)
+	}
 	resp, body = do(http.MethodPost, "/api/v1/auth/logout", "", []*http.Cookie{
 		{Name: identity.SessionCookieName, Value: sessionToken},
 		{Name: identity.CSRFCookieName, Value: csrfToken},

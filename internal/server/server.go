@@ -48,6 +48,7 @@ type serverOptions struct {
 	now          func() time.Time
 	baseline     *metrics.Baseline
 	gates        httpx.GateServices
+	authorizer   httpx.Authorizer
 	identity     *identity.Service
 	settings     *settings.Service
 	auditSvc     api.AuditService
@@ -95,6 +96,16 @@ func WithRateLimiter(limiter httpx.RateLimiter) Option {
 	return func(o *serverOptions) {
 		o.rateLimiter = limiter
 		o.rateLimSet = true
+	}
+}
+
+// WithAuthorizer 注入路由授权引擎（#58 逐请求判定引擎）；未显式通过
+// WithGateServices.Authorizer 注入时使用。授权器未注入按 fail-closed 403。
+func WithAuthorizer(a httpx.Authorizer) Option {
+	return func(o *serverOptions) {
+		if a != nil {
+			o.authorizer = a
+		}
 	}
 }
 
@@ -262,6 +273,10 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	if isNilRateLimiter(gateServices.RateLimiter) {
 		return nil, errors.New("server: rate limiter must not be nil")
 	}
+	if gateServices.Authorizer == nil && so.authorizer != nil {
+		gateServices.Authorizer = so.authorizer
+	}
+
 	if gateServices.Authenticator == nil && so.identity != nil {
 		gateServices.Authenticator = so.identity
 	}

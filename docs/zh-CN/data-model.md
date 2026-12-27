@@ -177,8 +177,8 @@
 | TOTP / 预认证 | 一次性预认证、管理员重置 | 改版 | 新增 `user_totp`（加密秘密）与 `auth_challenges`（一次性哈希、尝试次数、消费时间）；规则见 ADR 0016，旧格式无迁移。 |
 | 团队、成员与角色 | 团队多租户、6 个内置角色模板、RBAC 防提权、最后管理员保护 | 改版 | 团队/成员/角色正规化为 `teams`、`team_members`、`roles`、`role_permissions`、`user_roles`；权限目录与 6 个模板由 #32 形成草案（待评审）、#57 在 `internal/authz` 实现静态校验（ADR 0017），角色表达式逐行存储；旧角色数据迁移放弃。 |
 | 权限表达式 | `resource:action` 表达式与 `*` 仅平台管理员 | 保留 | `role_permissions.permission` 与 `api_keys.permissions` JSON；语法、目录与模板由 #32 形成草案（待评审，安全基线/ADR 0017）、#57 在 `internal/authz` 实现校验；环境范围级别与目录动作命名空间隔离。 |
-| 环境授权与例外 | 环境授权边、标签批量授权、限时例外、团队通道分别求值 | 保留 | `environment_grants`、`environment_tags`（仅批量操作选择器，不参与运行时）、`environment_grant_exceptions`（含到期与理由）；运行时范围只来自授权边与有效例外，级别 read<use<manage 与目录动作命名空间隔离，数据库不存权限缓存（ADR 0017）。 |
-| 对象归属与共享 | 对象归属唯一事实源、共享仅引用权、标签不可伪造、对账三类漂移 | 保留 | `object_ownership` 以 `(env_id, object_kind, object_id)` 唯一归属；`object_shares` 仅 `permission=reference`；服务端剥离标签；对账任务由 #66/#92 实现。 |
+| 环境授权与例外 | 环境授权边、标签批量授权、限时例外、团队通道分别求值 | 保留 | `environment_grants`、`environment_tags`（仅批量操作选择器，不参与运行时）、`environment_grant_exceptions`（含到期与理由）；运行时范围只来自授权边与有效例外，级别 read<use<manage 与目录动作命名空间隔离，数据库不存权限缓存（ADR 0017）。schema 当前无 `authz_epoch` 列；#58 判定引擎不跨请求缓存，每次请求重新构建 `AuthzContext`，仅在请求内 memoize 事实，未来有界缓存只能把 epoch 作为失效提示。 |
+| 对象归属与共享 | 对象归属唯一事实源、共享仅引用权、标签不可伪造、对账三类漂移 | 保留 | `object_ownership` 以 `(env_id, object_kind, object_id)` 唯一归属；`object_shares` 仅 `permission=reference`；服务端剥离标签；对账任务由 #66/#92 实现；#58 判定引擎按归属/共享（仅引用）求值对象层并支持批量预检。 |
 | 审计日志 | 变更/拒绝/认证事件入库、敏感值打码、查询与导出 | 改版 | `audit_logs` 增加 `chain_id`/`chain_seq`/`prev_hash`/`row_hash`/`severity`/`outcome`/`actor_type`；旧库迁移与旧混合版本 seq 冲突处理不继承（矩阵第 4 节），新实现与业务同事务写入。 |
 | 审计防篡改 | 本地哈希链 + HMAC-SHA256 锚点、保留裁剪标记、密钥轮换与已知尾部/HMAC 边界 | 改版 | 新增 `audit_chains`、`audit_anchors(kind=anchor/prune)`、`audit_retention_rules`；每副本独立链，历史 `key_id` 可验签但密钥不落库；旧锚点回填不继承（ADR 0013）。 |
 | 审计转发与导出 | Syslog/Webhook 至少一次、死信可重放、导出断点续传与签名清单 | 改版 | 新增 `audit_exports` 与独立 `audit_forwarder_deliveries`（`dedupe_key`、重试、租约、死信）；Syslog TLS 与 VERP 类增强延期，旧投递表迁移放弃。 |
