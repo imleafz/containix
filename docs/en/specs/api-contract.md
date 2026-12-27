@@ -439,6 +439,7 @@ The request chain is fixed (matching security baseline 5.1):
 | `GET /metrics` | `probe.metrics.get` / `getMetrics` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 | `GET /debug/pprof/` (sole fixed-prefix RouteMeta covering the pprof subtree) | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 | `GET /audit-logs` | `page.audit_logs` / — | `page` | `session` | — | `audit:read` | `platform` | `none` | `none` | `["denial"]` | `exempt` | `none` / `none` |
+| `GET /admin/users` | `page.admin.users.list` / — | `page` | `session` | — | `user:list` | `platform` | `none` | `none` | `["denial"]` | `exempt` | `none` / `none` |
 
 > The `csrf` column registers `required` for write routes allowing both session and API Key: middleware validates CSRF/Origin only when the effective authentication is a Cookie session/public form; Bearer API Key requests do not use CSRF (security baseline 2.3/5.1).
 

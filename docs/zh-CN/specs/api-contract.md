@@ -439,6 +439,7 @@
 | `GET /metrics` | `probe.metrics.get` / `getMetrics` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 | `GET /debug/pprof/`（唯一固定前缀 RouteMeta，覆盖 pprof 子树） | `probe.pprof.index.get` / `getPprofIndex` | `probe` | `ops_token` | — | — | `none` | `none` | `none` | `["none"]` | `exempt` | `none` / `none` |
 | `GET /audit-logs` | `page.audit_logs` / — | `page` | `session` | — | `audit:read` | `platform` | `none` | `none` | `["denial"]` | `exempt` | `none` / `none` |
+| `GET /admin/users` | `page.admin.users.list` / — | `page` | `session` | — | `user:list` | `platform` | `none` | `none` | `["denial"]` | `exempt` | `none` / `none` |
 
 > 表中 `csrf` 对同时允许会话与 API Key 的写路由统一登记 `required`：中间件只对实际生效认证为 Cookie 会话/公开表单的请求校验 CSRF/Origin，Bearer API Key 不做 CSRF（安全基线 2.3/5.1）。
 

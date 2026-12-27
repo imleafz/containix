@@ -169,6 +169,8 @@
 - 表单组件 Props 必须包含字段 `Name`（与表单字段路径一致）、`Label`、可选 `Help`/`Error`、`Required`/`Invalid`、已生成的 `ID`（以表单 id 为前缀）；`Textarea`/`Select` 同理；错误消息来自本地化 ViewModel，模板负责关联 `aria-describedby`/`aria-invalid`（见 §9）。
 - Props 由 handler 侧的 ViewModel 构造（可放 `internal/web/viewmodel` 或页面包内的纯函数）；禁止模板内做授权决策/条件决定按钮是否可见（菜单/动作显隐由访问面结果驱动，见 §4.5）。
 
+**#56 管理后台用户页面实现说明**：`internal/web/admin_users.go` 与 `internal/ui/page/admin_users.templ`/`admin_users_viewmodel.go` 落地 `/admin/users`、`/admin/users/{id}` 及 9 条动作 POST 路由（不进入公开 OpenAPI，全部登记完整 `RouteMeta` 并进入 `/api/v1/access-surface`）；`Deps.AllowedRoutes` 由 `uiDeps.allowedRoutes`（`/api/v1/access-surface` 同源过滤）注入，驱动侧栏入口与创建/编辑/启停/重置密码/角色/TOTP 解绑/删除按钮显隐，只读视图禁用全部可编辑控件且不输出隐藏 `_csrf`/`_etag`，直写仍由网关按 `user:*` 权限 403。页面与 JSON API 共用 `identity.Service` 与 `authzadmin.Service`：列表复用 `ParseUserListQuery`/`ListUsers`，创建/编辑/启停/重置/角色/删除复用相同 service 与审计，TOTP 解绑复用 `AdminUnbindTOTP`，角色选项来自 `authzadmin.ListRoles`（与 `GET /api/v1/roles` 同源）；编辑表单以隐藏 `_etag` 传入 `UpdateUser.IfMatch`，412/428 展示冲突提示与显式刷新链接而不静默覆盖；确认对话框使用原生 `<dialog>` + `data-dialog-open`/`data-dialog-close` 小助手，危险动作成功用 2xx `HX-Redirect`/303 PRG 整页重载关闭对话框，详情局部写操作通过 `<hx-partial>` 更新 `#admin-users-detail` 并仅在 2xx 发送 `HX-Trigger` Toast；自停用/自删除/自重置密码/自解绑 TOTP 按 API 语义清 Cookie 并跳转登录。
+
 ### 4.3 页面、片段与错误块组织
 
 - 页面模板负责完整 `<html>` 文档壳与主内容；片段模板与页面模板共享 feature/primitive，但片段只输出目标区域并保留稳定根 id。同一页面同时提供完整页面与片段时，由 handler 按 `HX-Request-Type` 选择渲染分支；分支复用同一 ViewModel 构造与 service 结果，禁止片段另行拼装数据源。

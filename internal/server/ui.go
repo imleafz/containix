@@ -147,7 +147,7 @@ func (d uiDeps) navSectionsFor(r *http.Request, locale, currentPath string) []la
 			Items: items,
 		})
 	}
-	accessItems := make([]layout.NavItem, 0, 2)
+	accessItems := make([]layout.NavItem, 0, 3)
 	if allowed[RouteIDTeamsList] {
 		accessItems = append(accessItems, layout.NavItem{
 			ID: RouteIDTeamsList, Label: i18n.TFor(locale, "nav.teams"), Href: page.TeamsPath,
@@ -158,6 +158,12 @@ func (d uiDeps) navSectionsFor(r *http.Request, locale, currentPath string) []la
 		accessItems = append(accessItems, layout.NavItem{
 			ID: RouteIDRolesList, Label: i18n.TFor(locale, "nav.roles"), Href: page.RolesPath,
 			Active: path == page.RolesPath,
+		})
+	}
+	if allowed[web.RouteIDAdminUsersList] {
+		accessItems = append(accessItems, layout.NavItem{
+			ID: web.RouteIDAdminUsersList, Label: i18n.TFor(locale, "nav.admin_users"), Href: page.AdminUsersListPath,
+			Active: path == page.AdminUsersListPath || strings.HasPrefix(path, page.AdminUsersListPath+"/"),
 		})
 	}
 	if len(accessItems) > 0 {

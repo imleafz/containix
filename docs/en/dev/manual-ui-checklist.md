@@ -10,6 +10,8 @@ Use OpenChamber Web for optional or edge screens. Keep screenshots in `.tmp/scre
 
 - #55 authentication and profile pages checked via OpenChamber Web (Chrome 156) on `/register` (first-admin bootstrap), `/login` (post-registration notice, SSO placeholder), `/profile` (profile nav entry, profile/avatar/password/security/API Keys placeholder, logout) and `/totp` (`FEATURE_DISABLED` explanation), with correct copy, labels and error hints; key A/B flows are additionally covered by `e2e/auth_pages_test.go` in real Chrome with zero CSP violations and zero console errors (screenshot `.tmp/screenshots/auth-pages.png`).
 
+- #56 admin user list and detail pages checked with real Chrome via chromedp on `/admin/users` and `/admin/users/{id}`: list filtering/pagination/empty state, create dialog with 422/409, detail ETag 412 conflict notice and refresh, edit/enable-disable/password reset/role assignment with last-platform-admin 409/TOTP unbind/delete confirmation, read-only visibility and direct-write 403; no console errors and zero strict-CSP violations, screenshot `.tmp/screenshots/admin-users-flow.png` (not committed); OpenChamber Web manual review remains with #152.
+
 - Login, logout, session expiry and CSRF-protected forms
 - Navigation, locale switch, theme and white-label branding
 - List tables: filters, pagination, column state, empty and error states (including unknown vs known 0)

@@ -349,6 +349,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		CSRFResolver: csrfResolver,
 		Identity:     so.identity,
 		Settings:     so.settings,
+		AuthzAdmin:   so.authzAdmin,
 		Logger:       log,
 	}
 	uiDeps := uiDeps{
@@ -366,8 +367,10 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		Services:     gateServices,
 	})
 	uiDeps.registry = reg
-	// #55 页面与外部首页/审计页共用同一访问面驱动导航构建器。
+	// #55 页面与外部首页/审计页共用同一访问面驱动导航构建器；#56 管理用户页复用同一
+	// 访问面结果决定操作按钮显隐（fail-closed，直写仍由网关逐请求拒绝）。
 	uiDeps.webDeps.NavSections = uiDeps.navSectionsFor
+	uiDeps.webDeps.AllowedRoutes = uiDeps.allowedRoutes
 	for _, ep := range opsbaseline.OpsEndpoints {
 		meta := probeRouteMeta(ep)
 		var regErr error
