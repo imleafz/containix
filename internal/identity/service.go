@@ -35,6 +35,7 @@ type serviceConfig struct {
 	kdfConcurrency int
 	avatar         AvatarStore
 	totp           TOTPVerifier
+	builtinTOTP    bool
 }
 
 // Option 配置 Service。
@@ -111,6 +112,14 @@ func WithTOTPVerifier(v TOTPVerifier) Option {
 		if v != nil {
 			c.totp = v
 		}
+	}
+}
+
+// WithBuiltinTOTPVerifier 将 Service 自身的 TOTP 校验实现注入为 TOTPVerifier
+// （生产组合根与启用 TOTP 的测试使用；未注入其他自定义 verifier 时生效）。
+func WithBuiltinTOTPVerifier() Option {
+	return func(c *serviceConfig) {
+		c.builtinTOTP = true
 	}
 }
 
@@ -194,6 +203,9 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		return nil, errors.New("identity: empty dummy password hash")
 	}
 	s.dummy = dummy
+	if s.totp == nil && cfg.builtinTOTP {
+		s.totp = s
+	}
 	return s, nil
 }
 

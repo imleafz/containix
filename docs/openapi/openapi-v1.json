@@ -1573,6 +1573,120 @@
         "x-containix-max-body-bytes": 65536
       }
     },
+    "/api/v1/auth/verify-mfa": {
+      "post": {
+        "operationId": "verifyMFA",
+        "summary": "完成登录 MFA 预认证",
+        "description": "公开预认证表单（CSRF/Origin，认证档限流）：校验 mfa_login 预认证挑战（Cookie/字段，5 分钟、最多 5 次）与 TOTP；TOTP 错误不消耗挑战并原子递增 attempts（条件更新），5 次后失效；仅正确时条件消费挑战、更新 last_used_at，创建全新会话（single_session 先吊销旧会话）、轮换会话/CSRF Cookie 并清除预认证 Cookie；挑战不可跨会话复用，改密/重置前签发的挑战失效；security.otp_enabled=false 返回 403 FEATURE_DISABLED。",
+        "tags": [
+          "auth"
+        ],
+        "requestBody": {
+          "description": "MFA 校验请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthVerifyMFARequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuthVerifyMFAData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [],
+        "x-containix-route-id": "api.auth.verify_mfa",
+        "x-containix-operation-id": "verifyMFA",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "auth"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
     "/api/v1/profile": {
       "patch": {
         "operationId": "updateProfile",
@@ -2393,6 +2507,568 @@
         "x-containix-max-body-bytes": 1048576
       }
     },
+    "/api/v1/totp/disable": {
+      "post": {
+        "operationId": "disableTOTP",
+        "summary": "禁用 TOTP 并轮换会话",
+        "description": "已认证会话（CSRF，认证档限流）校验当前口令 + 有效 TOTP（重放保护）：删除 user_totp 行、递增 session_generation、吊销全部旧会话（totp_changed）并签发全新会话与 CSRF Cookie；写审计 auth.totp.disabled。security.otp_enabled=false 403 FEATURE_DISABLED；字段非法 422；口令或验证码错误 401。",
+        "tags": [
+          "totp"
+        ],
+        "requestBody": {
+          "description": "TOTP 禁用请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TOTPDisableRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/TOTPStatusData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.totp.disable",
+        "x-containix-operation-id": "disableTOTP",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
+    "/api/v1/totp/enable": {
+      "post": {
+        "operationId": "enableTOTP",
+        "summary": "启用 TOTP 并轮换会话",
+        "description": "已认证会话（CSRF，认证档限流）提交有效 6 位 TOTP 验证码：置 enabled=1、confirmed_at=now、写入 last_used_at 拒绝重放；递增 session_generation、吊销全部旧会话（totp_changed）并签发全新会话与 CSRF Cookie；写审计 auth.totp.enabled。security.otp_enabled=false 403 FEATURE_DISABLED；已启用 409 TOTP_ALREADY_ENABLED；验证码错误/重放 401。",
+        "tags": [
+          "totp"
+        ],
+        "requestBody": {
+          "description": "TOTP 启用请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TOTPCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/TOTPStatusData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.totp.enable",
+        "x-containix-operation-id": "enableTOTP",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
+    "/api/v1/totp/setup": {
+      "post": {
+        "operationId": "setupTOTP",
+        "summary": "生成待确认 TOTP secret 与二维码",
+        "description": "已认证会话（CSRF）生成 20 字节随机 secret，经 #41 v1 信封加密存于 user_totp.secret_encrypted（上下文 containix:v1:user_totp.secret_encrypted:<user_id>）并返回 secret/otpauth_uri/qr_code 一次（Cache-Control: no-store）。security.otp_enabled=false 返回 403 FEATURE_DISABLED；已启用 TOTP 时重复 setup 返回 409 TOTP_ALREADY_ENABLED；未启用存在待确认 secret 时覆盖并清空 confirmed_at。",
+        "tags": [
+          "totp"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/TOTPSetupData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.totp.setup",
+        "x-containix-operation-id": "setupTOTP",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/totp/verify": {
+      "post": {
+        "operationId": "verifyTOTP",
+        "summary": "校验 TOTP 验证码（注册确认）",
+        "description": "已认证会话（CSRF，认证档限流）校验 6 位 TOTP 验证码并返回 valid/enabled/confirmed_at 状态；仅校验不消费验证码/不改库；格式非法 422，验证码错误 401，security.otp_enabled=false 返回 403 FEATURE_DISABLED。",
+        "tags": [
+          "totp"
+        ],
+        "requestBody": {
+          "description": "TOTP 校验请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TOTPCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/TOTPVerifyData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.totp.verify",
+        "x-containix-operation-id": "verifyTOTP",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "auth",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
+    "/api/v1/users/{id}/totp": {
+      "delete": {
+        "operationId": "deleteUserTOTP",
+        "summary": "管理员解绑用户 TOTP",
+        "description": "需平台 user:update（会话 + CSRF）；不受 security.otp_enabled 限制，可清理已启用或待确认 TOTP 行并写强制审计 auth.totp.admin_reset；删除 user_totp、递增 session_generation、吊销全部会话（totp_admin_reset），不签发新会话；目标不存在/已删除 404，无 TOTP 行时幂等 204。",
+        "tags": [
+          "totp"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.users.totp.delete",
+        "x-containix-operation-id": "deleteUserTOTP",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "user:update",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
     "/api/v1/version": {
       "get": {
         "operationId": "getVersion",
@@ -3032,6 +3708,41 @@
           "last_login_at",
           "password_changed_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "AuthVerifyMFAData": {
+        "additionalProperties": true,
+        "description": "verify-mfa 成功 data：返回新会话对应的用户安全公开对象；会话与 CSRF Cookie 已轮换，预认证 Cookie 已清除。",
+        "properties": {
+          "user": {
+            "$ref": "#/components/schemas/AuthUser"
+          }
+        },
+        "required": [
+          "user"
+        ],
+        "type": "object"
+      },
+      "AuthVerifyMFARequest": {
+        "additionalProperties": false,
+        "description": "POST /api/v1/auth/verify-mfa 请求体；challenge_token 可选（缺省读取 __Host-containix_preauth Cookie），严格 JSON，未知字段 422。",
+        "properties": {
+          "challenge_token": {
+            "description": "mfa_login 预认证挑战令牌（cnxc_ + 32 字节 base64url，48 字符）；与 Cookie 同时存在时必须一致。",
+            "maxLength": 48,
+            "minLength": 48,
+            "pattern": "^cnxc_[A-Za-z0-9_-]{43}$",
+            "type": "string"
+          },
+          "totp_code": {
+            "description": "6 位数字 TOTP 验证码；错误不消耗挑战且原子递增 attempts，5 次后挑战失效。",
+            "pattern": "^[0-9]{6}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "totp_code"
         ],
         "type": "object"
       },
@@ -3828,6 +4539,120 @@
           "code",
           "request_id",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "TOTPCodeRequest": {
+        "additionalProperties": false,
+        "description": "TOTP 验证/启用请求体；严格 JSON，未知字段 422。",
+        "properties": {
+          "totp_code": {
+            "description": "6 位数字 TOTP 验证码（HMAC-SHA1/30s/±1 步）。",
+            "pattern": "^[0-9]{6}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "totp_code"
+        ],
+        "type": "object"
+      },
+      "TOTPDisableRequest": {
+        "additionalProperties": false,
+        "description": "禁用 TOTP 请求体；需当前口令 + 有效 TOTP，严格 JSON，未知字段 422。",
+        "properties": {
+          "current_password": {
+            "description": "当前口令（Argon2id 验证；失败统一 401）。",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "totp_code": {
+            "description": "6 位数字 TOTP 验证码。",
+            "pattern": "^[0-9]{6}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "current_password",
+          "totp_code"
+        ],
+        "type": "object"
+      },
+      "TOTPSetupData": {
+        "additionalProperties": true,
+        "description": "TOTP setup 成功 data：secret/otpauth_uri/qr_code 仅在本次响应返回一次，响应带 Cache-Control: no-store，绝不写日志/审计。",
+        "properties": {
+          "otpauth_uri": {
+            "description": "otpauth://totp/Containix:<email>?secret=...&issuer=Containix&algorithm=SHA1&digits=6&period=30。",
+            "pattern": "^otpauth://totp/",
+            "type": "string"
+          },
+          "qr_code": {
+            "description": "二维码 PNG 的 data URI（data:image/png;base64,...）。",
+            "pattern": "^data:image/png;base64,",
+            "type": "string"
+          },
+          "secret": {
+            "description": "20 字节随机 secret 的无填充 base32 展示（32 字符）。",
+            "maxLength": 32,
+            "minLength": 32,
+            "pattern": "^[A-Z2-7]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "otpauth_uri",
+          "qr_code",
+          "secret"
+        ],
+        "type": "object"
+      },
+      "TOTPStatusData": {
+        "additionalProperties": true,
+        "description": "TOTP 启用/禁用成功 data：enabled 与 confirmed_at（未启用为 null）；会话与 CSRF Cookie 已轮换。",
+        "properties": {
+          "confirmed_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirmed_at",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "TOTPVerifyData": {
+        "additionalProperties": true,
+        "description": "TOTP verify 成功 data：验证码校验结果与当前启用状态（不消费验证码/不改库）。",
+        "properties": {
+          "confirmed_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirmed_at",
+          "enabled",
+          "valid"
         ],
         "type": "object"
       },
