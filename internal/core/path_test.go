@@ -129,16 +129,33 @@ func TestValidateReturnTo(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"//evil.example/path",
+		"///evil.example",
 		`/\\evil.example`,
 		`/a\b`,
 		"https://evil.example",
+		"http://evil.example/path",
+		"javascript:alert(1)",
+		"data:text/html,evil",
+		" /environments",
 		"/a\r\nSet-Cookie: x",
+		"/a\nb",
+		"/a\tb",
+		"/a\x1fb",
+		"/a\x7fb",
 		"/a\x00b",
 		"/%2F%2Fevil.example",
-		"/a%5Cb",
+		"/%5Cevil",
+		"/a%0d%0aSet-Cookie:x",
+		"/a%00b",
+		"/a%09b",
+		"/a%252Fb",
+		"",
 	} {
 		if _, err := ValidateReturnTo(bad); !errors.Is(err, ErrUnsafePath) {
 			t.Errorf("ValidateReturnTo(%q) = %v", bad, err)
+		}
+		if got := LoginRedirectPath(bad); got != "/login?return_to=%2F" {
+			t.Errorf("LoginRedirectPath(%q) = %q, want fallback /", bad, got)
 		}
 	}
 	if got := LoginRedirectPath("//evil.example"); got != "/login?return_to=%2F" {

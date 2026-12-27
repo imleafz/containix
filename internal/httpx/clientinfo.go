@@ -61,6 +61,49 @@ func EffectiveScheme(r *http.Request) string {
 	return "http"
 }
 
+// EffectiveHost 返回可信代理解析后的有效 Host（无 ClientInfo 时回退直连 Host）。
+func EffectiveHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if info, ok := ClientInfoFromContext(r.Context()); ok && info.Host != "" {
+		return info.Host
+	}
+	return r.Host
+}
+
+// IsSecureRequest 报告请求是否处于安全传输语义（内置 TLS 或受信代理 proto=https），
+// 或属于本地开发回环地址（http://localhost / 127.0.0.1 / [::1]，与浏览器 Secure Cookie 例外一致）。
+func IsSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if EffectiveScheme(r) == "https" {
+		return true
+	}
+	return isLoopbackHost(EffectiveHost(r))
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	h := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		h = parsedHost
+	} else {
+		h = strings.Trim(host, "[]")
+	}
+	if i := strings.LastIndexByte(h, '%'); i >= 0 {
+		h = h[:i]
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // ClientInfoMiddleware 解析直连 peer、可信代理转发头，并把结果注入上下文。
 // 直连 peer 不在 TRUSTED_PROXIES 时完全忽略 Forwarded/X-Forwarded-*。
 func ClientInfoMiddleware(opts Options) Middleware {

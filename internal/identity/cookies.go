@@ -1,16 +1,11 @@
 package identity
 
 import (
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
-	"strings"
 	"time"
-
-	"github.com/imleafz/containix/internal/httpx"
 )
 
 // HashToken 计算高熵令牌的 SHA-256 小写十六进制摘要（64 字符），
@@ -119,75 +114,3 @@ func ClearAuthCookies(w http.ResponseWriter) {
 
 // ClearSiteDataValue 是登出/会话吊销响应的 Clear-Site-Data 固定值。
 const ClearSiteDataValue = `"cache", "cookies", "storage"`
-
-// CSRFValidator 实现 httpx.CSRFValidator，负责 /api/v1/auth/* 的 CSRF token 校验：
-//   - 已认证会话：Cookie 与提交值都必须等于由当前会话明文令牌派生的 HMAC token；
-//   - 预认证公开表单：随机 32 字节 base64url double-submit，Cookie 与提交值常量时间相等。
-//
-// Validate 实现 httpx.CSRFValidator，负责 /api/v1/auth/* 与 /api/v1/profile/*
-// 路由的 CSRF token 校验：
-//   - 已认证会话：Cookie 与提交值都必须等于由当前会话明文令牌派生的 HMAC token；
-//   - 预认证公开表单：随机 32 字节 base64url double-submit，Cookie 与提交值常量时间相等。
-//
-// #50 落地完整会话/页面 CSRF 中间件后由组合根组合或替换；其它路由返回 false（fail-closed）。
-type CSRFValidator struct{}
-
-// Validate 实现 httpx.CSRFValidator。
-func (CSRFValidator) Validate(ctx context.Context, r *http.Request, principal httpx.Principal) bool {
-	if r == nil {
-		return false
-	}
-	meta, ok := httpx.RouteMetaFromContext(ctx)
-	if !ok || (!strings.HasPrefix(meta.ID, "api.auth.") && !strings.HasPrefix(meta.ID, "api.profile.")) {
-		return false
-	}
-	cookie, err := r.Cookie(CSRFCookieName)
-	if err != nil || cookie == nil {
-		return false
-	}
-	submitted := submittedCSRFToken(r)
-	if submitted == "" {
-		return false
-	}
-	if principal.Method == httpx.AuthMethodSession {
-		sessionCookie, err := r.Cookie(SessionCookieName)
-		if err != nil || !httpx.IsValidSessionToken(sessionCookie.Value) {
-			return false
-		}
-		expected := SessionCSRFToken(sessionCookie.Value)
-		return constantTimeTokenEqual(cookie.Value, expected) && constantTimeTokenEqual(submitted, expected)
-	}
-	if !validCSRFTokenFormat(cookie.Value) || !validCSRFTokenFormat(submitted) {
-		return false
-	}
-	return constantTimeTokenEqual(cookie.Value, submitted)
-}
-
-func submittedCSRFToken(r *http.Request) string {
-	values := r.Header.Values(CSRFHeaderName)
-	if len(values) > 0 {
-		if len(values) != 1 {
-			return ""
-		}
-		return values[0]
-	}
-	return r.PostFormValue(CSRFFieldName)
-}
-
-func validCSRFTokenFormat(token string) bool {
-	if len(token) != 43 {
-		return false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(token)
-	if err != nil || len(raw) != 32 {
-		return false
-	}
-	return base64.RawURLEncoding.EncodeToString(raw) == token
-}
-
-func constantTimeTokenEqual(got, want string) bool {
-	if got == "" || want == "" || len(got) != len(want) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
-}

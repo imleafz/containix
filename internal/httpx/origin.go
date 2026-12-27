@@ -160,10 +160,32 @@ func mustPort(port string) int {
 	return p
 }
 
+// FetchMetadataSameOrigin 按 Fetch Metadata 规范校验 Sec-Fetch-Site：
+// 缺失时返回 true（交由 Origin/CSRF 校验决定）；存在时必须恰好一个值且为
+// same-origin 或 none；same-site/cross-site/多值/其他值一律 false。
+func FetchMetadataSameOrigin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	values := r.Header.Values("Sec-Fetch-Site")
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) != 1 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(values[0])) {
+	case "same-origin", "none":
+		return true
+	default:
+		return false
+	}
+}
+
 // OriginGuardMiddleware 是供 #43/#54 接入的基础 Origin 校验接口：对非安全方法，
-// 当请求携带 Origin/Referer 且与期望源不匹配时返回 403 CSRF_FAILED；两者均缺失
-// 放行给后续 CSRF token 校验（若路由要求）。未携带任何跨源头部的同源/非浏览器
-// 客户端不受影响；不替代 CSRF token 校验。
+// 当请求携带 Origin/Referer 且与期望源不匹配，或 Sec-Fetch-Site 非 same-origin/none
+// 时返回 403 CSRF_FAILED；Origin/Referer 均缺失放行给后续 CSRF token 校验（若路由要求）。
+// 未携带任何跨源头部的同源/非浏览器客户端不受影响；不替代 CSRF token 校验。
 func OriginGuardMiddleware(opts Options) func(http.Handler) http.Handler {
 	env := newMiddlewareEnv(opts)
 	return func(next http.Handler) http.Handler {
@@ -174,7 +196,7 @@ func OriginGuardMiddleware(opts Options) func(http.Handler) http.Handler {
 				return
 			}
 			policy := OriginPolicy{PublicOrigin: env.opts.PublicOrigin}
-			if policy.Check(r) == OriginMismatch {
+			if policy.Check(r) == OriginMismatch || !FetchMetadataSameOrigin(r) {
 				if state := StateFromContext(r.Context()); state != nil {
 					state.SetOutcome("denied")
 					state.SetErrorCode(string(core.CodeCSRFailed))

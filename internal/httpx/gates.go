@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode"
 
@@ -354,6 +355,32 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		}
 	}
 
+	// 4b. SSE/WS 握手语义：仅同源 Cookie 会话（WS 机器端点例外不要求 Origin）；
+	// 在认证与 CSRF/Origin 之后、授权之前校验，失败 401/403 不进入授权/handler。
+	if meta.Surface == MetaSurfaceSSE || meta.Surface == MetaSurfaceWS {
+		var streamErr *core.Error
+		var reason string
+		if meta.Surface == MetaSurfaceSSE {
+			streamErr, reason = validateSSEHandshake(r, meta, principal)
+		} else {
+			streamErr, reason = validateWSHandshake(r, meta, principal)
+		}
+		if streamErr != nil {
+			if meta.HasAuditToken(AuditTokenDenial) {
+				if auditErr := g.audit(r, meta, principal, "denied", reason, Elevation{}, "", ""); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
+			}
+			outcome := "denied"
+			if streamErr.Code == core.CodeUnauthenticated {
+				outcome = "auth_failed"
+			}
+			g.writeGateError(w, r, streamErr, outcome)
+			return
+		}
+	}
+
 	// 5. 阶段二主体限流：认证与 CSRF 后、授权前；仅 /api/v1 的 api_default/tool 且已认证主体。
 	if principal.Authenticated() && stageTwoRateLimitApplies(meta) {
 		if appErr := g.checkPrincipalRateLimit(r, meta, principal); appErr != nil {
@@ -561,7 +588,11 @@ func hasMixedCredentials(r *http.Request) bool {
 	if hasAuthorizationHeader(r) {
 		return true
 	}
-	return len(r.Header.Values(internalTokenHeader)) > 0
+	if len(r.Header.Values(internalTokenHeader)) > 0 {
+		return true
+	}
+	// X-API-Key 不是受支持的凭据载体，但与会话 Cookie 同时出现时同样按混合凭据拒绝。
+	return len(r.Header.Values("X-API-Key")) > 0
 }
 
 func (g *gateEnv) writeUnauthenticated(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
@@ -600,11 +631,21 @@ func bearerAcceptsChallenge(meta RouteMeta) bool {
 }
 
 func (g *gateEnv) checkCSRFOrigin(r *http.Request, principal Principal) (*core.Error, string) {
+	expected := g.origin.ExpectedOrigin(r)
 	if g.origin.Check(r) == OriginMismatch {
 		return core.New(core.CodeCSRFailed), "origin_mismatch"
 	}
+	// Fetch Metadata 显式拒绝 cross-site/same-site（不因配置公开源受信而豁免）。
+	if !FetchMetadataSameOrigin(r) {
+		return core.New(core.CodeCSRFailed), "fetch_metadata_cross_origin"
+	}
 	if g.crossOrigin != nil {
-		if err := g.crossOrigin.Check(r); err != nil {
+		// 标准库 CrossOriginProtection 作为 Fetch Metadata/Origin 附加层。期望源已由
+		// OriginPolicy 严格校验（含 PublicOrigin/可信代理解析）；旧版浏览器或无 Origin
+		// 场景下其 Host 比较可能因默认端口/可信代理 Host 差异误报，因此以已校验的
+		// 期望源构造检查请求，确保附加层只拒绝 cross-site/mismatched Origin 而不误伤
+		// 受信代理后的合法同源请求。
+		if err := g.crossOrigin.Check(crossOriginCheckRequest(r, expected)); err != nil {
 			return core.New(core.CodeCSRFailed), "origin_mismatch"
 		}
 	}
@@ -615,6 +656,27 @@ func (g *gateEnv) checkCSRFOrigin(r *http.Request, principal Principal) (*core.E
 		return core.New(core.CodeCSRFailed), "csrf_invalid"
 	}
 	return nil, ""
+}
+
+// crossOriginCheckRequest 返回用于标准库 CrossOriginProtection 的请求视图：
+// 保留原始 Sec-Fetch-Site/其他头部；当期望源可解析时把 Host/Origin 对齐到
+// 已严格校验的规范化期望源（仅用于附加层，不改变上游请求与该层之外的 Origin 校验）。
+func crossOriginCheckRequest(r *http.Request, expected string) *http.Request {
+	if r == nil || expected == "" {
+		return r
+	}
+	u, err := url.Parse(expected)
+	if err != nil || u.Host == "" {
+		return r
+	}
+	clone := new(http.Request)
+	*clone = *r
+	clone.Header = r.Header.Clone()
+	clone.Host = u.Host
+	if r.Header.Values("Origin") != nil {
+		clone.Header.Set("Origin", expected)
+	}
+	return clone
 }
 
 func (g *gateEnv) checkPreAuthRateLimit(r *http.Request, meta RouteMeta) *core.Error {

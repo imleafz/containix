@@ -2,74 +2,81 @@ package csrf
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/identity"
 )
 
-func TestEnsureAndValidateScopedRoutes(t *testing.T) {
+func TestEnsureAnonymousTokenAndReuse(t *testing.T) {
 	rec := httptest.NewRecorder()
 	token := Ensure(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if len(token) != 43 || !validFormat(token) {
+	if len(token) != 43 || !identity.ValidCSRFTokenFormat(token) {
 		t.Fatalf("invalid token: %q", token)
 	}
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != CookieName || !cookies[0].Secure || cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode {
+	if len(cookies) != 1 || cookies[0].Name != CookieName || !cookies[0].Secure || cookies[0].HttpOnly ||
+		cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].Path != "/" || cookies[0].Domain != "" {
 		t.Fatalf("bad cookie attributes: %+v", cookies)
 	}
 	rec2 := httptest.NewRecorder()
 	get2 := httptest.NewRequest(http.MethodGet, "/", nil)
 	get2.AddCookie(cookies[0])
 	if got := Ensure(rec2, get2); got != token || len(rec2.Result().Cookies()) != 0 {
-		t.Fatalf("Ensure rotated token unexpectedly: %q cookies=%v", got, rec2.Result().Cookies())
+		t.Fatalf("Ensure unexpectedly rotated anonymous token: %q cookies=%v", got, rec2.Result().Cookies())
 	}
+	// 畸形 Cookie 视为缺失并重新生成。
+	rec3 := httptest.NewRecorder()
+	get3 := httptest.NewRequest(http.MethodGet, "/", nil)
+	get3.AddCookie(&http.Cookie{Name: CookieName, Value: "invalid"})
+	if got := Ensure(rec3, get3); !identity.ValidCSRFTokenFormat(got) || got == "invalid" || len(rec3.Result().Cookies()) != 1 {
+		t.Fatalf("invalid cookie not rotated: %q cookies=%v", got, rec3.Result().Cookies())
+	}
+}
 
-	meta := httpx.RouteMeta{
-		ID: "page.demo.form.post", Method: http.MethodPost, Path: "/demo/form",
-		Surface: httpx.MetaSurfacePage, Auth: httpx.MetaAuthPublic, Scope: httpx.MetaScopeNone,
-		CSRF: httpx.MetaCSRFRequired, Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenNone},
-		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
+type sessionAuthStub struct{}
+
+func (sessionAuthStub) Authenticate(_ context.Context, r *http.Request, _ httpx.RouteMeta, mode httpx.AuthMethod) (httpx.Principal, error) {
+	if mode == httpx.AuthMethodSession {
+		if c, err := r.Cookie(identity.SessionCookieName); err == nil && httpx.IsValidSessionToken(c.Value) {
+			return httpx.Principal{Method: httpx.AuthMethodSession, ActorType: "user", ActorID: "u1", PrincipalID: "s1"}, nil
+		}
 	}
-	reg := httpx.NewRegistry(httpx.RegistryOptions{
-		Services: httpx.GateServices{CSRFValidator: Validator{}, Authenticator: publicAuth{}},
-	})
-	if err := reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return httpx.Principal{}, httpx.ErrUnauthenticated
+}
+
+func TestEnsureSessionDerivedToken(t *testing.T) {
+	meta := httpx.RouteMeta{
+		ID: "page.csrf_test", Method: http.MethodGet, Path: "/csrf-test",
+		Surface: httpx.MetaSurfacePage, Auth: httpx.MetaAuthPublic, Scope: httpx.MetaScopeNone,
+		CSRF: httpx.MetaCSRFNone, Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenNone},
+		RateLimit: httpx.MetaRateLimitExempt, Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
+	}
+	var token string
+	reg := httpx.NewRegistry(httpx.RegistryOptions{Services: httpx.GateServices{Authenticator: sessionAuthStub{}}})
+	if err := reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token = Ensure(w, r)
 		w.WriteHeader(http.StatusNoContent)
 	})); err != nil {
 		t.Fatal(err)
 	}
-	post := func(token string) *httptest.ResponseRecorder {
-		form := url.Values{FieldName: {token}}.Encode()
-		req := httptest.NewRequest(http.MethodPost, "/demo/form", io.NopCloser(strings.NewReader(form)))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.AddCookie(cookies[0])
-		rec := httptest.NewRecorder()
-		reg.ServeHTTP(rec, req)
-		return rec
-	}
-	if got := post(token).Code; got != http.StatusNoContent {
-		t.Fatalf("valid CSRF = %d, want 204", got)
-	}
-	if got := post("invalid-token").Code; got != http.StatusForbidden {
-		t.Fatalf("invalid CSRF = %d, want 403", got)
-	}
-	// 缺失 cookie 与缺失表单字段均失败。
-	req := httptest.NewRequest(http.MethodPost, "/demo/form", strings.NewReader(url.Values{FieldName: {token}}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec = httptest.NewRecorder()
+	sessionToken := "cnxs_" + strings.Repeat("A", 43)
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/csrf-test", nil)
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: sessionToken})
+	rec := httptest.NewRecorder()
 	reg.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("missing cookie = %d, want 403", rec.Code)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
-}
-
-type publicAuth struct{}
-
-func (publicAuth) Authenticate(context.Context, *http.Request, httpx.RouteMeta, httpx.AuthMethod) (httpx.Principal, error) {
-	return httpx.Principal{}, nil
+	want := identity.SessionCSRFToken(sessionToken)
+	if token != want {
+		t.Fatalf("session derived token = %q, want %q", token, want)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != CookieName || cookies[0].Value != want {
+		t.Fatalf("session csrf cookie = %+v", cookies)
+	}
 }

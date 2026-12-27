@@ -38,6 +38,16 @@
 
 - **复核修复（PR #192）**：`Login` 记录已验证口令的 `(password_hash, password_changed_at, session_generation)` 快照，在签发会话或 `mfa_login` 挑战的事务内锁定用户行并严格比对；并发自助改密、管理员重置或停用导致任一变化时回滚并统一返回 401 `UNAUTHENTICATED`（写 `auth.login.failed`，不签发有效会话/挑战）。`ChangePassword` 并发条件更新失败分支先显式回滚事务再调用 `AuditSink`；共享 identity 代码中所有外部同步审计钩子均在事务结束（提交或回滚）后调用，避免 DB-backed sink 在 SQLite 单连接下重入死锁。共享 `validateDisplayName` 在落库前拒绝 NUL/C0/C1/DEL 控制字符（422 字段 `display_name`、`code=invalid_format`），SQLite 与 PostgreSQL 行为一致。`DELETE /api/v1/profile/avatar` 先判定结构合法且不匹配的 `If-Match` 返回 412（优先于无头像的 404）。`GET /files/avatars/{name}` 拒绝未知查询参数（422 `VALIDATION_ERROR` 字段 `unknown_parameter`）、对弱 `If-None-Match: W/"..."` 按 RFC 9110 弱比较返回 304（保留强 ETag 与私有缓存头）；其 401/404/422 等错误统一使用 API 错误外壳与 `CSPNonHTML`（非 HTML CSP）且不泄露路径。
 
+## 实现注记（#50，2026-12-27）
+
+- **统一 CSRF 校验器**：`internal/identity.CSRFValidator` 成为唯一默认 `httpx.CSRFValidator`（`internal/server` 组合根注入；未注入仍 fail-closed 403）；`internal/ui/csrf` 移除 #45 过渡期作用域校验器，仅保留 `Ensure` 委派 `identity.EnsureCSRFToken`（已认证会话使用会话令牌派生 HMAC，匿名/预认证复用或生成 32 字节随机 double-submit token，并写入 `__Host-containix_csrf`）。校验只读取单一 `X-CSRF-Token` 头或请求体表单字段 `_csrf`（不读查询串；多值/空白/非规范格式/畸形/重复 Cookie 一律拒绝），对 Cookie 与提交值均与服务端期望值常量时间比较；已认证会话的期望值为 `HMAC-SHA256(session_token, "containix-csrf-v1")`，预认证为随机 double-submit。路由元数据必须存在且 `csrf=required`、方法非安全。
+- **预令牌与轮换**：新增公开只读路由 `api.auth.csrf`（`GET /api/v1/auth/csrf`，`public`、`scope=self`、`csrf=none`、`rate_limit=auth`、`audit=["none"]`），返回 `AuthCSRFData{csrf_token}` 并初始化/刷新 `__Host-containix_csrf` Cookie（已认证会话返回会话派生值；不返回会话明文）；登录成功签发新会话并写入派生 CSRF Cookie、清除残留预认证 Cookie；MFA 预认证挑战分支轮换预认证 CSRF Cookie；登出/全部登出清除会话、CSRF 与预认证 Cookie 并发送 `Clear-Site-Data`；后续 TOTP 启用/禁用等会话轮换调用方须通过 `RotateSession` + `SetSessionCookies` 轮换 CSRF。
+- **Origin/Referer/Fetch Metadata**：`OriginPolicy` 使用配置的 `CONTAINIX_PUBLIC_ORIGIN` 或（仅可信代理/直连）推导的有效 scheme+Host；`Origin` 存在时严格匹配（拒绝 `null`、前后缀、多值、畸形）；缺失时回退 `Referer` 源；两者均缺失时仅在 CSRF token 校验成功后接受。`net/http.CrossOriginProtection` 作为 Fetch Metadata/Origin 附加层，`DenyHandler` 输出统一 `403 CSRF_FAILED`，不添加 `AddInsecureBypassPattern`，`AddTrustedOrigin` 仅加入配置的公开源；附加层检查请求以已严格校验的期望源对齐 Host/Origin，避免受信代理或默认端口差异误伤合法同源请求，同时仍拒绝 `Sec-Fetch-Site: cross-site/same-site`。混合凭据（会话 Cookie 与 `Authorization`、`X-Containix-Internal-Token` 或 `X-API-Key`）一律 401；API Key Bearer 生效认证跳过 CSRF；登出/全部登出无有效会话时保持幂等 204 免 CSRF。
+- **会话响应面与 return_to**：会话过期/空闲/吊销/代际不匹配/用户停用/删除统一 401 并仅在实际参与认证时清除会话与 CSRF Cookie；HTML 整页 GET 未认证 303 到 `/login?return_to=<严格校验后编码路径>`，htmx 请求返回 401 HTML 片段并带 `HX-Redirect`，片段非 htmx GET/写请求返回 401 HTML 错误页，API/SSE/WS 预连接返回 `UNAUTHENTICATED` JSON 外壳；Cookie 页面/htmx/SSE/WS 不发 `WWW-Authenticate`，Bearer API/机器与 ops 探针按契约发送。`return_to` 复用 `core.ValidateReturnTo`/`LoginRedirectPath`（单前导 `/`、拒绝 `//`、反斜杠、scheme、控制字符/CRLF、编码分隔符/控制字符，失败回退 `/`）。Cookie 属性按 §2.1 固定：`__Host-` 前缀、`Secure`、`SameSite=Lax`、`Path=/`、无 `Domain`；会话 HttpOnly 且非持久化，CSRF 非 HttpOnly，预认证 HttpOnly + `Max-Age=300`。
+- **可信代理/客户端 IP**：沿用 `internal/httpx.ResolveClientInfo` 语义（仅显式 `CONTAINIX_TRUSTED_PROXIES` 命中的直连 peer 解析 `Forwarded`/`X-Forwarded-*`；默认空仅信任 `RemoteAddr`；右到左跳过受信 CIDR；畸形/非法链回退直连并记告警与指标）。`ClientInfo` 上下文同时驱动 Origin 期望源、限流器入参与审计事件 `ClientIP`（不记录原始转发头/令牌）。
+- **SSE/WS 握手守卫**：`internal/httpx` 新增 `ValidateSSEHandshake`/`ValidateWebSocketHandshake` 与可复用中间件 `SSEHandshakeMiddleware`/`WebSocketHandshakeMiddleware`，网关在认证与 CSRF/Origin 之后、限流/授权之前自动应用于 `surface=sse/ws` 路由。SSE 仅同源 Cookie 会话：`Origin`/`Referer` 存在时严格匹配、缺失可接受，`Sec-Fetch-Site` 仅 `same-origin`/`none`，要求安全传输（HTTPS 或可信代理 `proto=https`，本地开发回环例外），不输出 CORS 头。用户 WS 必须携带单一严格匹配的 `Origin`（缺失/null/多值/跨源拒绝）且为 Cookie 会话；机器端点（`auth=machine_token`，如 `/api/v1/agent/tunnel`）不要求 `Origin` 且忽略其值，拒绝 Cookie/混合凭据，仍要求 Bearer 机器凭据与安全传输。不实现具体 exec/tunnel 端点（由 #75/#78/#92/#114 等承接）。
+- **契约与测试**：为 `GET /api/v1/auth/csrf` 注册 `AuthCSRFData` DTO 与 `OperationDescriptor` 并重新生成 `docs/openapi/openapi-v1.json`。测试覆盖统一 CSRF 校验矩阵（会话/预认证、头/表单字段、多值/畸形/查询串拒绝、handler 表单值保留）、预令牌与登录/MFA/登出轮换、Origin/Referer/Fetch Metadata 矩阵、`return_to` 恶意值回退、HTML/htmx/API 401 响应面、真实身份服务下过期/空闲/吊销/代际/停用统一 401 与清 Cookie、Cookie 属性、可信代理链/伪造与畸形 XFF 供限流/审计、SSE/WS 同源与安全传输、WS 机器端点例外、跨源/跨站拒绝与并发 race。
+
 ## 备选方案
 
 - 保留 JWT/自包含令牌：无浏览器 SPA 消费方，吊销与代际需额外黑名单且易失效，ADR 0004 已否决；本 ADR 不引入双令牌或 refresh。
@@ -54,7 +64,7 @@
 - 反向代理必须提供 HTTPS、准确客户端 IP 与转发协议头，并配置可信代理 CIDR；否则 Secure Cookie、Origin 判定与限流 IP 维度会出错（部署文档已同步说明）。
 - 每个请求至少查一次会话/API Key 与用户状态（可请求内 memoize，不跨请求缓存），带来数据库读放大；换取即时吊销与无粘性副本。
 - 登录端点使用 64 MiB Argon2id 并需限制并发；两阶段限流（预认证 IP/账号兜底 + 认证后主体档）与四类失败登录统一 dummy 校验共同缓解撞库与枚举。管理员丢失 TOTP 且无其他管理员时需运维介入，属已文档化风险。
-- 下游实现与测试：#49 已落地本地认证/会话服务、Argon2id 口令哈希与 AUTH-01 路由（verify-mfa/TOTP 仍由 #50/#51，完整会话/CSRF 中间件由 #50，限流由 #54），API Key 由 #57/#64，SSO 由 #125–#129；验收断言见安全基线第 11 节，均需纳入 `mise run verify`。
+- 下游实现与测试：#49 已落地本地认证/会话服务、Argon2id 口令哈希与 AUTH-01 路由，#50 已落地完整会话/CSRF/Origin 中间件、公开 CSRF 预令牌端点与 SSE/WS 握手校验（verify-mfa/TOTP 由 #51，限流由 #54），API Key 由 #57/#64，SSO 由 #125–#129；验收断言见安全基线第 11 节，均需纳入 `mise run verify`。
 - 未决/依赖：错误外壳、错误码与 htmx 响应约定由 [ADR 0019](./0019-api-contract-and-route-conventions.md) 与 API 契约规格定稿（草案，待评审）；#36/#38 汇总可信代理/公开源配置变量名；#35 统一 WS 帧/关闭码，#34/#45 做 htmx 浏览器验证；#41 提供信封加密。
 
 ## 来源

@@ -55,12 +55,27 @@ func TestAuthRoutesRespectOpenAPIContract(t *testing.T) {
 			t.Fatalf("%s security = %v, want public []", path, op.Security)
 		}
 	}
+	if op, ok := doc.Paths["/api/v1/auth/csrf"]["get"]; !ok || len(op.Security) != 0 {
+		t.Fatalf("/api/v1/auth/csrf missing or non-public: %+v ok=%v", op, ok)
+	}
 
-	csrf := preAuthCSRF()
+	// 公开 CSRF 预令牌端点响应符合 AuthCSRFData 契约。
+	rec := s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/auth/csrf = %d body=%s", rec.Code, rec.Body.String())
+	}
+	validateAuthContractResponse(t, doc, http.MethodGet, "/api/v1/auth/csrf", rec)
+	var csrfData struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(decodeAPIEnvelope(t, rec).Data, &csrfData); err != nil || !identity.ValidCSRFTokenFormat(csrfData.CSRFToken) {
+		t.Fatalf("auth/csrf data = %s err=%v", rec.Body.String(), err)
+	}
+	csrf := csrfData.CSRFToken
 	preCookies := []*http.Cookie{{Name: identity.CSRFCookieName, Value: csrf}}
 
 	// 400 / 403 / 415 / 422 / 409 错误外壳按契约校验。
-	rec := s.do(http.MethodPost, "/api/v1/auth/register", authRequestOptions{
+	rec = s.do(http.MethodPost, "/api/v1/auth/register", authRequestOptions{
 		body:    `{"email":"x@example.com","password":"correct horse battery staple"}`,
 		cookies: preCookies, csrfHeader: csrf,
 	})
