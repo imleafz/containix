@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
@@ -308,44 +309,174 @@ func TestDefaultObjectDenialDropPolicyDualDialect(t *testing.T) {
 		ctx := context.Background()
 		st := d.Open(t)
 		base := metrics.NewBaseline("test", "all", "1.27.5")
-		w, err := NewWriter(st, WriterOptions{ReplicaID: "replica-drop-default", Metrics: base})
+		now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+		w, err := NewWriter(st, WriterOptions{
+			ReplicaID:       "replica-drop-default",
+			Metrics:         base,
+			ObjectDenialNow: func() time.Time { return now },
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if w.denialRate != DefaultObjectDenialMaxRate || w.denialBurst != DefaultObjectDenialBurst {
 			t.Fatalf("default drop policy = %v/%v, want %d/%d", w.denialRate, w.denialBurst, DefaultObjectDenialMaxRate, DefaultObjectDenialBurst)
 		}
-		for i := 0; i < 160; i++ {
-			if _, err := w.Record(ctx, Entry{Action: string(ActionObjectDenied), Details: map[string]any{"reason": "object_denied"}}); err != nil {
+		// 冻结时钟制造超突发：突发 100 条落库，其余 60 条在同一时间窗内必须丢弃。
+		// 不再依赖 SQLite/PostgreSQL 写入耗时 <0.6s，慢 runner 上也不会因补充令牌漏丢。
+		const burst = DefaultObjectDenialBurst
+		const excess = 60
+		persistedObjectDenied := 0
+		for i := 0; i < burst+excess; i++ {
+			id, err := w.Record(ctx, Entry{Action: string(ActionObjectDenied), Details: map[string]any{"reason": "object_denied"}})
+			if err != nil {
 				t.Fatalf("bounded drop must not fail-closed: %v", err)
 			}
+			if id != "" {
+				persistedObjectDenied++
+			}
 		}
-		if base.AuditDropped.Value("object_denial_flood") <= 0 {
-			t.Fatal("default policy did not drop any object_denied event")
+		if persistedObjectDenied != burst {
+			t.Fatalf("persisted object_denied in frozen burst = %d, want %d", persistedObjectDenied, burst)
 		}
-		var rows int
-		if err := st.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs`).Scan(&rows); err != nil {
-			t.Fatal(err)
+		if got := base.AuditDropped.Value("object_denial_flood"); got != excess {
+			t.Fatalf("object_denial_flood drops = %v, want %d", got, excess)
 		}
-		if rows >= 160 {
-			t.Fatalf("expected bounded drops, persisted %d/160", rows)
+		// 令牌耗尽时 auth.api_key.failed 不受对象层丢弃策略影响，逐条落库。
+		for i := 0; i < 5; i++ {
+			id, err := w.Record(ctx, Entry{
+				Action:  string(ActionAPIKeyFailed),
+				Details: map[string]any{"reason": "invalid_api_key", "token_prefix": "cnx_12345678"},
+			})
+			if err != nil {
+				t.Fatalf("auth.api_key.failed must not fail: %v", err)
+			}
+			if id == "" {
+				t.Fatal("auth.api_key.failed must not be dropped by object denial policy")
+			}
+		}
+		if got := base.AuditDropped.Value("object_denial_flood"); got != excess {
+			t.Fatalf("auth.api_key.failed changed object denial drop count: %v", got)
+		}
+		// 同一冻结时间窗内对象层 404 继续丢弃。
+		if id, err := w.Record(ctx, Entry{Action: string(ActionObjectDenied)}); err != nil || id != "" {
+			t.Fatalf("object_denied at exhausted burst = id:%q err:%v", id, err)
+		}
+		// 受控推进 10ms 按 100/s 恰好补充 1 个令牌：下一条落库，再下一条丢弃。
+		now = now.Add(10 * time.Millisecond)
+		if id, err := w.Record(ctx, Entry{Action: string(ActionObjectDenied)}); err != nil || id == "" {
+			t.Fatalf("object_denied after 10ms refill must persist: id:%q err:%v", id, err)
+		}
+		if id, err := w.Record(ctx, Entry{Action: string(ActionObjectDenied)}); err != nil || id != "" {
+			t.Fatalf("object_denied beyond refilled token must drop: id:%q err:%v", id, err)
+		}
+		if got := base.AuditDropped.Value("object_denial_flood"); got != excess+2 {
+			t.Fatalf("object_denial_flood drops = %v, want %d", got, excess+2)
 		}
 
-		// 显式关闭开关时不丢弃。
+		var objectRows, apiKeyRows int
+		if err := st.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = ?`, string(ActionObjectDenied)).Scan(&objectRows); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = ?`, string(ActionAPIKeyFailed)).Scan(&apiKeyRows); err != nil {
+			t.Fatal(err)
+		}
+		if objectRows != burst+1 {
+			t.Fatalf("persisted object_denied = %d, want %d", objectRows, burst+1)
+		}
+		if apiKeyRows != 5 {
+			t.Fatalf("persisted auth.api_key.failed = %d, want 5", apiKeyRows)
+		}
+
+		// 显式关闭开关时不丢弃：160 条对象层 404 全部落库。
 		base2 := metrics.NewBaseline("test", "all", "1.27.5")
 		w2, err := NewWriter(st, WriterOptions{ReplicaID: "replica-drop-off", Metrics: base2, DisableObjectDenialDrop: true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 160; i++ {
-			if _, err := w2.Record(ctx, Entry{Action: string(ActionObjectDenied), Details: map[string]any{"reason": "object_denied"}}); err != nil {
+		for i := 0; i < burst+excess; i++ {
+			id, err := w2.Record(ctx, Entry{Action: string(ActionObjectDenied), Details: map[string]any{"reason": "object_denied"}})
+			if err != nil {
 				t.Fatal(err)
+			}
+			if id == "" {
+				t.Fatal("disabled drop policy dropped an event")
 			}
 		}
 		if base2.AuditDropped.Value("object_denial_flood") != 0 {
 			t.Fatal("disabled drop policy still dropped events")
 		}
+		var afterDisabled int
+		if err := st.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = ?`, string(ActionObjectDenied)).Scan(&afterDisabled); err != nil {
+			t.Fatal(err)
+		}
+		if afterDisabled != objectRows+burst+excess {
+			t.Fatalf("object_denied after disabled policy = %d, want %d", afterDisabled, objectRows+burst+excess)
+		}
 	})
+}
+
+func TestObjectDenialTokenBucketControlledClock(t *testing.T) {
+	base := metrics.NewBaseline("test", "all", "1.27.5")
+	defaultWriter, err := NewWriter(&failingDB{}, WriterOptions{ReplicaID: "replica-default-clock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultWriter.denialRate != DefaultObjectDenialMaxRate || defaultWriter.denialBurst != DefaultObjectDenialBurst || defaultWriter.denialNow == nil {
+		t.Fatalf("default writer policy/clock not initialized: rate=%v burst=%v clockNil=%v",
+			defaultWriter.denialRate, defaultWriter.denialBurst, defaultWriter.denialNow == nil)
+	}
+
+	t0 := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	now := t0
+	w, err := NewWriter(&failingDB{}, WriterOptions{
+		ReplicaID:       "replica-bucket-clock",
+		Metrics:         base,
+		ObjectDenialNow: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := Entry{Action: string(ActionObjectDenied)}
+	for i := 0; i < DefaultObjectDenialBurst; i++ {
+		if dropped, err := w.checkDrop(denied); err != nil || dropped {
+			t.Fatalf("burst token %d: dropped=%v err=%v", i, dropped, err)
+		}
+	}
+	if dropped, err := w.checkDrop(denied); err != nil || !dropped {
+		t.Fatalf("exhausted burst: dropped=%v err=%v", dropped, err)
+	}
+	if dropped, err := w.checkDrop(Entry{Action: string(ActionAPIKeyFailed)}); err != nil || dropped {
+		t.Fatalf("non-object-denied action: dropped=%v err=%v", dropped, err)
+	}
+	if got := base.AuditDropped.Value("object_denial_flood"); got != 1 {
+		t.Fatalf("object_denial_flood drops = %v, want 1", got)
+	}
+	// 时钟倒退不补充令牌。
+	now = t0.Add(-time.Second)
+	if dropped, err := w.checkDrop(denied); err != nil || !dropped {
+		t.Fatalf("clock rollback must not refill: dropped=%v err=%v", dropped, err)
+	}
+	// 100/s：10ms 仅补充 1 个令牌。
+	now = t0.Add(10 * time.Millisecond)
+	if dropped, err := w.checkDrop(denied); err != nil || dropped {
+		t.Fatalf("10ms refill token: dropped=%v err=%v", dropped, err)
+	}
+	if dropped, err := w.checkDrop(denied); err != nil || !dropped {
+		t.Fatalf("beyond 10ms refill token: dropped=%v err=%v", dropped, err)
+	}
+	// 长时间推进后令牌桶封顶突发 100，不会无限累积。
+	now = t0.Add(2 * time.Second)
+	for i := 0; i < DefaultObjectDenialBurst; i++ {
+		if dropped, err := w.checkDrop(denied); err != nil || dropped {
+			t.Fatalf("capped burst token %d: dropped=%v err=%v", i, dropped, err)
+		}
+	}
+	if dropped, err := w.checkDrop(denied); err != nil || !dropped {
+		t.Fatalf("beyond capped burst: dropped=%v err=%v", dropped, err)
+	}
+	if got := base.AuditDropped.Value("object_denial_flood"); got != 4 {
+		t.Fatalf("object_denial_flood drops = %v, want 4", got)
+	}
 }
 
 func TestWriterCommitMetricsAndRollbackDualDialect(t *testing.T) {

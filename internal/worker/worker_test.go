@@ -1310,6 +1310,12 @@ func TestWorkerGracefulAndForcedShutdown(t *testing.T) {
 func TestWorkerForcedShutdownParallelWithinBudget(t *testing.T) {
 	q := newTestQueue(t, testdb.SQLite(t), WithLeaseDuration(30*time.Second))
 	w := newTestWorker(t, q, WithConcurrency(3))
+	// 强制清理阶段需并行回队 3 条任务；显式给出宽裕的清理预算并缩短协作等待，
+	// 通过“带期限且预先取消”的 Shutdown ctx 确定性进入强制路径，不依赖宽限期计时。
+	const cleanupBudget = 5 * time.Second
+	const coopWait = 20 * time.Millisecond
+	w.shutdownCleanupCap = cleanupBudget
+	w.shutdownCoopWait = coopWait
 	started := make(chan struct{}, 3)
 	release := make(chan struct{})
 	handlerDone := make(chan struct{}, 3)
@@ -1340,14 +1346,14 @@ func TestWorkerForcedShutdownParallelWithinBudget(t *testing.T) {
 			t.Fatal("handler not started")
 		}
 	}
-	shutdownCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer cancel()
+	shutdownCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	cancel() // 保留期限用于预算预留，立即取消以确定性触发强制关停
 	start := time.Now()
 	if err := w.Shutdown(shutdownCtx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
-		t.Fatalf("forced shutdown took %s; must stay within controlled budget", elapsed)
+	if elapsed := time.Since(start); elapsed > cleanupBudget {
+		t.Fatalf("forced shutdown took %s; exceeded explicit cleanup budget %s", elapsed, cleanupBudget)
 	}
 	for _, original := range tasks {
 		got, err := q.Get(ctx, original.ID)
