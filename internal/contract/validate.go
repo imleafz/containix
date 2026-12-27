@@ -144,8 +144,8 @@ func (d *Document) ValidateResponse(in ResponseInput) error {
 	if err := d.validateSchemaValue(spec.Schema, value, "$"); err != nil {
 		return fmt.Errorf("contract: %s %s status %d: %w", in.Method, in.Path, in.Status, err)
 	}
-	// 公共外壳与状态码/码值语义校验（SCIM RFC 7644 例外）。
-	if IsSCIMPath(in.Path) {
+	// 公共外壳与状态码/码值语义校验（SCIM RFC 7644 与下载流例外）。
+	if IsSCIMPath(in.Path) || isDownloadSchema(spec.Schema) {
 		return nil
 	}
 	var env core.Envelope
@@ -228,6 +228,13 @@ func (d *Document) resolveResponse(raw any) (ResponseSpec, error) {
 	default:
 		return ResponseSpec{}, fmt.Errorf("missing response definition")
 	}
+}
+
+// isDownloadSchema 报告成功响应 Schema 是否为非外壳下载流（数组 JSON 或文本/CSV/NDJSON 字符串）。
+// 下载端点按 API 契约 §3.1“下载/上传按端点”豁免通用 SuccessEnvelope 校验。
+func isDownloadSchema(s Schema) bool {
+	t, ok := s["type"].(string)
+	return ok && (t == "array" || t == "string")
 }
 
 func (d *Document) validateHeaders(in ResponseInput, resp ResponseSpec, code core.Code) error {

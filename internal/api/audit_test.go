@@ -10,6 +10,7 @@ import (
 
 	"github.com/imleafz/containix/internal/api"
 	"github.com/imleafz/containix/internal/audit"
+	"github.com/imleafz/containix/internal/contract"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/metrics"
@@ -228,6 +229,63 @@ func TestAuditServiceUnavailableDefaultFailClosed(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Code != core.CodeServiceUnavailable {
 		t.Fatalf("envelope = %+v / %v", env, err)
 	}
+}
+
+func TestAuditExportJSONMatchesOpenAPISchema(t *testing.T) {
+	testdb.EachDialect(t, func(t *testing.T, d *testdb.DB) {
+		ctx := context.Background()
+		st := d.Open(t)
+		writer, err := audit.NewWriter(st, audit.WriterOptions{ReplicaID: "replica-export-contract"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := audit.NewCursorSigner(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := &audit.Service{DB: st, CursorSigner: signer}
+		if _, err := writer.Record(ctx, audit.Entry{
+			Action: string(audit.ActionLoginSuccess), ActorType: audit.ActorUser,
+			ActorID:   ptrString("019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a12"),
+			RequestID: "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a11",
+			Details:   map[string]any{"reason": "login"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		reg := httpx.NewRegistry(httpx.RegistryOptions{Services: httpx.GateServices{
+			Authenticator: authFunc(func(_ context.Context, _ *http.Request, _ httpx.RouteMeta, _ httpx.AuthMethod) (httpx.Principal, error) {
+				return httpx.Principal{Method: httpx.AuthMethodAPIKey, ActorType: "api_key", ActorID: "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a12"}, nil
+			}),
+			Authorizer: authorizerFunc{},
+		}})
+		if err := api.Register(reg, api.WithAuditService(svc)); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := contract.DocumentOf(reg.Snapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := httpx.New(httpx.Options{LogSampleRate: 0}).Wrap(reg)
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/audit/export?format=json", nil)
+		req.Header.Set("Authorization", "Bearer cnx_test")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("export json = %d %s", rec.Code, rec.Body.String())
+		}
+		var items []audit.LogDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil || len(items) != 1 {
+			t.Fatalf("export json body = %s / %v", rec.Body.String(), err)
+		}
+		input := contract.ResponseInput{
+			Method: http.MethodGet, Path: "/api/v1/audit/export", Status: http.StatusOK,
+			ContentType: rec.Header().Get("Content-Type"),
+			Body:        rec.Body.Bytes(), Headers: rec.Header(),
+		}
+		if err := doc.ValidateResponse(input); err != nil {
+			t.Fatalf("export json response violates OpenAPI schema: %v", err)
+		}
+	})
 }
 
 func ptrString(s string) *string { return &s }

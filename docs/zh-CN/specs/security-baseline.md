@@ -359,16 +359,16 @@
 
 | 网关 `Outcome` / `Reason` | 事件动作 | 结果 / 严重度 | `details` 关键字段 |
 | --- | --- | --- | --- |
-| `auth_failed` / `invalid_api_key` 或合法 Bearer 混合凭据冲突 | `auth.api_key.failed` | `failure` / `warning` | `reason`、`token_prefix`、`client_ip`、`route_id`、`operation_id`、`request_id`；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=''`、`resource_id=''` |
-| `auth_failed` / `invalid_session`、`invalid_machine_token`、`invalid_internal_token` | `auth.authentication.failed` | `failure` / `warning` | 同上（无 `token_prefix`） |
+| `auth_failed` / `invalid_api_key` 或**格式合法 API Key** 混合凭据冲突 | `auth.api_key.failed` | `failure` / `warning` | `reason`、`token_prefix`（仅前 12 字符 `cnx_`+8）、`credential_kind`、`request_id`、`client_ip`、`route_id`、`operation_id`；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=''`、`resource_id=''` |
+| `auth_failed` / `invalid_session`、`invalid_machine_token`、`invalid_internal_token` 及机器令牌/内部令牌混合凭据冲突 | `auth.authentication.failed` | `failure` / `warning` | `reason`、`credential_kind`、`request_id`、`client_ip`、`route_id`、`operation_id`（无 `token_prefix`） |
 | `csrf_failed` | `auth.csrf.failed` | `denied` / `warning` | `reason`、`client_ip`、`route_id` |
 | `denied` / `forbidden` | `authorization.denied` | `denied` / `warning` | `reason`、`client_ip`、`route_id` |
 | `denied` / `object_denied`（对象层 404 内部审计） | `authorization.object_denied` | `denied` / `info` | `reason`、`client_ip`、`route_id`；响应仍统一 404 |
 | `elevation_denied` | `authorization.elevation_denied` | `denied` / `warning` | `reason`、`client_ip`、`route_id` |
 | `elevation_granted` | `authorization.elevation_granted` | `success` / `critical` | `elevation_reason`、`elevation_seconds`、`client_ip`、`route_id`、`request_id` |
 
-- **链与写入失败策略**：按副本单链 `audit_chains.chain_id` 追加，`chain_seq` 从 1 递增，创世前驱为全零 SHA-256 十六进制；行哈希为 SHA-256 对规范字段长度前缀串联 + `\x00` + `prev_hash`，写入以 `audit_chains.last_seq` 条件更新（CAS）+ 写入器串行化保证严格链序（ADR 0013）。业务变更与审计同事务（失败回滚）；独立安全事件同步写入，DB 故障通过 `ErrorAuditSink` 返回 503 并记不可采样 ERROR 日志与 `containix_audit_writes_total{outcome="failure"}`，绝不静默成功。
-- **有界丢弃**：仅对象层 404 内部审计（`authorization.object_denied`，对应 ADR 0017 §47 洪泛风险）在单进程令牌桶超限（默认 100/s、突发 100）后丢弃并计 `containix_audit_dropped_total{reason="object_denial_flood"}`；格式合法 Bearer 的 `auth.api_key.failed`、403 拒绝、elevation 与业务事务审计一律不丢弃/不去重。写入前 `details` 递归脱敏（删除口令/令牌/哈希/凭据字段、`[REDACTED]` 打码值形态、清洗控制字符与换行），指标标签仅固定低基数枚举，不含 IP/令牌/资源 ID。
+- **链与写入失败策略**：按副本单链 `audit_chains.chain_id` 追加，`chain_seq` 从 1 递增，创世前驱为全零 SHA-256 十六进制；行哈希为 SHA-256 对规范字段长度前缀串联（**含 `id`**、链 ID、序号、双时间戳、动作、严重度、结果、主体、团队/环境、资源、脱敏 `details`、`request_id`）+ `\x00` + `prev_hash`，写入顺序固定为 `audit_chains(chain_id)` 行锁（PostgreSQL `SELECT ... FOR UPDATE`，SQLite `BEGIN IMMEDIATE`）→ `last_seq` 条件更新（CAS）→ 插入 `audit_logs`，进程内 mutex 仅保护丢弃令牌桶、绝不跨越 DB 调用，避免同事务多条追加与并发事务锁反转死锁（ADR 0013）。业务变更与审计同事务（失败回滚，`Writer.AppendTx` 不记 success，`Writer.Commit`/`WithTx` 仅在提交成功后计一次 success）；独立安全事件同步写入且仅在提交成功后计一次 success，DB 故障通过 `ErrorAuditSink` 返回 503 并记不可采样 ERROR 日志与 `containix_audit_writes_total{outcome="failure"}`，绝不静默成功。
+- **有界丢弃**：仅对象层 404 内部审计（`authorization.object_denied`，对应 ADR 0017 §47 洪泛风险）在单进程令牌桶超限（**默认启用 100/s、突发 100**，`WriterOptions.DisableObjectDenialDrop` 可显式关闭）后显式丢弃并返回无错误、计 `containix_audit_dropped_total{reason="object_denial_flood"}`；格式合法 Bearer 的 `auth.api_key.failed`、403 拒绝、elevation 与业务事务审计一律不丢弃/不去重。写入前 `details` 递归脱敏（删除口令/令牌/哈希/凭据字段、`[REDACTED]` 打码全部安全基线 §1 `cnx*` 令牌形态含 `cnx_`/`cnxs_`/`cnxk_`/`cnxn_`/`cnxc_`/`cnxt_`/`cnxe_`/`cnxo_`、清洗控制字符与换行，保留 12 字符展示前缀 `token_prefix`），指标标签仅固定低基数枚举，不含 IP/令牌/资源 ID。
 
 ## 12. 来源
 

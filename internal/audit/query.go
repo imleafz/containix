@@ -29,6 +29,23 @@ const (
 	maxMultiFilterValues = 20
 )
 
+var errExportTooLarge = errors.New("audit: export byte limit exceeded")
+
+// limitedBuffer 在写入时即时限制字节上限，避免先在内存拼装完整导出结果。
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len()+len(p) > l.limit {
+		return 0, errExportTooLarge
+	}
+	return l.buf.Write(p)
+}
+
+func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
+
 // LogDTO 是审计日志响应/导出的稳定字段集合（与 schema audit_logs 对齐）。
 type LogDTO struct {
 	ID           string         `json:"id"`
@@ -277,17 +294,16 @@ func parseSort(raw string, fields *[]core.FieldError) string {
 			*fields = append(*fields, core.FieldError{Field: "sort", Code: core.FieldNotAllowed, Message: "sort field not allowed"})
 			return "-occurred_at,id"
 		}
+		// tiebreaker 固定为 id 升序，不接受 -id 作为排序项（避免稳定游标歧义）。
+		if name == "id" && desc {
+			*fields = append(*fields, core.FieldError{Field: "sort", Code: core.FieldNotAllowed, Message: "descending id is not allowed"})
+			return "-occurred_at,id"
+		}
 		if seen[name] {
 			*fields = append(*fields, core.FieldError{Field: "sort", Code: core.FieldDuplicate, Message: "duplicate sort field"})
 			return "-occurred_at,id"
 		}
 		seen[name] = true
-		if name == "id" {
-			if !desc {
-				out = append(out, "id")
-			}
-			continue
-		}
 		if desc {
 			out = append(out, "-"+name)
 		} else {
@@ -300,12 +316,82 @@ func parseSort(raw string, fields *[]core.FieldError) string {
 	return strings.Join(out, ",")
 }
 
+type sortTerm struct {
+	col  string
+	desc bool
+}
+
+// parseSortTerms 将规范化排序表达式展开为有序字段列表（含 id 升序 tiebreaker）。
+func parseSortTerms(sort string) []sortTerm {
+	parts := strings.Split(sort, ",")
+	terms := make([]sortTerm, 0, len(parts))
+	for _, p := range parts {
+		desc := strings.HasPrefix(p, "-")
+		name := strings.TrimPrefix(p, "-")
+		col, ok := sortColumns[name]
+		if !ok {
+			col = "occurred_at"
+		}
+		terms = append(terms, sortTerm{col: col, desc: desc})
+	}
+	return terms
+}
+
+// encodeSortValues 将复合排序键编码为游标 SortKey（JSON 字符串数组）。
+func encodeSortValues(vals []string) (string, error) {
+	b, err := json.Marshal(vals)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// decodeSortValues 解析复合排序键；数量必须与排序表达式字段数一致。
+func decodeSortValues(raw string, want int) ([]string, error) {
+	var vals []string
+	if err := json.Unmarshal([]byte(raw), &vals); err != nil || len(vals) != want {
+		return nil, core.ErrInvalidCursor
+	}
+	for _, v := range vals {
+		if v == "" {
+			return nil, core.ErrInvalidCursor
+		}
+	}
+	return vals, nil
+}
+
+func sortValues(item LogDTO, terms []sortTerm) []string {
+	vals := make([]string, len(terms))
+	for i, term := range terms {
+		vals[i] = columnValue(item, term.col)
+	}
+	return vals
+}
+
+func columnValue(item LogDTO, col string) string {
+	switch col {
+	case "created_at":
+		return strconv.FormatInt(int64(item.CreatedAt), 10)
+	case "action":
+		return item.Action
+	case "severity":
+		return item.Severity
+	case "outcome":
+		return item.Outcome
+	case "id":
+		return item.ID
+	default:
+		return strconv.FormatInt(int64(item.OccurredAt), 10)
+	}
+}
+
 // Service 提供 AUD-01 查询、详情、枚举与同步导出能力（页面与 API 共用）。
 type Service struct {
-	DB            store.DB
-	CursorSigner  core.CursorSigner
-	Now           func() core.Millis
-	ExportMaxRows int
+	DB             store.DB
+	CursorSigner   core.CursorSigner
+	Now            func() core.Millis
+	ExportMaxRows  int
+	ExportMaxBytes int // <=0 时取 10 MiB（安全同步导出兼容入口上限）
 }
 
 func (s *Service) now() core.Millis {
@@ -321,20 +407,19 @@ func (s *Service) List(ctx context.Context, filter QueryFilter, principal httpx.
 		return ListData{}, core.New(core.CodeServiceUnavailable)
 	}
 	digest := s.bindingDigest(filter, principal)
-	var payload *core.CursorPayload
+	terms := parseSortTerms(filter.Sort)
+	var sortVals []string
 	if filter.Cursor != "" {
 		p, err := s.CursorSigner.Verify(ctx, filter.Cursor)
 		if err != nil || p.Binding != digest {
 			return ListData{}, core.New(core.CodeInvalidCursor)
 		}
-		primary, _, _ := parsePrimarySort(filter.Sort)
-		if p.SortKey == "" || (primary != "id" && p.SortKey == "") {
+		sortVals, err = decodeSortValues(p.SortKey, len(terms))
+		if err != nil || p.LastID == "" {
 			return ListData{}, core.New(core.CodeInvalidCursor)
 		}
-		payload = &p
 	}
-	primary, desc, _ := parsePrimarySort(filter.Sort)
-	where, args := buildWhere(filter, payload, primary, desc)
+	where, args := buildWhere(filter, sortVals, terms)
 	query := `SELECT id, chain_id, chain_seq, prev_hash, row_hash, occurred_at, created_at,
 		action, severity, outcome, actor_type, actor_id, team_id, env_id,
 		resource_type, resource_id, details, request_id
@@ -365,7 +450,10 @@ func (s *Service) List(ctx context.Context, filter QueryFilter, principal httpx.
 	nextCursor := ""
 	if hasMore && len(items) > 0 {
 		last := items[len(items)-1]
-		sortKey := primarySortValue(last, primary)
+		sortKey, signErr := encodeSortValues(sortValues(last, terms))
+		if signErr != nil {
+			return ListData{}, core.Wrap(core.CodeInternalError, signErr)
+		}
 		ttl := core.DefaultCursorTTL
 		if cs, ok := s.CursorSigner.(*CursorSigner); ok && cs.TTL > 0 {
 			ttl = cs.TTL
@@ -427,8 +515,7 @@ func (s *Service) Export(ctx context.Context, filter QueryFilter, format string)
 	if s == nil || s.DB == nil {
 		return ExportResult{}, core.New(core.CodeServiceUnavailable)
 	}
-	primary, desc, _ := parsePrimarySort(filter.Sort)
-	where, args := buildWhere(filter, nil, primary, desc)
+	where, args := buildWhere(filter, nil, parseSortTerms(filter.Sort))
 	maxRows := s.ExportMaxRows
 	if maxRows <= 0 {
 		maxRows = DefaultExportMaxRows
@@ -444,45 +531,55 @@ func (s *Service) Export(ctx context.Context, filter QueryFilter, format string)
 		return ExportResult{}, core.Wrap(core.CodeServiceUnavailable, err)
 	}
 	defer func() { _ = rows.Close() }()
-	items := make([]LogDTO, 0)
-	for rows.Next() {
-		item, scanErr := scanLog(rows)
-		if scanErr != nil {
-			return ExportResult{}, core.Wrap(core.CodeInternalError, scanErr)
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return ExportResult{}, core.Wrap(core.CodeServiceUnavailable, err)
-	}
 
-	var body []byte
+	// 边读边写并即时检查字节上限，避免先在内存拼装完整导出再拒绝导致放大。
+	byteLimit := s.ExportMaxBytes
+	if byteLimit <= 0 {
+		byteLimit = maxExportBytes
+	}
+	buf := &limitedBuffer{limit: byteLimit}
+	var csvWriter *csv.Writer
+	var ndjsonEnc *json.Encoder
 	switch format {
 	case "json":
-		encoded, marshalErr := json.Marshal(items)
-		if marshalErr != nil {
-			return ExportResult{}, core.Wrap(core.CodeInternalError, marshalErr)
-		}
-		body = encoded
+		_, _ = buf.Write([]byte("["))
 	case "ndjson":
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		for _, item := range items {
-			if encErr := enc.Encode(item); encErr != nil {
-				return ExportResult{}, core.Wrap(core.CodeInternalError, encErr)
-			}
-		}
-		body = buf.Bytes()
+		ndjsonEnc = json.NewEncoder(buf)
 	default:
-		var buf bytes.Buffer
-		w := csv.NewWriter(&buf)
-		_ = w.Write([]string{
+		csvWriter = csv.NewWriter(buf)
+		_ = csvWriter.Write([]string{
 			"id", "chain_id", "chain_seq", "prev_hash", "row_hash",
 			"occurred_at", "created_at", "action", "severity", "outcome",
 			"actor_type", "actor_id", "team_id", "env_id",
 			"resource_type", "resource_id", "details", "request_id",
 		})
-		for _, item := range items {
+		csvWriter.Flush()
+	}
+	tooLarge := func() *core.Error {
+		return core.New(core.CodePayloadTooLarge, core.WithData(map[string]int{"max_bytes": byteLimit}))
+	}
+	count := 0
+	for rows.Next() {
+		item, scanErr := scanLog(rows)
+		if scanErr != nil {
+			return ExportResult{}, core.Wrap(core.CodeInternalError, scanErr)
+		}
+		var writeErr error
+		switch format {
+		case "json":
+			if count > 0 {
+				_, writeErr = buf.Write([]byte(","))
+			}
+			if writeErr == nil {
+				var encoded []byte
+				encoded, writeErr = json.Marshal(item)
+				if writeErr == nil {
+					_, writeErr = buf.Write(encoded)
+				}
+			}
+		case "ndjson":
+			writeErr = ndjsonEnc.Encode(item)
+		default:
 			details, _ := json.Marshal(item.Details)
 			record := []string{
 				item.ID, item.ChainID, strconv.FormatInt(item.ChainSeq, 10),
@@ -494,19 +591,31 @@ func (s *Service) Export(ctx context.Context, filter QueryFilter, format string)
 			for i, cell := range record {
 				record[i] = csvSafe(cell)
 			}
-			if wErr := w.Write(record); wErr != nil {
-				return ExportResult{}, core.Wrap(core.CodeInternalError, wErr)
+			writeErr = csvWriter.Write(record)
+			if writeErr == nil {
+				csvWriter.Flush()
+				writeErr = csvWriter.Error()
 			}
 		}
-		w.Flush()
-		if wErr := w.Error(); wErr != nil {
-			return ExportResult{}, core.Wrap(core.CodeInternalError, wErr)
+		if errors.Is(writeErr, errExportTooLarge) {
+			return ExportResult{}, tooLarge()
 		}
-		body = buf.Bytes()
+		if writeErr != nil {
+			return ExportResult{}, core.Wrap(core.CodeInternalError, writeErr)
+		}
+		count++
 	}
-	if len(body) > maxExportBytes {
-		return ExportResult{}, core.New(core.CodePayloadTooLarge, core.WithData(map[string]int{"max_bytes": maxExportBytes}))
+	if err := rows.Err(); err != nil {
+		return ExportResult{}, core.Wrap(core.CodeServiceUnavailable, err)
 	}
+	if format == "json" {
+		if _, err := buf.Write([]byte("]")); errors.Is(err, errExportTooLarge) {
+			return ExportResult{}, tooLarge()
+		} else if err != nil {
+			return ExportResult{}, core.Wrap(core.CodeInternalError, err)
+		}
+	}
+	body := buf.Bytes()
 	contentType := map[string]string{
 		"csv":    "text/csv; charset=utf-8",
 		"json":   "application/json; charset=utf-8",
@@ -576,51 +685,63 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func parsePrimarySort(sort string) (string, bool, []string) {
-	parts := strings.Split(sort, ",")
-	first := parts[0]
-	desc := strings.HasPrefix(first, "-")
-	col := strings.TrimPrefix(first, "-")
-	return col, desc, parts
-}
-
 func orderClause(sort string) string {
-	parts := strings.Split(sort, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		desc := strings.HasPrefix(p, "-")
-		name := strings.TrimPrefix(p, "-")
-		col, ok := sortColumns[name]
-		if !ok {
-			col = "occurred_at"
-		}
-		if desc {
-			out = append(out, col+" DESC")
+	terms := parseSortTerms(sort)
+	out := make([]string, 0, len(terms))
+	for _, term := range terms {
+		if term.desc {
+			out = append(out, term.col+" DESC")
 		} else {
-			out = append(out, col+" ASC")
+			out = append(out, term.col+" ASC")
 		}
 	}
 	return strings.Join(out, ", ")
 }
 
-func primarySortValue(item LogDTO, col string) string {
-	switch col {
-	case "created_at":
-		return strconv.FormatInt(int64(item.CreatedAt), 10)
-	case "action":
-		return item.Action
-	case "severity":
-		return item.Severity
-	case "outcome":
-		return item.Outcome
-	case "id":
-		return item.ID
-	default:
-		return strconv.FormatInt(int64(item.OccurredAt), 10)
+// typedSortArg 将毫秒列游标值转为整数，避免 PostgreSQL/SQLite 的整数与文本比较差异。
+func typedSortArg(col, raw string) any {
+	if col == "occurred_at" || col == "created_at" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n
+		}
 	}
+	return raw
 }
 
-func buildWhere(f QueryFilter, cursor *core.CursorPayload, primary string, desc bool) (string, []any) {
+// cursorPredicate 构造复合排序的严格字典序 keyset 条件：
+// (t1 OP v1) OR (t1=v1 AND t2 OP v2) OR ...；末项恒为 id 升序 tiebreaker。
+func cursorPredicate(terms []sortTerm, vals []string) (string, []any) {
+	branches := make([]string, 0, len(terms))
+	var args []any
+	for i, term := range terms {
+		var b strings.Builder
+		b.WriteByte('(')
+		for j := 0; j < i; j++ {
+			if j > 0 {
+				b.WriteString(" AND ")
+			}
+			b.WriteString(terms[j].col)
+			b.WriteString(" = ?")
+			args = append(args, typedSortArg(terms[j].col, vals[j]))
+		}
+		if i > 0 {
+			b.WriteString(" AND ")
+		}
+		op := ">"
+		if term.desc {
+			op = "<"
+		}
+		b.WriteString(term.col)
+		b.WriteByte(' ')
+		b.WriteString(op)
+		b.WriteString(" ?)")
+		args = append(args, typedSortArg(term.col, vals[i]))
+		branches = append(branches, b.String())
+	}
+	return "(" + strings.Join(branches, " OR ") + ")", args
+}
+
+func buildWhere(f QueryFilter, sortVals []string, terms []sortTerm) (string, []any) {
 	var conds []string
 	var args []any
 	addIn := func(col string, vals []string) {
@@ -659,28 +780,10 @@ func buildWhere(f QueryFilter, cursor *core.CursorPayload, primary string, desc 
 		conds = append(conds, "occurred_at <= ?")
 		args = append(args, int64(f.OccurredTo))
 	}
-	if cursor != nil {
-		col := sortColumns[primary]
-		if col == "" {
-			col = "occurred_at"
-		}
-		op := ">"
-		if desc {
-			op = "<"
-		}
-		if col == "id" {
-			conds = append(conds, "id "+op+" ?")
-			args = append(args, cursor.LastID)
-		} else {
-			var sortArg any = cursor.SortKey
-			if col == "occurred_at" || col == "created_at" {
-				if n, err := strconv.ParseInt(cursor.SortKey, 10, 64); err == nil {
-					sortArg = n
-				}
-			}
-			conds = append(conds, fmt.Sprintf("(%s %s ? OR (%s = ? AND id > ?))", col, op, col))
-			args = append(args, sortArg, sortArg, cursor.LastID)
-		}
+	if len(sortVals) == len(terms) && len(sortVals) > 0 {
+		pred, predArgs := cursorPredicate(terms, sortVals)
+		conds = append(conds, pred)
+		args = append(args, predArgs...)
 	}
 	if len(conds) == 0 {
 		return "", args

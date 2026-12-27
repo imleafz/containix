@@ -817,7 +817,7 @@ func registerAuditContracts() {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/audit/export",
 		Summary:     "同步导出审计日志（兼容入口）",
-		Description: "按与列表相同的过滤条件同步导出 csv/json/ndjson 下载流；上限 10000 行/10 MiB；异步导出与签名清单属 AUD-02（M6），本入口不生成任务。",
+		Description: "按与列表相同的过滤条件同步导出 csv/json/ndjson 下载流；上限 10000 行（超出截断）/10 MiB（实时检测并返回 413 PAYLOAD_TOO_LARGE）；csv/ndjson 为文本流，json 为 AuditLog 数组；异步导出与签名清单属 AUD-02（M6），本入口不生成任务。",
 		Tags:        []string{"audit"},
 		Parameters: append(auditFilterParams(false), contract.Parameter{
 			Name: "format", In: "query", Description: "导出格式（csv/json/ndjson，默认 csv）。",
@@ -825,7 +825,7 @@ func registerAuditContracts() {
 		}),
 		Success: contract.ResponseSpec{Content: map[string]contract.MediaTypeSpec{
 			"text/csv; charset=utf-8":             {Schema: contract.Schema{"type": "string"}},
-			"application/json; charset=utf-8":     {Schema: contract.Schema{"type": "string"}},
+			"application/json; charset=utf-8":     {Schema: contract.ArraySchema(contract.Ref("AuditLog"))},
 			"application/x-ndjson; charset=utf-8": {Schema: contract.Schema{"type": "string"}},
 		}},
 		Pagination: contract.PaginationNone,

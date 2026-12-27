@@ -23,12 +23,16 @@ var sensitiveKeyPattern = regexp.MustCompile(`(?i)(password|passwd|secret|token|
 
 // 允许出现的 token 相关字段（仅展示前缀，不含完整令牌或哈希）。
 var allowedSensitiveKeys = map[string]bool{
-	"token_prefix": true,
+	"token_prefix":    true,
+	"credential_kind": true, // 固定低基数枚举，不含秘密
 }
 
 // 值形态模式：完整令牌、Bearer 头、Argon2id PHC、Cookie 头、64 位十六进制哈希。
 var (
-	tokenValuePattern  = regexp.MustCompile(`cnx[sxteo]?_[A-Za-z0-9_-]{43}`)
+	// 覆盖安全基线 §1 全部 cnx* 令牌前缀：cnx_（4+43=47 字符）与
+	// cnxs_/cnxk_/cnxn_/cnxc_/cnxt_/cnxe_/cnxo_ 等（5+43=48 字符）。
+	// 展示前缀仅 12 字符（tail 8），不会被误打码。
+	tokenValuePattern  = regexp.MustCompile(`cnx[a-z]?_[A-Za-z0-9_-]{43}`)
 	bearerValuePattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
 	argon2ValuePattern = regexp.MustCompile(`\$argon2id\$v=\d+\$[^\s]+`)
 	sha256HexPattern   = regexp.MustCompile(`\b[0-9a-f]{64}\b`)

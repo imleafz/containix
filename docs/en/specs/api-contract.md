@@ -218,7 +218,7 @@ An endpoint declares exactly one mode in its OpenAPI parameters; supporting both
 ### 4.3 Sorting
 
 - `sort` is a comma-separated list where each item is `field` ascending or `-field` descending; only endpoint-declared sortable fields are accepted; the default sort is declared in OpenAPI (usually `-created_at`).
-- Sorting always appends the primary identifier tiebreaker `id` ascending (unless already explicit) for stable pagination; invalid field/direction returns `422 VALIDATION_ERROR` (field `sort`, `code=not_allowed`/`invalid_format`).
+- Sorting always appends the primary identifier tiebreaker `id` ascending (unless already explicit) for stable pagination; `-id` is rejected as a sort term because it conflicts with the fixed ascending tiebreaker, and invalid field/direction returns `422 VALIDATION_ERROR` (field `sort`, `code=not_allowed`/`invalid_format`). Cursor-paginated endpoints (such as `GET /api/v1/audit`) build a lexicographic keyset predicate over all sort terms, carrying each sort column value (JSON array) in the cursor payload with an HMAC signature bound to principal/authorization scope/`operationId`/normalized filter and sort/`limit`, so multi-column sorting never drops rows.
 
 ### 4.4 Field Selection
 

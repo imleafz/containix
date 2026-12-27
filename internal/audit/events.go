@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/imleafz/containix/internal/httpx"
@@ -158,7 +159,7 @@ var actionCatalog = []ActionMeta{
 	{ActionCSRFailed, ResourceNone, SeverityWarning, OutcomeDenied, "CSRF/Origin 校验失败"},
 	{ActionAPIKeyCreated, ResourceAPIKey, SeverityWarning, OutcomeSuccess, "创建个人/团队 API Key"},
 	{ActionAPIKeyRevoked, ResourceAPIKey, SeverityWarning, OutcomeSuccess, "吊销 API Key"},
-	{ActionAPIKeyBatchRevoked, ResourceTeam, SeverityCritical, OutcomeSuccess, "团队删除批量吊销团队 API Key"},
+	{ActionAPIKeyBatchRevoked, ResourceAPIKey, SeverityCritical, OutcomeSuccess, "团队删除批量吊销团队 API Key（逐条或批次，详情含 team_id）"},
 	{ActionAPIKeyFailed, ResourceNone, SeverityWarning, OutcomeFailure, "格式合法 Bearer API Key 认证失败"},
 
 	{ActionAuthorizationDenied, ResourceNone, SeverityWarning, OutcomeDenied, "权限/通道/范围拒绝"},
@@ -238,13 +239,15 @@ type ActionInfo struct {
 func AllActions() []ActionMeta {
 	out := make([]ActionMeta, len(actionCatalog))
 	copy(out, actionCatalog)
+	sort.Slice(out, func(i, j int) bool { return out[i].Action < out[j].Action })
 	return out
 }
 
-// ActionInfos 返回 /audit/actions 的稳定响应列表。
+// ActionInfos 返回 /audit/actions 的稳定响应列表（与 AllActions 同序）。
 func ActionInfos() []ActionInfo {
-	out := make([]ActionInfo, 0, len(actionCatalog))
-	for _, meta := range actionCatalog {
+	all := AllActions()
+	out := make([]ActionInfo, 0, len(all))
+	for _, meta := range all {
 		out = append(out, ActionInfo{
 			Action:       string(meta.Action),
 			ResourceType: string(meta.ResourceType),
@@ -260,6 +263,7 @@ func ResourceTypes() []string {
 	for i, rt := range resourceTypeCatalog {
 		out[i] = string(rt)
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -329,8 +333,12 @@ func mapGateAction(ev httpx.AuditEvent) (Action, string, string) {
 		case "invalid_api_key":
 			return ActionAPIKeyFailed, SeverityWarning, OutcomeFailure
 		case "mixed_credentials":
-			// 混合凭据仅当携带格式合法 Bearer 凭据时才产生审计事件（httpx.authFailureAuditReason）。
-			return ActionAPIKeyFailed, SeverityWarning, OutcomeFailure
+			// 仅格式合法 API Key 的混合凭据冲突按 API Key 失败认证审计；
+			// 机器令牌/内部令牌等混合按通用认证失败审计（安全基线 §4/§11.1）。
+			if ev.CredentialKind == "api_key" {
+				return ActionAPIKeyFailed, SeverityWarning, OutcomeFailure
+			}
+			return ActionAuthenticationFail, SeverityWarning, OutcomeFailure
 		case "invalid_session", "invalid_machine_token", "invalid_internal_token":
 			return ActionAuthenticationFail, SeverityWarning, OutcomeFailure
 		default:
@@ -378,6 +386,9 @@ func (e *Entry) setActor(p httpx.Principal) {
 }
 
 func addContext(entry *Entry, ev httpx.AuditEvent, info httpx.ClientInfo) {
+	if ev.RequestID != "" {
+		entry.Details["request_id"] = ev.RequestID
+	}
 	if ev.RouteID != "" {
 		entry.Details["route_id"] = ev.RouteID
 	}
@@ -386,6 +397,17 @@ func addContext(entry *Entry, ev httpx.AuditEvent, info httpx.ClientInfo) {
 	}
 	if ev.Reason != "" {
 		entry.Details["reason"] = ev.Reason
+	}
+	if ev.CredentialKind != "" {
+		entry.Details["credential_kind"] = ev.CredentialKind
+	}
+	if ev.TokenPrefix != "" {
+		// 仅展示前 12 字符前缀（cnx_ + 8），由 SanitizeDetails 二次保障无完整令牌/哈希。
+		prefix := ev.TokenPrefix
+		if len(prefix) > 12 {
+			prefix = prefix[:12]
+		}
+		entry.Details["token_prefix"] = prefix
 	}
 	if ev.Elevation.Reason != "" {
 		entry.Details["elevation_reason"] = ev.Elevation.Reason

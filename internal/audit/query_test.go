@@ -74,6 +74,8 @@ func TestParseQueryValidation(t *testing.T) {
 		{"duplicate action", "action=auth.login.success,auth.login.success", 1, false},
 		{"bad limit", "limit=201", 1, false},
 		{"bad sort", "sort=details", 1, false},
+		{"descending id rejected", "sort=-id", 1, false},
+		{"descending id in composite rejected", "sort=-occurred_at,-id", 1, false},
 		{"bad timestamp", "occurred_from=2026-01-01", 1, false},
 		{"inverted time range", "occurred_from=2026-01-01T00:00:00.000Z&occurred_to=2025-01-01T00:00:00.000Z", 1, false},
 		{"bad uuid", "actor_id=not-uuid", 1, false},
@@ -300,4 +302,86 @@ func TestCursorSignerWithKeyringSuite(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompositeSortCursorDualDialect(t *testing.T) {
+	testdb.EachDialect(t, func(t *testing.T, d *testdb.DB) {
+		ctx := context.Background()
+		st := d.Open(t)
+		w, _ := newTestWriter(t, st)
+		seedLogs(t, st, w)
+		svc := &Service{DB: st, CursorSigner: mustSigner(t, nil)}
+		principal := httpx.Principal{Method: httpx.AuthMethodSession, ActorType: "user", ActorID: userID1}
+
+		// 复合排序：action,severity（含 id 升序 tiebreaker）逐页遍历必须覆盖全部 4 条且不重复。
+		for _, sortExpr := range []string{"action,severity", "-occurred_at,action", "severity,-action"} {
+			v, _ := url.ParseQuery("limit=2&sort=" + sortExpr)
+			filter, fields, err := ParseQuery(v, false)
+			if err != nil || len(fields) != 0 {
+				t.Fatalf("parse %q: %v / %+v", sortExpr, err, fields)
+			}
+			var collected []string
+			pages := 0
+			for {
+				data, appErr := svc.List(ctx, filter, principal)
+				if appErr != nil {
+					t.Fatalf("list %q: %v", sortExpr, appErr)
+				}
+				pages++
+				for _, item := range data.Items {
+					collected = append(collected, item.ID)
+				}
+				if !data.Pagination.HasMore {
+					break
+				}
+				filter.Cursor = *data.Pagination.NextCursor
+				if pages > 5 {
+					t.Fatalf("cursor pagination for %q did not terminate", sortExpr)
+				}
+			}
+			if pages != 2 || len(collected) != 4 {
+				t.Fatalf("sort %q pages=%d items=%d (want 2/4)", sortExpr, pages, len(collected))
+			}
+			seen := map[string]bool{}
+			for _, id := range collected {
+				if seen[id] {
+					t.Fatalf("sort %q duplicated %s", sortExpr, id)
+				}
+				seen[id] = true
+			}
+			// 与数据库全量排序顺序逐条比对。
+			rows, err := st.Query(ctx, `SELECT id FROM audit_logs ORDER BY `+orderClause(filter.Sort))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := make([]string, 0, 4)
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, id)
+			}
+			_ = rows.Close()
+			if strings.Join(collected, ",") != strings.Join(want, ",") {
+				t.Fatalf("sort %q order = %v, want %v", sortExpr, collected, want)
+			}
+		}
+	})
+}
+
+func TestExportStreamingByteCap(t *testing.T) {
+	testdb.EachDialect(t, func(t *testing.T, d *testdb.DB) {
+		ctx := context.Background()
+		st := d.Open(t)
+		w, _ := newTestWriter(t, st)
+		seedLogs(t, st, w)
+		svc := &Service{DB: st, CursorSigner: mustSigner(t, nil), ExportMaxBytes: 64}
+		for _, format := range []string{"csv", "json", "ndjson"} {
+			_, appErr := svc.Export(ctx, QueryFilter{Sort: "-occurred_at,id"}, format)
+			if appErr == nil || appErr.Code != core.CodePayloadTooLarge {
+				t.Fatalf("export %s should fail fast on byte cap: %v", format, appErr)
+			}
+		}
+	})
 }

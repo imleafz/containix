@@ -218,7 +218,7 @@
 ### 4.3 排序
 
 - `sort` 参数为逗号分隔字段列表，每项 `field` 升序或 `-field` 降序；仅接受端点声明的可排序字段；默认排序在 OpenAPI 中声明（通常 `-created_at`）。
-- 排序总是追加主标识 tiebreaker `id` 升序（若未显式包含）以保证分页稳定；非法字段或方向返回 `422 VALIDATION_ERROR`（字段 `sort`，`code=not_allowed`/`invalid_format`）。
+- 排序总是追加主标识 tiebreaker `id` 升序（若未显式包含）以保证分页稳定；`-id` 作为排序项因与固定升序 tiebreaker 冲突而拒绝，非法字段或方向返回 `422 VALIDATION_ERROR`（字段 `sort`，`code=not_allowed`/`invalid_format`）。游标分页端点（如 `GET /api/v1/audit`）的复合排序游标按全部排序字段构造字典序 keyset 条件，游标载荷携带各排序字段值（JSON 数组）与按主体/作用域/操作/规范化过滤排序/limit 绑定的 HMAC 签名，保证多列排序不漏行。
 
 ### 4.4 字段选择
 

@@ -1591,6 +1591,64 @@ func TestRegistryAuthFailureAuditClassification(t *testing.T) {
 	}
 }
 
+func TestAuthFailureAuditReasonCredentialClassification(t *testing.T) {
+	apiKey := testAPIKeyToken()
+	session := testSessionToken()
+	machine := testMachineToken()
+	metaAPIKey := RouteMeta{ID: "api.test", OperationID: "getTest", Method: http.MethodGet,
+		Path: "/api/v1/test", Surface: MetaSurfaceAPI, Auth: MetaAuthAPIKey,
+		Audit: []string{AuditTokenAuth}}
+	metaSessionOrAPIKey := metaAPIKey
+	metaSessionOrAPIKey.Auth = MetaAuthSessionOrAPIKey
+	metaMachine := metaAPIKey
+	metaMachine.Auth = MetaAuthMachineToken
+	metaInternal := metaAPIKey
+	metaInternal.Auth = MetaAuthInternalToken
+
+	req := func(headers map[string]string, cookies ...string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/test", nil)
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		for _, c := range cookies {
+			r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: c})
+		}
+		return r
+	}
+	cases := []struct {
+		name            string
+		meta            RouteMeta
+		r               *http.Request
+		wantReason      string
+		wantCredKind    string
+		wantTokenPrefix string
+		wantAudit       bool
+	}{
+		{"api_key", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + apiKey}), "invalid_api_key", "api_key", apiKey[:12], true},
+		{"session", metaSessionOrAPIKey, req(nil, session), "invalid_session", "session", "", true},
+		{"machine", metaMachine, req(map[string]string{"Authorization": "Bearer " + machine}), "invalid_machine_token", "machine_token", "", true},
+		{"internal", metaInternal, req(map[string]string{internalTokenHeader: testInternalToken()}), "invalid_internal_token", "internal_token", "", true},
+		{"mixed_api_key", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + apiKey}, "bad-session"), "mixed_credentials", "api_key", apiKey[:12], true},
+		{"mixed_machine", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + machine}, "bad-session"), "mixed_credentials", "machine_token", "", true},
+		{"mixed_internal", metaAPIKey, req(map[string]string{internalTokenHeader: testInternalToken()}, "bad-session"), "mixed_credentials", "internal_token", "", true},
+		{"missing", metaAPIKey, req(nil), "", "", "", false},
+		{"malformed_bearer", metaAPIKey, req(map[string]string{"Authorization": "Bearer cnx_short"}), "", "", "", false},
+		{"mixed_malformed", metaAPIKey, req(map[string]string{"Authorization": "Bearer cnx_short"}, "bad-session"), "", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, credKind, prefix, ok := authFailureAuditReason(tc.r, tc.meta)
+			if ok != tc.wantAudit || reason != tc.wantReason || credKind != tc.wantCredKind || prefix != tc.wantTokenPrefix {
+				t.Fatalf("got (%q,%q,%q,%v), want (%q,%q,%q,%v)",
+					reason, credKind, prefix, ok, tc.wantReason, tc.wantCredKind, tc.wantTokenPrefix, tc.wantAudit)
+			}
+			if len(prefix) > 12 || strings.Contains(prefix, apiKey[12:]) {
+				t.Fatalf("unsafe token prefix %q", prefix)
+			}
+		})
+	}
+}
+
 func TestRegistryErrorAuditSinkFailClosed(t *testing.T) {
 	logger, _ := newTestLogger(t)
 	auth := &recordingAuth{fn: func(context.Context, *http.Request, RouteMeta, AuthMethod) (Principal, error) {

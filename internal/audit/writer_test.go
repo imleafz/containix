@@ -64,6 +64,9 @@ func TestWriterAppendTxAndChainDualDialect(t *testing.T) {
 		if count != 0 {
 			t.Fatalf("rolled-back transaction leaked %d audit rows", count)
 		}
+		if base.AuditWrites.Value("success") != 0 {
+			t.Fatalf("rolled-back AppendTx counted success: %v", base.AuditWrites.Value("success"))
+		}
 		if rolledID == "" {
 			t.Fatal("missing appended id")
 		}
@@ -108,13 +111,22 @@ func TestWriterAppendTxAndChainDualDialect(t *testing.T) {
 			if row.PrevHash != prevHash {
 				t.Fatalf("row %d prev_hash = %s, want %s", i, row.PrevHash, prevHash)
 			}
-			if len(row.RowHash) != 64 || row.RowHash == prevHash {
+			if len(row.RowHash) != 64 || row.RowHash == prevHash || !VerifyRowHash(row) {
 				t.Fatalf("row %d invalid row_hash %q", i, row.RowHash)
+			}
+			// id 篡改必须破坏行哈希（ADR 0013 规范串覆盖 id）。
+			tampered := row
+			tampered.ID = "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a99"
+			if VerifyRowHash(tampered) {
+				t.Fatalf("row %d row_hash does not cover id", i)
 			}
 			if row.ResourceType == "" && row.ResourceID != "" {
 				t.Fatalf("row %d has resource_id without type", i)
 			}
 			prevHash = row.RowHash
+		}
+		if base.AuditWrites.Value("success") != 3 {
+			t.Fatalf("3 Record calls must count success=3, got %v", base.AuditWrites.Value("success"))
 		}
 		// 校验无目标资源时持久化为空字符串而非 NULL。
 		var rt, rid string
@@ -290,6 +302,213 @@ func TestWriterConcurrentAppendsDualDialect(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultObjectDenialDropPolicyDualDialect(t *testing.T) {
+	testdb.EachDialect(t, func(t *testing.T, d *testdb.DB) {
+		ctx := context.Background()
+		st := d.Open(t)
+		base := metrics.NewBaseline("test", "all", "1.27.5")
+		w, err := NewWriter(st, WriterOptions{ReplicaID: "replica-drop-default", Metrics: base})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.denialRate != DefaultObjectDenialMaxRate || w.denialBurst != DefaultObjectDenialBurst {
+			t.Fatalf("default drop policy = %v/%v, want %d/%d", w.denialRate, w.denialBurst, DefaultObjectDenialMaxRate, DefaultObjectDenialBurst)
+		}
+		for i := 0; i < 160; i++ {
+			if _, err := w.Record(ctx, Entry{Action: string(ActionObjectDenied), Details: map[string]any{"reason": "object_denied"}}); err != nil {
+				t.Fatalf("bounded drop must not fail-closed: %v", err)
+			}
+		}
+		if base.AuditDropped.Value("object_denial_flood") <= 0 {
+			t.Fatal("default policy did not drop any object_denied event")
+		}
+		var rows int
+		if err := st.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows >= 160 {
+			t.Fatalf("expected bounded drops, persisted %d/160", rows)
+		}
+
+		// 显式关闭开关时不丢弃。
+		base2 := metrics.NewBaseline("test", "all", "1.27.5")
+		w2, err := NewWriter(st, WriterOptions{ReplicaID: "replica-drop-off", Metrics: base2, DisableObjectDenialDrop: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 160; i++ {
+			if _, err := w2.Record(ctx, Entry{Action: string(ActionObjectDenied), Details: map[string]any{"reason": "object_denied"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if base2.AuditDropped.Value("object_denial_flood") != 0 {
+			t.Fatal("disabled drop policy still dropped events")
+		}
+	})
+}
+
+func TestWriterCommitMetricsAndRollbackDualDialect(t *testing.T) {
+	testdb.EachDialect(t, func(t *testing.T, d *testdb.DB) {
+		ctx := context.Background()
+		st := d.Open(t)
+		w, base := newTestWriter(t, st)
+
+		tx, err := st.Begin(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.AppendTx(ctx, tx, Entry{Action: string(ActionLoginFailed)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Commit(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if base.AuditWrites.Value("success") != 1 {
+			t.Fatalf("single committed AppendTx must count success=1, got %v", base.AuditWrites.Value("success"))
+		}
+
+		// 回滚不计 success。
+		tx2, err := st.Begin(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.AppendTx(ctx, tx2, Entry{Action: string(ActionLoginFailed)}); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx2.Rollback(ctx)
+		if base.AuditWrites.Value("success") != 1 {
+			t.Fatalf("rolled-back AppendTx counted success: %v", base.AuditWrites.Value("success"))
+		}
+
+		// WithTx 回调错误时回滚不计 success。
+		callErr := errors.New("business failure")
+		if err := w.WithTx(ctx, func(appendFn func(Entry) (string, error)) error {
+			if _, err := appendFn(Entry{Action: string(ActionLoginFailed)}); err != nil {
+				return err
+			}
+			return callErr
+		}); !errors.Is(err, callErr) {
+			t.Fatalf("WithTx error = %v", err)
+		}
+		if base.AuditWrites.Value("success") != 1 {
+			t.Fatalf("WithTx rollback counted success: %v", base.AuditWrites.Value("success"))
+		}
+
+		// 单次 Record 只计一次 success。
+		if _, err := w.Record(ctx, Entry{Action: string(ActionLoginFailed)}); err != nil {
+			t.Fatal(err)
+		}
+		if base.AuditWrites.Value("success") != 2 {
+			t.Fatalf("Record must count success once: %v", base.AuditWrites.Value("success"))
+		}
+
+		// 提交失败只计 failure，不计 success。
+		failingWriter, _ := NewWriter(failingDB{}, WriterOptions{ReplicaID: "r-fail", Metrics: base})
+		badTx := &failingCommitTx{}
+		if err := failingWriter.Commit(ctx, badTx); err == nil {
+			t.Fatal("expected commit failure")
+		}
+		if base.AuditWrites.Value("success") != 2 || base.AuditWrites.Value("failure") < 1 {
+			t.Fatalf("commit failure metrics success=%v failure=%v", base.AuditWrites.Value("success"), base.AuditWrites.Value("failure"))
+		}
+	})
+}
+
+func TestPostgresConcurrentAppendTxNoDeadlock(t *testing.T) {
+	d := testdb.Postgres(t)
+	ctx := context.Background()
+	st := d.Open(t)
+	base := metrics.NewBaseline("test", "all", "1.27.5")
+	// 共享同一 chain_id，强制并发事务竞争同一 audit_chains 行锁；
+	// 若进程内 mutex 与行锁顺序冲突会复现死锁超时。
+	chainID := "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a90"
+	w, err := NewWriter(st, WriterOptions{ChainID: chainID, ReplicaID: "replica-pg-concurrent", Metrics: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const goroutines = 8
+	const perTx = 3
+	started := make(chan struct{}, goroutines)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tx, err := st.Begin(ctx, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			started <- struct{}{}
+			<-release // 让多个事务同时持有/等待审计链行锁后再继续
+			for i := 0; i < perTx; i++ {
+				if _, err := w.AppendTx(ctx, tx, Entry{Action: string(ActionLoginFailed)}); err != nil {
+					_ = tx.Rollback(ctx)
+					errs <- err
+					return
+				}
+			}
+			if err := w.Commit(ctx, tx); err != nil {
+				errs <- err
+				return
+			}
+			errs <- nil
+		}()
+	}
+	for i := 0; i < goroutines; i++ {
+		<-started
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent AppendTx failed (possible deadlock): %v", err)
+		}
+	}
+	rows, err := st.Query(ctx, `SELECT chain_seq, prev_hash, row_hash FROM audit_logs WHERE chain_id = ? ORDER BY chain_seq`, chainID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	prev := GenesisPrevHash
+	seq := int64(0)
+	for rows.Next() {
+		var curSeq int64
+		var curPrev, curHash string
+		if err := rows.Scan(&curSeq, &curPrev, &curHash); err != nil {
+			t.Fatal(err)
+		}
+		seq++
+		if curSeq != seq || curPrev != prev || len(curHash) != 64 {
+			t.Fatalf("chain broken at seq=%d prev=%s", curSeq, curPrev)
+		}
+		prev = curHash
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if seq != goroutines*perTx {
+		t.Fatalf("rows = %d, want %d", seq, goroutines*perTx)
+	}
+}
+
+type failingCommitTx struct{}
+
+func (failingCommitTx) Exec(context.Context, string, ...any) (store.Result, error) {
+	return nil, errors.New("commit failed")
+}
+func (failingCommitTx) Query(context.Context, string, ...any) (store.Rows, error) {
+	return nil, errors.New("commit failed")
+}
+func (failingCommitTx) QueryRow(context.Context, string, ...any) store.Row {
+	return failingRow{}
+}
+func (failingCommitTx) Commit(context.Context) error   { return errors.New("commit failed") }
+func (failingCommitTx) Rollback(context.Context) error { return nil }
 
 type failingDB struct{}
 

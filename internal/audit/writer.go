@@ -21,6 +21,12 @@ import (
 // GenesisPrevHash 是 ADR 0013 规定的创世前驱（全零 SHA-256 十六进制）。
 const GenesisPrevHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
+// DefaultObjectDenialMaxRate/Burst 是安全基线 §11.1 规定的对象层 404 内部审计默认有界丢弃速率。
+const (
+	DefaultObjectDenialMaxRate = 100
+	DefaultObjectDenialBurst   = 100
+)
+
 var (
 	// ErrInvalidEntry 表示审计 Entry 未通过写入前校验（动作/严重度/结果/主体非法）。
 	ErrInvalidEntry = errors.New("audit: invalid entry")
@@ -50,17 +56,21 @@ type Entry struct {
 
 // WriterOptions 配置 Writer 的链身份、时钟、指标与有界丢弃策略。
 type WriterOptions struct {
-	ChainID             string
-	ReplicaID           string
-	Now                 func() core.Millis
-	Metrics             *metrics.Baseline
-	Logger              *slog.Logger
-	ObjectDenialMaxRate float64 // 对象层 404 审计每秒上限；<=0 表示不丢弃
-	ObjectDenialBurst   float64 // 对象层 404 审计令牌桶容量；<=0 时取 MaxRate
+	ChainID                 string
+	ReplicaID               string
+	Now                     func() core.Millis
+	Metrics                 *metrics.Baseline
+	Logger                  *slog.Logger
+	ObjectDenialMaxRate     float64 // <=0 时默认 100/s（安全基线 §11.1）
+	ObjectDenialBurst       float64 // <=0 时取速率值（默认 100）
+	DisableObjectDenialDrop bool    // 显式关闭有界丢弃（不推荐，仅测试/特殊部署）
 }
 
-// Writer 是单副本单链串行追加器；同一 Writer 的 AppendTx/Record 由互斥锁串行化，
-// 并通过 audit_chains.last_seq 条件更新（CAS）防止跨实例同链并发覆盖。
+// Writer 是按副本单链追加器。串行化由数据库行锁完成：每次追加先取得
+// audit_chains 对应行的排他锁（PostgreSQL SELECT ... FOR UPDATE；SQLite 由
+// BEGIN IMMEDIATE 写事务串行化），再按 CAS 条件更新 last_seq 并插入审计行。
+// 进程内互斥锁仅保护有界丢弃令牌桶，绝不跨越数据库调用，避免“持 mutex 等行锁”
+// 与“持行锁等 mutex”的锁反转死锁（同一业务事务多条 AppendTx 与并发事务均安全）。
 type Writer struct {
 	db           store.DB
 	chainID      string
@@ -68,9 +78,9 @@ type Writer struct {
 	now          func() core.Millis
 	metrics      *metrics.Baseline
 	logger       *slog.Logger
-	mu           sync.Mutex
-	denialBurst  float64
 	denialRate   float64
+	denialBurst  float64
+	denialMu     sync.Mutex
 	denialTokens float64
 	denialAt     time.Time
 }
@@ -101,6 +111,9 @@ func NewWriter(db store.DB, opts WriterOptions) (*Writer, error) {
 		logger = slog.New(slog.NewTextHandler(discardWriter{}, nil))
 	}
 	rate := opts.ObjectDenialMaxRate
+	if rate <= 0 && !opts.DisableObjectDenialDrop {
+		rate = DefaultObjectDenialMaxRate
+	}
 	burst := opts.ObjectDenialBurst
 	if rate > 0 && burst <= 0 {
 		burst = rate
@@ -130,7 +143,8 @@ func (w *Writer) ChainID() string { return w.chainID }
 func (w *Writer) ReplicaID() string { return w.replicaID }
 
 // AppendTx 在调用方已有的数据库事务中追加一条审计行（与业务变更同事务、同提交/回滚）。
-// 返回新审计行 ID；校验或链写入失败立即返回错误，由调用方回滚业务事务（fail-closed）。
+// 本方法不记成功指标；事务真正提交成功后由 Writer.Commit（或调用方提交后显式
+// RecordCommitted）计数，回滚与提交失败绝不计 success（fail-closed）。
 func (w *Writer) AppendTx(ctx context.Context, tx store.Tx, entry Entry) (string, error) {
 	if tx == nil {
 		return "", ErrInvalidEntry
@@ -138,8 +152,52 @@ func (w *Writer) AppendTx(ctx context.Context, tx store.Tx, entry Entry) (string
 	return w.append(ctx, tx, entry)
 }
 
+// Commit 提交包含 AppendTx 业务审计的事务，并仅在提交成功后记一次 success 指标；
+// 提交失败记一次 failure 指标并返回原始错误。业务调用方应以本方法替代直接 tx.Commit。
+func (w *Writer) Commit(ctx context.Context, tx store.Tx) error {
+	if tx == nil {
+		return errors.New("audit: nil transaction")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		if w.metrics != nil {
+			w.metrics.AuditWrites.Inc("failure")
+		}
+		w.logger.Error("audit transaction commit failed",
+			"event", "audit.write_failed", "phase", "commit",
+			"error_class", errorClass(err), "chain_id", w.chainID,
+		)
+		return err
+	}
+	if w.metrics != nil {
+		w.metrics.AuditWrites.Inc("success")
+	}
+	return nil
+}
+
+// WithTx 在单一事务中执行 fn 提供的 AppendTx 写入，成功提交后记一次 success，
+// fn 返回错误或提交失败时回滚且不记 success。
+func (w *Writer) WithTx(ctx context.Context, fn func(append func(Entry) (string, error)) error) error {
+	if w == nil || w.db == nil {
+		return ErrInvalidEntry
+	}
+	tx, err := w.db.Begin(ctx, nil)
+	if err != nil {
+		w.recordFailure(Entry{}, "begin", err)
+		return err
+	}
+	appendFn := func(entry Entry) (string, error) {
+		return w.AppendTx(ctx, tx, entry)
+	}
+	if err := fn(appendFn); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	return w.Commit(ctx, tx)
+}
+
 // Record 以独立事务同步写入一条安全事件。
-// 失败返回错误（网关据此 fail-closed 返回 503），并记不可采样 ERROR 日志与失败指标。
+// 成功指标仅在事务提交成功后增加一次；失败返回错误（网关据此 fail-closed 返回 503），
+// 并记不可采样 ERROR 日志与 failure 指标。
 func (w *Writer) Record(ctx context.Context, entry Entry) (string, error) {
 	if w == nil || w.db == nil {
 		if w != nil && w.metrics != nil {
@@ -147,8 +205,10 @@ func (w *Writer) Record(ctx context.Context, entry Entry) (string, error) {
 		}
 		return "", ErrInvalidEntry
 	}
-	if _, err := w.checkDrop(entry); err != nil {
+	if dropped, err := w.checkDrop(entry); err != nil {
 		return "", err
+	} else if dropped {
+		return "", nil // 按有界丢弃策略显式丢弃，不视为写入失败
 	}
 	tx, err := w.db.Begin(ctx, nil)
 	if err != nil {
@@ -180,8 +240,8 @@ func (w *Writer) checkDrop(entry Entry) (bool, error) {
 	if w.denialRate <= 0 || entry.Action != string(ActionObjectDenied) {
 		return false, nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.denialMu.Lock()
+	defer w.denialMu.Unlock()
 	now := time.Now()
 	elapsed := now.Sub(w.denialAt).Seconds()
 	if elapsed > 0 {
@@ -192,7 +252,7 @@ func (w *Writer) checkDrop(entry Entry) (bool, error) {
 		if w.metrics != nil {
 			w.metrics.AuditDropped.Inc("object_denial_flood")
 		}
-		return true, ErrAuditDropped
+		return true, nil
 	}
 	w.denialTokens--
 	return false, nil
@@ -217,17 +277,17 @@ func errorClass(err error) string {
 		return "chain_conflict"
 	case errors.Is(err, ErrInvalidEntry):
 		return "invalid_entry"
-	case errors.Is(err, sql.ErrNoRows):
+	case errors.Is(err, store.ErrNoRows), errors.Is(err, sql.ErrNoRows):
 		return "chain_missing"
 	default:
 		return "storage_error"
 	}
 }
 
+// append 仅在事务内写审计行，不触碰成功指标，也不持有进程内链互斥锁。
+// 数据库行锁顺序固定为 audit_chains(chain_id) → audit_logs(chain_id, chain_seq)，
+// 保证同一事务多次追加与并发事务不会锁反转。
 func (w *Writer) append(ctx context.Context, tx store.Tx, entry Entry) (string, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	clean, err := w.prepare(entry)
 	if err != nil {
 		if w.metrics != nil {
@@ -239,11 +299,15 @@ func (w *Writer) append(ctx context.Context, tx store.Tx, entry Entry) (string, 
 	if err := w.ensureChain(ctx, tx, clean.createdAt); err != nil {
 		return "", err
 	}
+	lockSuffix := ""
+	if w.db.Dialect() == store.DialectPostgres {
+		lockSuffix = " FOR UPDATE"
+	}
 	var lastSeq int64
 	if err := tx.QueryRow(ctx,
-		`SELECT last_seq FROM audit_chains WHERE chain_id = ?`, w.chainID,
+		`SELECT last_seq FROM audit_chains WHERE chain_id = ?`+lockSuffix, w.chainID,
 	).Scan(&lastSeq); err != nil {
-		return "", fmt.Errorf("audit: load chain seq: %w", err)
+		return "", fmt.Errorf("audit: lock chain seq: %w", err)
 	}
 	seq := lastSeq + 1
 	prevHash := GenesisPrevHash
@@ -266,7 +330,7 @@ func (w *Writer) append(ctx context.Context, tx store.Tx, entry Entry) (string, 
 		return "", ErrChainConflict
 	}
 
-	rowHash := computeRowHash(w.chainID, seq, prevHash, clean)
+	rowHash := computeRowHash(clean.id, w.chainID, seq, prevHash, clean)
 	_, err = tx.Exec(ctx,
 		`INSERT INTO audit_logs (
 			id, chain_id, chain_seq, prev_hash, row_hash,
@@ -281,9 +345,6 @@ func (w *Writer) append(ctx context.Context, tx store.Tx, entry Entry) (string, 
 	)
 	if err != nil {
 		return "", fmt.Errorf("audit: insert log row: %w", err)
-	}
-	if w.metrics != nil {
-		w.metrics.AuditWrites.Inc("success")
 	}
 	return clean.id, nil
 }
@@ -398,12 +459,12 @@ func (w *Writer) ensureChain(ctx context.Context, tx store.Tx, now int64) error 
 }
 
 // computeRowHash 按 ADR 0013 计算规范行哈希：
-// SHA-256(规范字段串联 + "\x00" + prev_hash) 的小写十六进制。
-// 字段按固定顺序以长度前缀编码，避免分隔符歧义。
-func computeRowHash(chainID string, seq int64, prevHash string, p preparedEntry) string {
+// SHA-256(规范字段长度前缀串联（含 id）+ "\x00" + prev_hash) 的小写十六进制。
+// 字段按固定顺序以长度前缀编码，避免分隔符歧义；id 纳入覆盖以检测主键篡改。
+func computeRowHash(id, chainID string, seq int64, prevHash string, p preparedEntry) string {
 	var b strings.Builder
 	fields := []string{
-		chainID, fmt.Sprintf("%d", seq),
+		id, chainID, fmt.Sprintf("%d", seq),
 		fmt.Sprintf("%d", p.occurredAt), fmt.Sprintf("%d", p.createdAt),
 		p.action, p.severity, p.outcome, p.actorType,
 		stringOrEmpty(p.actorID), stringOrEmpty(p.teamID), stringOrEmpty(p.envID),
@@ -416,6 +477,31 @@ func computeRowHash(chainID string, seq int64, prevHash string, p preparedEntry)
 	b.WriteString(prevHash)
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
+}
+
+// VerifyRowHash 按 ADR 0013 规范串重算给定审计行的 row_hash（供完整性校验与测试使用）。
+func VerifyRowHash(item LogDTO) bool {
+	details, err := MarshalDetails(item.Details)
+	if err != nil {
+		return false
+	}
+	p := preparedEntry{
+		id:           item.ID,
+		occurredAt:   int64(item.OccurredAt),
+		createdAt:    int64(item.CreatedAt),
+		action:       item.Action,
+		severity:     item.Severity,
+		outcome:      item.Outcome,
+		actorType:    item.ActorType,
+		actorID:      nullableString(item.ActorID),
+		teamID:       nullableString(item.TeamID),
+		envID:        nullableString(item.EnvID),
+		resourceType: item.ResourceType,
+		resourceID:   item.ResourceID,
+		details:      details,
+		requestID:    item.RequestID,
+	}
+	return computeRowHash(item.ID, item.ChainID, item.ChainSeq, item.PrevHash, p) == item.RowHash
 }
 
 func stringOrEmpty(v any) string {
