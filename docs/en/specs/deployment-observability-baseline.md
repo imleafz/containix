@@ -15,7 +15,7 @@
 - The only persistent sources of truth are the database (SQLite or PostgreSQL) and shared `STORAGE_DIR`; in-process caches are bounded, non-authoritative optimizations only (ADR 0006/0014).
 - The application has two binaries: `containix` (server roles `api`/`worker`/`all`) and `containix-agent` (outbound-only node agent).
 - An "HA/multi-process signal" follows section 2 of the [Non-Functional Capability Decision Table](./non-functional-decisions.md): any of `CONTAINIX_HA_ENABLED=true`, non-empty `CONTAINIX_INTERNAL_URL`, non-empty `CONTAINIX_INTERNAL_TOKEN`, or `CONTAINIX_ROLE` being `api`/`worker` (role split).
-- "Module gate" means `system_settings.document.modules.*`; modules default to off and are landed by #68/#121; gated routes return the same 404 as unregistered routes before authentication (ADR 0017/0019).
+- "Module gate" means `system_settings.document.modules.*`; #68 landed the default all-off document and the fail-closed `httpx.ModuleGate` (missing rows, read failures, corrupt documents and unknown modules all behave as disabled), and gated routes return the same 404 as unregistered routes before authentication (ADR 0017/0019); #121 continues branding/login configuration.
 
 ### 1.2 Scope
 

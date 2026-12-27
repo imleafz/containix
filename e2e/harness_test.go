@@ -25,6 +25,7 @@ import (
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/server"
+	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/testutil/fakedocker"
 	"github.com/imleafz/containix/internal/testutil/fakehelm"
@@ -305,7 +306,11 @@ func NewAppFixture(t testing.TB, opts ...FixtureOption) *Fixture {
 		db := testdb.SQLite(t)
 		st := db.Open(t)
 		f.Store = st
-		serverOpts = append(serverOpts, server.WithDB(st))
+		settingsSvc, err := settings.NewService(st)
+		if err != nil {
+			t.Fatalf("fixture: settings service: %v", err)
+		}
+		serverOpts = append(serverOpts, server.WithDB(st), server.WithSettingsService(settingsSvc))
 	}
 	serverOpts = append(serverOpts, cfg.srvOpts...)
 	if len(cfg.routes) > 0 {

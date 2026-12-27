@@ -15,7 +15,7 @@
 - 唯一持久事实源是数据库（SQLite 或 PostgreSQL）与共享 `STORAGE_DIR`；进程内缓存只能是有界、非权威优化（ADR 0006/0014）。
 - 应用形态只有两个二进制：`containix`（服务端，角色 `api`/`worker`/`all`）与 `containix-agent`（仅出站节点 Agent）。
 - “HA/多进程信号”沿用 [非功能能力决策表](./non-functional-decisions.md) 第 2 节：`CONTAINIX_HA_ENABLED=true`、`CONTAINIX_INTERNAL_URL` 非空、`CONTAINIX_INTERNAL_TOKEN` 非空或 `CONTAINIX_ROLE` 为 `api`/`worker`（角色拆分）任一成立。
-- “模块门控”指 `system_settings.document.modules.*`；默认全部关闭的模块由 #68/#121 落地，路由在认证前返回与未注册路由相同的 404（ADR 0017/0019）。
+- “模块门控”指 `system_settings.document.modules.*`；#68 已落地默认全部关闭的文档与 fail-closed `httpx.ModuleGate`（行缺失/读取失败/损坏文档/未知模块均按关闭处理），路由在认证前返回与未注册路由相同的 404（ADR 0017/0019）；#121 继续品牌/登录配置。
 
 ### 1.2 范围
 

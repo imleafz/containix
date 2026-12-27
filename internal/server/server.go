@@ -31,6 +31,7 @@ import (
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
+	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/ui"
 	"github.com/imleafz/containix/internal/ui/csrf"
 	"github.com/imleafz/containix/internal/ui/layout"
@@ -47,6 +48,7 @@ type serverOptions struct {
 	baseline     *metrics.Baseline
 	gates        httpx.GateServices
 	identity     *identity.Service
+	settings     *settings.Service
 	routeSetup   func(*httpx.Registry) error
 	assets       *ui.Assets
 }
@@ -84,6 +86,12 @@ func WithGateServices(gs httpx.GateServices) Option {
 // Cookie 失效清理器与 /api/v1/auth/* 服务实现。app.NewWithStore 组合根自动注入。
 func WithIdentity(svc *identity.Service) Option {
 	return func(o *serverOptions) { o.identity = svc }
+}
+
+// WithSettingsService 注入系统设置 service（页面/API 共用），并在未显式注入
+// ModuleGate 时作为默认 httpx.ModuleGate 接入网关（认证/限流前 fail-closed 404）。
+func WithSettingsService(svc *settings.Service) Option {
+	return func(o *serverOptions) { o.settings = svc }
 }
 
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
@@ -207,6 +215,9 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	})
 
 	gateServices := so.gates
+	if gateServices.ModuleGate == nil && so.settings != nil {
+		gateServices.ModuleGate = so.settings
+	}
 	// RateLimiter 未注入是 #54 落地前的临时占位（不计数）；#54 上线后生产组合根必须在
 	// 启动时强制校验 gateServices.RateLimiter != nil（未配置则 fail-closed）并注入真实限流器。
 	if gateServices.Authenticator == nil && so.identity != nil {
@@ -268,7 +279,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 
 	var routes http.Handler = reg
 	if cfg.Role.ServesUsers() {
-		if err := registerAPIRoutes(reg, so.identity); err != nil {
+		if err := registerAPIRoutes(reg, so.identity, so.settings); err != nil {
 			return nil, err
 		}
 		if err := registerUIRoutes(reg, uiDeps, log); err != nil {
@@ -319,14 +330,19 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 // RegisterAPIRoutes 注册全部进入公开 OpenAPI 契约的业务路由（api/sse/ws/machine）。
 // newRuntime 与 #62 的 tools/openapigen、tools/openapicheck 共用这一入口，避免维护
 // 第二份路由清单；下游新增 API 路由须同时调用 contract.MustRegister 注册契约描述符。
-// 认证路由以 nil 服务注册（供契约生成/校验读取完整 RouteMeta）；生产组合根通过
-// registerAPIRoutes 注入 identity.Service。
+// 认证/设置路由以 nil 服务注册（供契约生成/校验读取完整 RouteMeta）；生产组合根通过
+// registerAPIRoutes 注入 identity.Service 与 settings.Service。
 func RegisterAPIRoutes(reg *httpx.Registry) error {
 	return api.Register(reg)
 }
 
-func registerAPIRoutes(reg *httpx.Registry, identitySvc *identity.Service) error {
-	return api.RegisterWithIdentity(reg, identitySvc)
+func registerAPIRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
+	return api.RegisterWithServices(reg, identitySvc, settingsSvc)
+}
+
+// RegisterAPIRoutesWithSettings 在测试/工具中只注入 settings.Service 注册公开 API 路由。
+func RegisterAPIRoutesWithSettings(reg *httpx.Registry, settingsSvc *settings.Service) error {
+	return api.RegisterWithServices(reg, nil, settingsSvc)
 }
 
 type discardWriter struct{}
