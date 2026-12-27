@@ -822,28 +822,48 @@ func TestEnumerationTimingDummyAndKDFConcurrency(t *testing.T) {
 	env.fh.delay = 20 * time.Millisecond
 	env.fh.reset()
 
-	startUnknown := time.Now()
-	_, errUnknown := env.svc.Login(env.ctx, "nobody@example.com", "wrong password value")
-	unknownDur := time.Since(startUnknown)
-	startWrong := time.Now()
-	_, errWrong := env.svc.Login(env.ctx, "timing@example.com", "wrong password value")
-	wrongDur := time.Since(startWrong)
-	if errUnknown == nil || errWrong == nil || errUnknown.Code != core.CodeUnauthenticated || errWrong.Code != core.CodeUnauthenticated {
-		t.Fatalf("login errors = %+v / %+v", errUnknown, errWrong)
+	// 每次登录都经过同一 dummy/真实 Argon2id 延迟；在共享 CI 机器上取多次最小值，
+	// 避免单次调度抖动造成假失败，同时仍断言两条路径都实际执行了 KDF。
+	const timingRuns = 3
+	var minUnknown, minWrong time.Duration
+	for i := 0; i < timingRuns; i++ {
+		startUnknown := time.Now()
+		_, errUnknown := env.svc.Login(env.ctx, "nobody@example.com", "wrong password value")
+		unknownDur := time.Since(startUnknown)
+		if errUnknown == nil || errUnknown.Code != core.CodeUnauthenticated {
+			t.Fatalf("unknown email login error = %+v", errUnknown)
+		}
+		startWrong := time.Now()
+		_, errWrong := env.svc.Login(env.ctx, "timing@example.com", "wrong password value")
+		wrongDur := time.Since(startWrong)
+		if errWrong == nil || errWrong.Code != core.CodeUnauthenticated {
+			t.Fatalf("wrong password login error = %+v", errWrong)
+		}
+		if i == 0 || unknownDur < minUnknown {
+			minUnknown = unknownDur
+		}
+		if i == 0 || wrongDur < minWrong {
+			minWrong = wrongDur
+		}
 	}
-	if unknownDur < 15*time.Millisecond || wrongDur < 15*time.Millisecond {
-		t.Fatalf("login KDF skipped: unknown=%s wrong=%s", unknownDur, wrongDur)
+	if minUnknown < 15*time.Millisecond || minWrong < 15*time.Millisecond {
+		t.Fatalf("login KDF skipped: unknown=%s wrong=%s", minUnknown, minWrong)
 	}
-	diff := unknownDur - wrongDur
+	diff := minUnknown - minWrong
 	if diff < 0 {
 		diff = -diff
 	}
 	if diff > 30*time.Millisecond {
-		t.Fatalf("unknown vs wrong-password timing diverged: unknown=%s wrong=%s", unknownDur, wrongDur)
+		t.Fatalf("unknown vs wrong-password timing diverged: unknown=%s wrong=%s", minUnknown, minWrong)
 	}
 	calls := env.fh.verifyCallList()
-	if len(calls) != 2 || calls[0] != env.fh.dummy() || calls[1] == env.fh.dummy() {
-		t.Fatalf("dummy verification contract broken: calls=%d", len(calls))
+	if len(calls) != 2*timingRuns {
+		t.Fatalf("dummy verification call count = %d, want %d", len(calls), 2*timingRuns)
+	}
+	for i := 0; i < len(calls); i += 2 {
+		if calls[i] != env.fh.dummy() || calls[i+1] == env.fh.dummy() {
+			t.Fatalf("dummy verification contract broken at pair %d", i/2)
+		}
 	}
 	events := env.audit.snapshot()
 	auditJSON, _ := json.Marshal(events)
