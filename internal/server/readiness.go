@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
+	"github.com/imleafz/containix/internal/storage"
 )
 
 // Pinger 是 /ready 数据库连通性检查依赖（internal/store.DB 满足该接口）。
@@ -263,69 +263,12 @@ func classifyProbeError(err error) string {
 	}
 }
 
-// probeStorageDir 在 dir 下创建唯一临时文件、写入并 fsync、读回校验、删除；
-// 不覆盖业务文件，任何失败/取消路径都清理临时文件；通过步骤间 ctx 检查实现
-// 可取消探测，不遗留后台 goroutine 或临时文件。
+// probeStorageDir 复用 internal/storage 的写探测：在 dir 下创建唯一临时文件、
+// 写入并 fsync、读回校验、删除；不覆盖业务文件，任何失败/取消路径都清理临时文件；
+// 通过步骤间 ctx 检查实现可取消探测，不遗留后台 goroutine 或临时文件；错误不含路径。
 func probeStorageDir(ctx context.Context, dir string) error {
 	if dir == "" {
 		return errors.New("storage dir is empty")
 	}
-	return writeReadDeleteProbe(ctx, dir)
-}
-
-func writeReadDeleteProbe(ctx context.Context, dir string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".containix-ready-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	closed := false
-	removed := false
-	defer func() {
-		if !closed {
-			_ = f.Close()
-		}
-		if !removed {
-			_ = os.Remove(name)
-		}
-	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	payload := []byte("containix-ready-probe\n")
-	if _, err := f.Write(payload); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		closed = true
-		return err
-	}
-	closed = true
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	got, err := os.ReadFile(name)
-	if err != nil {
-		return err
-	}
-	if string(got) != string(payload) {
-		return errors.New("storage probe read-back mismatch")
-	}
-	if err := os.Remove(name); err != nil {
-		return err
-	}
-	removed = true
-	return nil
+	return storage.ProbeDir(ctx, dir)
 }
