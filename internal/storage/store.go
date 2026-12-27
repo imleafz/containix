@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/imleafz/containix/internal/core"
 )
@@ -36,6 +38,43 @@ type Object struct {
 	Size        int64
 	ETag        string
 	Data        []byte
+}
+
+// ObjectStream 是 OpenObject 返回的受控流式读取句柄（实现 io.ReadSeekCloser）。
+// 调用方必须在使用完毕后关闭；元数据与 ReadObject 一致（无 ETag，流式读取不预读全文）。
+type ObjectStream struct {
+	Key         string
+	Kind        Kind
+	Name        string
+	Access      AccessClass
+	ContentType string
+	Size        int64
+	ModTime     time.Time
+	file        *os.File
+}
+
+// Read 实现 io.Reader。
+func (o *ObjectStream) Read(p []byte) (int, error) {
+	if o == nil || o.file == nil {
+		return 0, ErrClosed
+	}
+	return o.file.Read(p)
+}
+
+// Seek 实现 io.Seeker。
+func (o *ObjectStream) Seek(offset int64, whence int) (int64, error) {
+	if o == nil || o.file == nil {
+		return 0, ErrClosed
+	}
+	return o.file.Seek(offset, whence)
+}
+
+// Close 实现 io.Closer；重复调用返回底层 *os.File 的关闭结果。
+func (o *ObjectStream) Close() error {
+	if o == nil || o.file == nil {
+		return nil
+	}
+	return o.file.Close()
 }
 
 // Store 是 STORAGE_DIR 上的并发安全文件存储句柄。
@@ -151,7 +190,10 @@ func (s *Store) writeKey(ctx context.Context, key string, r io.Reader, maxBytes 
 }
 
 // Open 返回经严格校验且消除符号链接 TOCTOU 的只读文件句柄（调用方负责关闭）。
-// 该接口不执行鉴权；面向用户读取请使用 ReadObject。
+//
+// 该低层接口不执行任何鉴权，仅供已完成鉴权的内部调用或受控服务层使用；
+// 面向头像/品牌素材等用户可触达读取必须使用 ReadObject 或 OpenObject（按类别
+// 要求业务鉴权回调），不得直接用 Open 绕过鉴权。
 func (s *Store) Open(key string) (*os.File, error) {
 	if err := s.rlock(); err != nil {
 		return nil, err
@@ -173,28 +215,8 @@ func (s *Store) Open(key string) (*os.File, error) {
 //   - 返回内容、Content-Type（由服务端扩展名决定）、大小与强 ETag（内容 SHA-256）；
 //   - 缺失对象返回 ErrNotFound，符号链接/非普通文件/篡改内容返回对应哨兵错误，不泄露路径。
 func (s *Store) ReadObject(ctx context.Context, kind Kind, key string, authorize Authorizer) (*Object, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	parsed, err := ParseObjectKey(key)
+	parsed, err := authorizeObjectRead(ctx, kind, key, authorize)
 	if err != nil {
-		return nil, err
-	}
-	if parsed.Kind != kind {
-		return nil, ErrInvalidKey
-	}
-	if kind.Access() != AccessPublic || authorize != nil {
-		if authorize == nil {
-			return nil, ErrAccessDenied
-		}
-		if err := authorize(ctx, kind, key); err != nil {
-			return nil, ErrAccessDenied
-		}
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := s.rlock(); err != nil {
@@ -224,6 +246,74 @@ func (s *Store) ReadObject(ctx context.Context, kind Kind, key string, authorize
 		ETag:        `"` + hex.EncodeToString(sum[:]) + `"`,
 		Data:        data,
 	}, nil
+}
+
+// OpenObject 是带业务鉴权回调的受控流式读取接口（供大对象/下载使用）：
+// 校验规则与 ReadObject 完全一致（对象键/类别匹配 + 公开/已认证/资源授权回调 +
+// 符号链接/非普通文件拒绝），返回实现 io.ReadSeekCloser 的 ObjectStream，调用方
+// 负责 Close。流式读取不预读全量内容，因此不计算 ETag；需要强 ETag 的图片素材
+// 请使用 ReadObject。
+func (s *Store) OpenObject(ctx context.Context, kind Kind, key string, authorize Authorizer) (*ObjectStream, error) {
+	parsed, err := authorizeObjectRead(ctx, kind, key, authorize)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.rlock(); err != nil {
+		return nil, err
+	}
+	defer s.mu.RUnlock()
+	f, err := s.openSecureFile(parsed)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, ErrIO
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, ErrNotRegular
+	}
+	return &ObjectStream{
+		Key:         parsed.Key,
+		Kind:        parsed.Kind,
+		Name:        parsed.Name,
+		Access:      kind.Access(),
+		ContentType: contentTypeForExtension(parsed.Extension),
+		Size:        info.Size(),
+		ModTime:     info.ModTime(),
+		file:        f,
+	}, nil
+}
+
+// authorizeObjectRead 统一校验对象键/类别与访问类别鉴权回调，并检查上下文。
+func authorizeObjectRead(ctx context.Context, kind Kind, key string, authorize Authorizer) (ParsedKey, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ParsedKey{}, err
+	}
+	parsed, err := ParseObjectKey(key)
+	if err != nil {
+		return ParsedKey{}, err
+	}
+	if parsed.Kind != kind {
+		return ParsedKey{}, ErrInvalidKey
+	}
+	if kind.Access() != AccessPublic || authorize != nil {
+		if authorize == nil {
+			return ParsedKey{}, ErrAccessDenied
+		}
+		if err := authorize(ctx, kind, key); err != nil {
+			return ParsedKey{}, ErrAccessDenied
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return ParsedKey{}, err
+	}
+	return parsed, nil
 }
 
 // Delete 删除一个合法对象键对应的普通文件；失败清理孤儿文件或旧素材替换时使用。
@@ -364,17 +454,17 @@ func ReadBounded(ctx context.Context, r io.Reader, maxBytes int64) ([]byte, erro
 	}
 }
 
-func checkDeclaredSize(contentLength, maxBytes int64) error {
+// CheckDeclaredSize 校验声明的 Content-Length 是否超过端点上限；-1（未知）视为合法，
+// 小于 -1 的非法长度返回 ErrInvalidArgument，超过上限返回 ErrTooLarge。
+func CheckDeclaredSize(contentLength, maxBytes int64) error {
 	if maxBytes <= 0 {
 		return ErrInvalidArgument
+	}
+	if contentLength < -1 {
+		return fmt.Errorf("%w: content length must be -1 or non-negative", ErrInvalidArgument)
 	}
 	if contentLength > maxBytes {
 		return ErrTooLarge
 	}
 	return nil
-}
-
-// CheckDeclaredSize 校验声明的 Content-Length 是否超过端点上限；-1（未知）视为合法。
-func CheckDeclaredSize(contentLength, maxBytes int64) error {
-	return checkDeclaredSize(contentLength, maxBytes)
 }

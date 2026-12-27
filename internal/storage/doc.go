@@ -36,6 +36,17 @@
 // 依赖其安全属性（它会跟随根内符号链接）。其他平台提供基于 os.Root + 逐组件
 // Lstat 的编译兼容回退实现，安全性弱于 Linux/macOS 路径。公共代码不使用 unsafe。
 //
+// 最终文件以 O_NONBLOCK|O_NOCTTY|O_NOFOLLOW 打开并立即 fstat 检查普通文件类型，
+// FIFO/设备文件即使在校验后被替换也会立即返回 ErrNotRegular，不会在持有
+// Store 读锁或就绪探测锁期间阻塞。
+//
+// 受控读取分为 ReadObject（有界读入并返回服务端 Content-Type 与强 ETag）与
+// OpenObject（同一鉴权回调校验下的流式 io.ReadSeekCloser）；底层 Open 仅做
+// 对象键与路径安全校验、不执行鉴权，仅供已完成鉴权的内部/服务层调用，不得
+// 用于绕过公开/已认证/资源授权回调。其他平台为基于 os.Root + 逐组件 Lstat 的
+// 编译兼容弱回退，不保证消除 TOCTOU；生产路径以 Linux/macOS 的 no-follow fd
+// 实现为准。
+//
 // 所有公开错误均为不包含宿主路径或对象路径的哨兵错误（可用 errors.Is 判断），
 // 调用方不得在日志/响应中附加内部路径。
 //

@@ -156,6 +156,9 @@ func TestReadBoundedAndDeclaredSize(t *testing.T) {
 	if err := CheckDeclaredSize(1, 0); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("non-positive limit = %v", err)
 	}
+	if err := CheckDeclaredSize(-2, 10); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("content length below -1 = %v, want ErrInvalidArgument", err)
+	}
 	got, err := ReadBounded(ctx, bytes.NewReader([]byte("12345")), 5)
 	if err != nil || string(got) != "12345" {
 		t.Fatalf("ReadBounded exact = %q, %v", got, err)

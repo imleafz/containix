@@ -177,7 +177,8 @@ func openReadStepwise(rootFD int, rel string) (int, error) {
 	if err != nil {
 		return -1, classifyAtError(rootFD, subdir, err)
 	}
-	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(dirFD, name,
+		unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		mapped := classifyAtError(dirFD, name, err)
 		_ = unix.Close(dirFD)
@@ -185,6 +186,67 @@ func openReadStepwise(rootFD int, rel string) (int, error) {
 	}
 	_ = unix.Close(dirFD)
 	return fd, nil
+}
+
+// openRegularNoFollowAt 以 O_NONBLOCK|O_NOFOLLOW 打开最终文件并立即用 fstat 拒绝 FIFO、
+// 设备、目录等非普通文件：即使路径在检查后被替换为 FIFO 也不会阻塞（普通文件忽略
+// O_NONBLOCK），因此调用方可以在持有 Store.mu.RLock 或探测锁期间安全调用。
+func openRegularNoFollowAt(dirFD int, name string) (int, error) {
+	fd, err := unix.Openat(dirFD, name,
+		unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, classifyAtError(dirFD, name, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, mapUnixError(err)
+	}
+	if !isRegularStat(&st) {
+		_ = unix.Close(fd)
+		return -1, ErrNotRegular
+	}
+	return fd, nil
+}
+
+// readRegularFileAt 读取一个普通文件（最多 maxBytes）；FIFO/设备等非普通文件立即返回
+// ErrNotRegular，不阻塞 ProbeDir 读回路径。
+func readRegularFileAt(dirFD int, name string, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, ErrInvalidArgument
+	}
+	fd, err := openRegularNoFollowAt(dirFD, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	out := make([]byte, 0, minInt(maxBytes, 4096))
+	chunk := make([]byte, 4096)
+	for {
+		nr, rerr := unix.Read(fd, chunk)
+		if nr > 0 {
+			if len(out)+nr > maxBytes {
+				return nil, ErrIO
+			}
+			out = append(out, chunk[:nr]...)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, unix.EINTR) {
+				continue
+			}
+			return nil, mapUnixError(rerr)
+		}
+		if nr == 0 {
+			return out, nil
+		}
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (s *Store) writePlatform(ctx context.Context, parsed ParsedKey, r io.Reader, maxBytes int64) (int64, error) {
@@ -297,19 +359,11 @@ func (s *Store) deletePlatform(parsed ParsedKey) error {
 		return err
 	}
 	defer func() { _ = unix.Close(dirFD) }()
-	fd, err := unix.Openat(dirFD, parsed.Name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openRegularNoFollowAt(dirFD, parsed.Name)
 	if err != nil {
-		return classifyAtError(dirFD, parsed.Name, err)
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return mapUnixError(err)
+		return err
 	}
 	_ = unix.Close(fd)
-	if !isRegularStat(&st) {
-		return ErrNotRegular
-	}
 	if err := unix.Unlinkat(dirFD, parsed.Name, 0); err != nil {
 		return classifyAtError(dirFD, parsed.Name, err)
 	}
@@ -412,33 +466,10 @@ func ProbeDir(ctx context.Context, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rfd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	got, err := readRegularFileAt(dirFD, name, len(payload))
 	if err != nil {
-		return mapUnixError(err)
+		return err
 	}
-	readBuf := make([]byte, len(payload)+1)
-	got := make([]byte, 0, len(payload))
-	for {
-		nr, rerr := unix.Read(rfd, readBuf)
-		if nr > 0 {
-			if len(got)+nr > len(payload) {
-				_ = unix.Close(rfd)
-				return ErrIO
-			}
-			got = append(got, readBuf[:nr]...)
-		}
-		if rerr != nil {
-			if errors.Is(rerr, unix.EINTR) {
-				continue
-			}
-			_ = unix.Close(rfd)
-			return mapUnixError(rerr)
-		}
-		if nr == 0 {
-			break
-		}
-	}
-	_ = unix.Close(rfd)
 	if string(got) != string(payload) {
 		return ErrIO
 	}

@@ -86,7 +86,7 @@ func (s *Store) openPlatform(key string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, ErrNotRegular
 	}
-	f, err := s.lexical.OpenFile(key, os.O_RDONLY, 0)
+	f, err := s.lexical.OpenFile(key, os.O_RDONLY|openReadFlagsFallback, 0)
 	if err != nil {
 		return nil, mapOSError(err)
 	}
@@ -204,13 +204,14 @@ func ProbeDir(ctx context.Context, dir string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, err := cleanAbsDirPath(dir); err != nil {
+	clean, err := cleanAbsDirPath(dir)
+	if err != nil {
 		return ErrInvalidRoot
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, probeFilePrefix+"*")
+	f, err := os.CreateTemp(clean, probeFilePrefix+"*")
 	if err != nil {
 		return mapOSError(err)
 	}
@@ -243,7 +244,21 @@ func ProbeDir(ctx context.Context, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	got, err := os.ReadFile(name)
+	rf, err := os.OpenFile(name, os.O_RDONLY|openReadFlagsFallback, 0)
+	if err != nil {
+		return mapOSError(err)
+	}
+	st, err := rf.Stat()
+	if err != nil {
+		_ = rf.Close()
+		return mapOSError(err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = rf.Close()
+		return ErrNotRegular
+	}
+	got, err := io.ReadAll(io.LimitReader(rf, int64(len(payload))+1))
+	_ = rf.Close()
 	if err != nil {
 		return mapOSError(err)
 	}

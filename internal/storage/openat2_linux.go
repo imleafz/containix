@@ -12,7 +12,8 @@ import (
 // 一次性解析整条相对路径；内核/文件系统不支持时回退到逐级 openat+O_NOFOLLOW。
 func openReadNoFollow(rootFD int, rel string) (int, error) {
 	how := &unix.OpenHow{
-		Flags:   uint64(unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW),
+		Flags: uint64(unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW |
+			unix.O_NONBLOCK | unix.O_NOCTTY),
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
 	}
 	for attempt := 0; attempt < 3; attempt++ {

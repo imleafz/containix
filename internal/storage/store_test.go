@@ -144,6 +144,42 @@ func TestPutReadRoundTripAndPermissions(t *testing.T) {
 		obj.Name != parsed.Name || obj.Kind != KindAvatar || obj.Key != key {
 		t.Fatalf("unexpected object metadata: %+v", obj)
 	}
+	// OpenObject 同样要求鉴权回调并支持流式/Seek 读取。
+	if _, err := s.OpenObject(ctx, KindAvatar, key, nil); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("OpenObject without authorizer = %v", err)
+	}
+	if _, err := s.OpenObject(ctx, KindAvatar, key, func(context.Context, Kind, string) error {
+		return errors.New("denied")
+	}); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("OpenObject denied = %v", err)
+	}
+	stream, err := s.OpenObject(ctx, KindAvatar, key, func(context.Context, Kind, string) error { return nil })
+	if err != nil {
+		t.Fatalf("OpenObject: %v", err)
+	}
+	if stream.ContentType != "image/png" || stream.Size != int64(len(pngData)) ||
+		stream.Access != AccessAuthenticated || stream.Key != key || stream.Name != parsed.Name ||
+		stream.Kind != KindAvatar || stream.ModTime.IsZero() {
+		_ = stream.Close()
+		t.Fatalf("unexpected stream metadata: %+v", stream)
+	}
+	streamData, err := io.ReadAll(stream)
+	if err != nil || !bytes.Equal(streamData, pngData) {
+		_ = stream.Close()
+		t.Fatalf("OpenObject read = %d bytes, %v", len(streamData), err)
+	}
+	if _, err := stream.Seek(0, io.SeekStart); err != nil {
+		_ = stream.Close()
+		t.Fatalf("OpenObject seek: %v", err)
+	}
+	streamData, err = io.ReadAll(stream)
+	if err != nil || !bytes.Equal(streamData, pngData) {
+		_ = stream.Close()
+		t.Fatalf("OpenObject reread = %d bytes, %v", len(streamData), err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("OpenObject close: %v", err)
+	}
 
 	// 公开品牌素材允许 nil authorizer；错误类别拒绝访问。
 	logo := testJPEG(t, 16, 16)
