@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -39,6 +40,8 @@ type authzE2EEnv struct {
 	Plain       authzE2ESession
 	TeamOwner   authzE2ESession
 	Viewer      authzE2ESession
+	Mixed       authzE2ESession
+	TeamBID     string
 	TeamOwnerID string
 	ViewerID    string
 	AdminID     string
@@ -113,12 +116,13 @@ func newAuthzE2EEnv(t *testing.T) *authzE2EEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	teamID, envID := authzE2EUUID(91), authzE2EUUID(92)
+	teamID, envID, teamB := authzE2EUUID(91), authzE2EUUID(92), authzE2EUUID(96)
 	now, err := st.CurrentMillis(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO teams (id, name, description, created_at, updated_at) VALUES (?, 'Seed Team', '', ?, ?)`, teamID, now, now)
+	exec(`INSERT INTO teams (id, name, description, created_at, updated_at) VALUES (?, 'Team B', '', ?, ?)`, teamB, now, now)
 	exec(`INSERT INTO environments (id, name, mode, created_at, updated_at) VALUES (?, 'Seed Env', 'agent', ?, ?)`, envID, now, now)
 	teamOwnerReg, appErr := identitySvc.Register(ctx, identity.RegisterInput{
 		Email: "team-owner@example.com", Password: "correct horse battery staple", DisplayName: "Team Owner",
@@ -131,6 +135,12 @@ func newAuthzE2EEnv(t *testing.T) *authzE2EEnv {
 	})
 	if appErr != nil || viewerReg.FirstUser {
 		t.Fatalf("register viewer: %v", appErr)
+	}
+	mixedReg, appErr := identitySvc.Register(ctx, identity.RegisterInput{
+		Email: "mixed@example.com", Password: "correct horse battery staple", DisplayName: "Mixed",
+	})
+	if appErr != nil || mixedReg.FirstUser {
+		t.Fatalf("register mixed: %v", appErr)
 	}
 	seedRole := func(id, teamID string, key authz.TemplateKey) {
 		perms, err := authz.ExpandTemplate(key)
@@ -156,6 +166,18 @@ func newAuthzE2EEnv(t *testing.T) *authzE2EEnv {
 	exec(`INSERT INTO user_roles (user_id, role_id, assigned_by, created_at) VALUES (?, ?, NULL, ?)`, viewerReg.User.ID, roleViewer, now)
 	exec(`INSERT INTO team_members (team_id, user_id, role, source, identity_provider_id, created_at, updated_at) VALUES (?, ?, 'owner', 'manual', NULL, ?, ?)`, teamID, teamOwnerReg.User.ID, now, now)
 	exec(`INSERT INTO environment_grants (id, env_id, subject_type, subject_id, permission, granted_by, created_at, updated_at) VALUES (?, ?, 'team', ?, 'environment:manage', NULL, ?, ?)`, authzE2EUUID(95), envID, teamID, now, now)
+	// 混合团队用户：Team A owner + Team B viewer。
+	roleOwnerA, roleViewerB := roleTeamOwner, authzE2EUUID(98)
+	seedRole(roleViewerB, teamB, authz.TemplateTeamViewer)
+	exec(`INSERT INTO user_roles (user_id, role_id, assigned_by, created_at) VALUES (?, ?, NULL, ?)`, mixedReg.User.ID, roleOwnerA, now)
+	exec(`INSERT INTO user_roles (user_id, role_id, assigned_by, created_at) VALUES (?, ?, NULL, ?)`, mixedReg.User.ID, roleViewerB, now)
+	exec(`INSERT INTO team_members (team_id, user_id, role, source, identity_provider_id, created_at, updated_at) VALUES (?, ?, 'owner', 'manual', NULL, ?, ?)`, teamID, mixedReg.User.ID, now, now)
+	exec(`INSERT INTO team_members (team_id, user_id, role, source, identity_provider_id, created_at, updated_at) VALUES (?, ?, 'member', 'manual', NULL, ?, ?)`, teamB, mixedReg.User.ID, now, now)
+	customA, customB := authzE2EUUID(99), authzE2EUUID(100)
+	for _, item := range []struct{ id, team, name string }{{customA, teamID, "A Custom Role"}, {customB, teamB, "B Custom Role"}} {
+		exec(`INSERT INTO roles (id, team_id, template_key, name, description, is_builtin, created_at, updated_at) VALUES (?, ?, '', ?, '', 0, ?, ?)`, item.id, item.team, item.name, now, now)
+		exec(`INSERT INTO role_permissions (role_id, permission) VALUES (?, 'team:read')`, item.id)
+	}
 	_ = config.RoleAll
 
 	cfg := config.Config{Role: config.RoleAll}
@@ -176,7 +198,8 @@ func newAuthzE2EEnv(t *testing.T) *authzE2EEnv {
 	}
 	return &authzE2EEnv{
 		Fixture: f, Admin: login("admin@example.com"), Plain: login("plain@example.com"),
-		TeamOwner: login("team-owner@example.com"), Viewer: login("viewer@example.com"),
+		TeamOwner: login("team-owner@example.com"), Viewer: login("viewer@example.com"), Mixed: login("mixed@example.com"),
+		TeamBID: teamB,
 		AdminID: adminReg.User.ID, PlainID: plainReg.User.ID,
 		TeamOwnerID: teamOwnerReg.User.ID, ViewerID: viewerReg.User.ID,
 		TeamID: teamID, EnvID: envID, Audit: writer, Settings: settingsSvc, Identity: identitySvc, Store: st,
@@ -285,9 +308,7 @@ func TestAuthzTeamsAndRolesBrowserFlow(t *testing.T) {
 	b.Navigate(env.Fixture.URL + page.TeamsPath + "?q=Browser+Team")
 	b.WaitPredicate(`document.querySelectorAll('#teams-table tbody tr').length === 0`)
 	b.Navigate(env.Fixture.URL + page.TeamsPath + "?limit=abc")
-	if !strings.Contains(b.Text("body"), "Page size") && !strings.Contains(b.Text("body"), "Invalid format") {
-		t.Fatal("invalid limit did not render 422")
-	}
+	b.WaitPredicate(`document.body?.textContent.includes('Page size') || document.body?.textContent.includes('Invalid format')`)
 
 	// 团队详情（转义 XSS 名称不得触发 AssertHTMLSafe 500），角色下拉与成员操作按钮。
 	b.Navigate(env.Fixture.URL + teamHref)
@@ -295,13 +316,14 @@ func TestAuthzTeamsAndRolesBrowserFlow(t *testing.T) {
 	if !strings.Contains(b.Text("h1"), xssName) {
 		t.Fatal("team detail missing escaped name")
 	}
-	if b.EvalInt(`document.querySelectorAll('#team-member-add-form select[name="role_ids"] option').length`) < 4 {
-		t.Fatal("member team-role selector missing options")
+	if b.EvalInt(`document.querySelectorAll('#team-member-add-form input[type=checkbox][name="role_ids"]').length`) < 3 {
+		t.Fatal("member team-role checkbox selector missing built-in roles")
+	}
+	if b.EvalInt(`document.querySelectorAll('#team-member-add-form input[type=checkbox][name="role_ids"]').length`) < 3 {
+		t.Fatal("team role checkbox selector missing built-in roles")
 	}
 	b.SetValue("#team-member-add-form-user_id", env.PlainID)
 	b.SetValue("#team-member-add-form-role", "owner")
-	b.EvalBool(fmt.Sprintf(`(() => { const el = document.querySelector('#team-member-add-form select[name="role_ids"]'); el.value = %q; el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`,
-		b.EvalString(`document.querySelector('#team-member-add-form select[name="role_ids"] option:nth-child(2)')?.value || ''`)))
 	b.Click(`#team-member-add-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#team-members-table')?.textContent.includes('plain@example.com') === true`)
 
@@ -382,6 +404,20 @@ func TestAuthzTeamsAndRolesBrowserFlow(t *testing.T) {
 	b.Click(`#role-create-form-perm-teamread`)
 	b.Click(`#role-create-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#roles-table')?.textContent.includes('Team Custom Role') === true && location.search.includes('team_id=')`)
+
+	// 混合团队用户（Team A owner + Team B viewer）：全局 /admin/roles 仅显示 A 角色编辑/删除，隐藏 B 与创建表单。
+	env.setCookies(b, env.Mixed)
+	b.Navigate(env.Fixture.URL + page.RolesPath)
+	b.WaitVisible("#roles-table")
+	if b.EvalInt(`document.querySelectorAll('#role-create-form').length`) != 0 ||
+		b.EvalInt(`Array.from(document.querySelectorAll('button[data-dialog-open^="role-edit-"]')).filter((btn) => !!document.getElementById(btn.dataset.dialogOpen + '-title')).length`) < 1 {
+		t.Fatal("mixed user global roles visibility wrong")
+	}
+	aDialog := b.EvalString(`(() => { const row = Array.from(document.querySelectorAll('#roles-table tbody tr')).find((r) => r.textContent.includes('A Custom Role')); return row?.querySelector('button[data-dialog-open^="role-edit-"]')?.dataset.dialogOpen || ''; })()`)
+	bDialog := b.EvalString(`(() => { const row = Array.from(document.querySelectorAll('#roles-table tbody tr')).find((r) => r.textContent.includes('B Custom Role')); return row?.querySelector('button[data-dialog-open^="role-edit-"]')?.dataset.dialogOpen || ''; })()`)
+	if aDialog == "" || bDialog != "" {
+		t.Fatalf("mixed user per-role controls wrong: A=%q B=%q", aDialog, bDialog)
+	}
 	b.Screenshot("authz-teams-roles")
 	b.AssertNoProblems()
 }
@@ -419,6 +455,7 @@ func TestAuthzEnvAccessAndObjectCardBrowserFlow(t *testing.T) {
 	b.SetValue("#env-grant-batch-form-tags", "prod")
 	b.SetValue("#env-grant-batch-form-subject_id", env.PlainID)
 	b.Click(`#env-grant-batch-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#env-grants')?.textContent.includes('Applied to 1 of 1 environments.') === true`)
 	b.EvalBool(fmt.Sprintf(`(() => { const row = Array.from(document.querySelectorAll('#env-grants-table tbody tr')).find((r) => r.textContent.includes('user:%s')); row.querySelector('form button[type=submit]').click(); return true; })()`, env.PlainID))
 	b.WaitPredicate(fmt.Sprintf(`!document.querySelector('#env-grants-table')?.textContent.includes('user:%s')`, env.PlainID))
 
@@ -480,6 +517,15 @@ func TestAuthzEnvAccessAndObjectCardBrowserFlow(t *testing.T) {
 	b.EvalBool(`(() => { document.querySelector('#object-access-container-obj-unclaimed-1-shares-table form button[type=submit]').click(); return true; })()`)
 	b.WaitPredicate(fmt.Sprintf(`!document.querySelector('#object-access-container-obj-unclaimed-1-shares-table')?.textContent.includes('user:%s')`, env.PlainID))
 
+	// 不存在的共享删除 htmx 404 片段根 id 必须与行表单错误目标一致。
+	missingShareID := authzE2EUUID(120)
+	missingShare := env.postForm(env.Admin,
+		"/partials/objects/container/"+objectID+"/shares/"+missingShareID+"/delete?env_id="+env.EnvID, url.Values{}, true)
+	missingShareBody, _ := io.ReadAll(missingShare.Body)
+	if missingShare.StatusCode == http.StatusOK ||
+		!strings.Contains(string(missingShareBody), `id="object-access-container-`+objectID+`-share-delete-`+missingShareID+`-errors"`) {
+		t.Fatalf("share delete 404 fragment root mismatch: code=%d body=%s", missingShare.StatusCode, string(missingShareBody))
+	}
 	unknownKind := env.postForm(env.Admin, "/partials/objects/service/"+objectID+"/access?env_id="+env.EnvID, nil, false)
 	if unknownKind.StatusCode != http.StatusNotFound && unknownKind.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown kind fragment = %d", unknownKind.StatusCode)
@@ -497,5 +543,80 @@ func TestAuthzEnvAccessAndObjectCardBrowserFlow(t *testing.T) {
 		t.Fatalf("missing CSRF on claim = %d, want 403", csrfResp.StatusCode)
 	}
 	b.Screenshot("authz-env-object-access")
+	b.AssertNoProblems()
+}
+
+// TestAuthzMemberRolesMultiAndClearBrowser 用真实 Chrome 验证成员团队角色多选与全部取消后的清除语义。
+func TestAuthzMemberRolesMultiAndClearBrowser(t *testing.T) {
+	env := newAuthzE2EEnv(t)
+	b := NewBrowser(t)
+	env.setCookies(b, env.Admin)
+	ctx := context.Background()
+	now, err := env.Store.CurrentMillis(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role1, role2 := authzE2EUUID(110), authzE2EUUID(111)
+	for _, item := range []struct{ id, key, name string }{{role1, "custom_multi_1", "Multi Role 1"}, {role2, "custom_multi_2", "Multi Role 2"}} {
+		if _, err := env.Store.Exec(ctx,
+			`INSERT INTO roles (id, team_id, template_key, name, description, is_builtin, created_at, updated_at) VALUES (?, ?, ?, ?, '', 0, ?, ?)`,
+			item.id, env.TeamID, item.key, item.name, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.Store.Exec(ctx, `INSERT INTO role_permissions (role_id, permission) VALUES (?, 'team:read')`, item.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countRoles := func() int {
+		var n int
+		if err := env.Store.QueryRow(ctx,
+			"SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ? AND r.team_id = ?",
+			env.PlainID, env.TeamID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	teamPath := page.TeamsAction(env.TeamID)
+	env.postForm(env.Admin, teamPath+"/members", url.Values{"user_id": {env.PlainID}, "role": {"member"}}, true)
+	b.Navigate(env.Fixture.URL + teamPath)
+	b.WaitVisible("#team-members-table")
+	editDialog := "team-member-role-" + strings.ReplaceAll(env.PlainID, "-", "") + "-dialog"
+	editDialog = b.EvalString(fmt.Sprintf(`Array.from(document.querySelectorAll('button[data-dialog-open]')).find((btn) => (btn.dataset.dialogOpen || '') === %q)?.dataset.dialogOpen || ''`, editDialog))
+	if editDialog == "" {
+		editDialog = b.EvalString(fmt.Sprintf(`Array.from(document.querySelectorAll('button[data-dialog-open]')).find((btn) => (btn.dataset.dialogOpen || '').includes(%q) && (btn.dataset.dialogOpen || '').startsWith('team-member-role-'))?.dataset.dialogOpen || ''`, env.PlainID))
+	}
+	if editDialog == "" {
+		t.Fatal("Plain member role edit dialog missing")
+	}
+	b.Click(fmt.Sprintf(`button[data-dialog-open=%q]`, editDialog))
+	b.WaitPredicate(fmt.Sprintf(`document.getElementById(%q)?.open === true`, editDialog))
+	formID := strings.TrimSuffix(editDialog, "-dialog")
+	b.EvalBool(fmt.Sprintf(`(() => {
+		const form = document.getElementById(%q);
+		form.querySelector('select[name="role"]').value = 'member';
+		[%q, %q].forEach((id) => { const cb = form.querySelector('input[type=checkbox][name="role_ids"][value="' + id + '"]'); if (cb) cb.checked = true; });
+		form.querySelector('button[type=submit]').click(); return true;
+	})()`, formID, role1, role2))
+	b.WaitPredicate(`document.querySelector('#team-members-table')?.textContent.includes('plain@example.com') === true`)
+	for i := 0; i < 20 && countRoles() != 2; i++ {
+		b.Sleep(100 * time.Millisecond)
+	}
+	if got := countRoles(); got != 2 {
+		t.Fatalf("multi role count = %d, want 2", got)
+	}
+	// 取消全部团队角色并保存 → 明确清除。
+	b.Click(fmt.Sprintf(`button[data-dialog-open=%q]`, editDialog))
+	b.WaitPredicate(fmt.Sprintf(`document.getElementById(%q)?.open === true`, editDialog))
+	b.EvalBool(fmt.Sprintf(`(() => {
+		const form = document.getElementById(%q);
+		[%q, %q].forEach((id) => { const cb = form.querySelector('input[type=checkbox][name="role_ids"][value="' + id + '"]'); if (cb) cb.checked = false; });
+		form.querySelector('button[type=submit]').click(); return true;
+	})()`, formID, role1, role2))
+	for i := 0; i < 20 && countRoles() != 0; i++ {
+		b.Sleep(100 * time.Millisecond)
+	}
+	if got := countRoles(); got != 0 {
+		t.Fatalf("cleared role count = %d, want 0", got)
+	}
 	b.AssertNoProblems()
 }

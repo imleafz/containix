@@ -331,17 +331,15 @@ func uiTeamMembersAddHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger
 			return
 		}
 		id := r.PathValue("id")
-		form, appErr := parseAuthzForm(w, r, "user_id", "role", "role_ids")
+		form, appErr := parseAuthzMultiForm(w, r, []string{"role_ids"}, "user_id", "role", "role_ids")
 		if appErr != nil {
 			p.writeTeamDetailError(w, r, id, page.TeamMemberAddFormID, appErr, nil)
 			return
 		}
 		userID, role := form.Get("user_id"), form.Get("role")
-		var roleIDs *[]string
-		if raw := strings.TrimSpace(form.Get("role_ids")); raw != "" {
-			parsed := []string{raw}
-			roleIDs = &parsed
-		}
+		// 显式空切片表示清除已有团队角色（service 保留 owner 内置角色规则）。
+		parsed := authzSplitCSV(strings.Join(form["role_ids"], ","))
+		roleIDs := &parsed
 		_, appErr = p.svc.AddTeamMember(p.ctx, p.principal, id, authzadmin.AddTeamMemberInput{
 			UserID: userID, Role: role, RoleIDs: roleIDs,
 		})
@@ -364,17 +362,15 @@ func uiTeamMembersUpdateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Log
 		}
 		id, userID := r.PathValue("id"), r.PathValue("userId")
 		formID := "team-member-role-" + page.SanitizeID(userID)
-		form, appErr := parseAuthzForm(w, r, "role", "role_ids")
+		form, appErr := parseAuthzMultiForm(w, r, []string{"role_ids"}, "role", "role_ids")
 		if appErr != nil {
 			p.writeTeamDetailError(w, r, id, formID, appErr, nil)
 			return
 		}
 		role := form.Get("role")
-		var roleIDs *[]string
-		if raw := strings.TrimSpace(form.Get("role_ids")); raw != "" {
-			parsed := []string{raw}
-			roleIDs = &parsed
-		}
+		// 显式空切片表示清除已有团队角色（service 保留 owner 内置角色规则）。
+		parsed := authzSplitCSV(strings.Join(form["role_ids"], ","))
+		roleIDs := &parsed
 		_, appErr = p.svc.UpdateTeamMember(p.ctx, p.principal, id, userID, authzadmin.UpdateTeamMemberInput{
 			Role: &role, RoleIDs: roleIDs,
 		})

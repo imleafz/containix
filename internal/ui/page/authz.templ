@@ -367,27 +367,42 @@ templ teamMemberRoleFields(vm TeamDetailViewModel, member TeamMemberView) {
 			{Value: "owner", Label: i18n.T(ctx, "teams.member.role.owner"), Selected: member.Role == "owner"},
 		},
 	})
-	@primitive.SelectField(primitive.SelectProps{
-		ID:    "team-member-role-" + SanitizeID(member.UserID) + "-role_ids",
-		Name:  "role_ids",
-		Label: i18n.T(ctx, "authz.field.role_ids"),
-		Help:  i18n.T(ctx, "teams.roles.readonly_hint"),
-		Options: append([]primitive.SelectOption{
-			{Value: "", Label: i18n.T(ctx, "teams.member.no_team_role"), Selected: member.TeamRoleIDs == ""},
-		}, teamRoleOptionsFor(vm.TeamRoleOptions, member.TeamRoleIDs)...),
-	})
+	@teamRoleCheckboxes("team-member-role-" + SanitizeID(member.UserID), vm.TeamRoleOptions, member.TeamRoleIDList)
 	<div class="cx-form-actions">
 		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "common.save")})
 	</div>
 }
 
-func teamRoleOptionsFor(options []primitive.SelectOption, selected string) []primitive.SelectOption {
-	out := make([]primitive.SelectOption, 0, len(options))
-	for _, opt := range options {
-		opt.Selected = opt.Value == selected
-		out = append(out, opt)
+// teamRoleCheckboxes 渲染团队角色多选（隐藏空值哨兵使“全部取消勾选”可完整替换并清除已有角色）。
+templ teamRoleCheckboxes(formID string, options []primitive.SelectOption, selected []string) {
+	<fieldset class="cx-field">
+		<legend class="cx-label">{ i18n.T(ctx, "authz.field.role_ids") }</legend>
+		<p class="cx-help">{ i18n.T(ctx, "teams.roles.readonly_hint") }</p>
+		<input type="hidden" name="role_ids" value=""/>
+		<div class="cx-checkbox-grid">
+			for _, opt := range options {
+				<label class="cx-checkbox-field" for={ formID + "-role-" + SanitizeID(opt.Value) }>
+					<input
+						type="checkbox"
+						id={ formID + "-role-" + SanitizeID(opt.Value) }
+						name="role_ids"
+						value={ opt.Value }
+						checked?={ containsString(selected, opt.Value) }
+					/>
+					{ opt.Label }
+				</label>
+			}
+		</div>
+	</fieldset>
+}
+
+func containsString(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
 	}
-	return out
+	return false
 }
 
 templ TeamAddMemberForm(vm TeamDetailViewModel) {
@@ -425,15 +440,7 @@ templ teamAddMemberFields(vm TeamDetailViewModel) {
 			{Value: "owner", Label: i18n.T(ctx, "teams.member.role.owner")},
 		},
 	})
-	@primitive.SelectField(primitive.SelectProps{
-		ID:    TeamMemberAddFormID + "-role_ids",
-		Name:  "role_ids",
-		Label: i18n.T(ctx, "authz.field.role_ids"),
-		Help:  i18n.T(ctx, "teams.roles.readonly_hint"),
-		Options: append([]primitive.SelectOption{
-			{Value: "", Label: i18n.T(ctx, "teams.member.no_team_role"), Selected: true},
-		}, vm.TeamRoleOptions...),
-	})
+	@teamRoleCheckboxes(TeamMemberAddFormID, vm.TeamRoleOptions, nil)
 	<div class="cx-form-actions">
 		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "teams.member.add_title")})
 	</div>
@@ -452,6 +459,8 @@ templ RolesPage(vm RolesViewModel) {
 		</header>
 		if vm.CanManage {
 			@RoleCreateForm(vm)
+		} else if vm.CreateHint != "" {
+			<p class="cx-muted" role="status">{ vm.CreateHint }</p>
 		}
 		<section class="cx-panel" aria-labelledby="roles-catalog-title">
 			<h2 id="roles-catalog-title">{ i18n.T(ctx, "roles.catalog_title") }</h2>
@@ -563,15 +572,16 @@ func roleTableRows(locale string, vm RolesViewModel) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(vm.Roles))
 	for _, item := range vm.Roles {
 		var content templ.Component
-		if vm.CanManage {
+		if item.CanEdit || item.CanDelete {
 			content = roleRowActions(locale, item)
 		}
+		readonly := item.IsBuiltin && !item.CanEdit && !item.CanDelete
 		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
 			{Text: item.Name},
 			{Text: item.ScopeLabel},
 			{Text: item.TemplateLabel, Muted: true},
 			{Text: item.Permissions},
-			{Content: content, Text: ConditionalText(vm.CanManage && item.IsBuiltin, i18n.TFor(locale, "authz.common.readonly"))},
+			{Content: content, Text: ConditionalText(readonly, i18n.TFor(locale, "authz.common.readonly"))},
 		}})
 	}
 	return rows
@@ -589,29 +599,38 @@ templ roleRowActions(locale string, item RoleRowView) {
 		<span class="cx-muted">{ i18n.TFor(locale, "authz.common.readonly") }</span>
 	} else {
 		<div class="cx-inline-form cx-form-actions">
-			@primitive.Button(primitive.ButtonProps{
-				Variant:    primitive.VariantSecondary,
-				Label:      i18n.T(ctx, "common.edit"),
-				DialogOpen: "role-edit-" + SanitizeID(item.ID) + "-dialog",
-			})
-			@primitive.Button(primitive.ButtonProps{
-				Variant:    primitive.VariantDanger,
-				Label:      i18n.T(ctx, "common.remove"),
-				DialogOpen: "role-delete-" + SanitizeID(item.ID) + "-dialog",
-			})
+			if item.CanEdit {
+				@primitive.Button(primitive.ButtonProps{
+					Variant:    primitive.VariantSecondary,
+					Label:      i18n.T(ctx, "common.edit"),
+					DialogOpen: "role-edit-" + SanitizeID(item.ID) + "-dialog",
+				})
+			}
+			if item.CanDelete {
+				@primitive.Button(primitive.ButtonProps{
+					Variant:    primitive.VariantDanger,
+					Label:      i18n.T(ctx, "common.remove"),
+					DialogOpen: "role-delete-" + SanitizeID(item.ID) + "-dialog",
+				})
+			}
 		</div>
 	}
 }
 
 templ roleManageForms(vm RolesViewModel) {
 	for _, item := range vm.Roles {
-		if !item.IsBuiltin && vm.CanManage {
+		if item.IsBuiltin {
+			continue
+		}
+		if item.CanEdit {
 			@primitive.Modal(primitive.ModalProps{
-				ID:         "role-edit-" + SanitizeID(item.ID) + "-dialog",
-				Title:      i18n.T(ctx, "roles.edit_title"),
+				ID:          "role-edit-" + SanitizeID(item.ID) + "-dialog",
+				Title:       i18n.T(ctx, "roles.edit_title"),
 				Description: item.Name,
-				CloseLabel: i18n.T(ctx, "common.cancel"),
+				CloseLabel:  i18n.T(ctx, "common.cancel"),
 			}, roleEditForm(vm, item), nil)
+		}
+		if item.CanDelete {
 			@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
 				ID:          "role-delete-" + SanitizeID(item.ID) + "-dialog",
 				Title:       i18n.T(ctx, "roles.delete_title"),

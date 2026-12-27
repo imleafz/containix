@@ -152,6 +152,170 @@ func TestAuthzUIEnvAccessCapabilitySplitAndRoleETag(t *testing.T) {
 	}
 }
 
+func TestAuthzUIMixedTeamRolesPerRowVisibility(t *testing.T) {
+	f := newAuthzUIFixture(t)
+	now, err := f.st.CurrentMillis(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamB := "019bf3d0-7c8a-7b2e-9a41-000000000301"
+	roleA := "019bf3d0-7c8a-7b2e-9a41-000000000302"
+	roleB := "019bf3d0-7c8a-7b2e-9a41-000000000303"
+	teamOwnerA := "019bf3d0-7c8a-7b2e-9a41-000000000304"
+	f.seed.team(teamB)
+	f.seed.customRole(roleA, f.teamID, "custom_a", []string{"team:read", "role:list"})
+	f.seed.customRole(roleB, teamB, "custom_b", []string{"team:read", "role:list"})
+	f.seed.user(teamOwnerA)
+	// mixed: Team A owner（team_owner） + Team B viewer（team_viewer）
+	viewerTemplate, err := authz.ExpandTemplate(authz.TemplateTeamViewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleViewerB := "019bf3d0-7c8a-7b2e-9a41-000000000305"
+	roleOwnerA := "019bf3d0-7c8a-7b2e-9a41-000000000306"
+	f.seed.builtinRole(roleViewerB, teamB, authz.TemplateTeamViewer)
+	f.seed.builtinRole(roleOwnerA, f.teamID, authz.TemplateTeamOwner)
+	f.seed.assign(teamOwnerA, roleViewerB)
+	f.seed.member(f.teamID, teamOwnerA, "owner")
+	f.seed.member(teamB, teamOwnerA, "member")
+	mixed := authzUISession{
+		userID: teamOwnerA,
+		token:  "sess:" + teamOwnerA,
+		csrf:   identity.SessionCSRFToken("sess:" + teamOwnerA),
+	}
+	_ = viewerTemplate
+	// 使用真实 identity 会话以通过 CSRF 校验。
+	if _, appErr := f.identity.Register(context.Background(), identity.RegisterInput{
+		Email: "mixed@example.com", Password: authzUITestPassword, DisplayName: "Mixed",
+	}); appErr != nil {
+		t.Fatal(appErr)
+	}
+	mixed = authzNewSession(t, f, "mixed@example.com")
+	f.seed.assign(mixed.userID, roleViewerB)
+	f.seed.assign(mixed.userID, roleOwnerA)
+	f.seed.member(f.teamID, mixed.userID, "owner")
+	f.seed.member(teamB, mixed.userID, "member")
+	_ = now
+
+	pageOK := authzUIDo(f.h, http.MethodGet, "/admin/roles", mixed, nil, false, nil)
+	if pageOK.Code != http.StatusOK {
+		t.Fatalf("mixed roles GET = %d", pageOK.Code)
+	}
+	body := pageOK.Body.String()
+	if strings.Contains(body, `id="role-create-form"`) {
+		t.Fatal("mixed user without team_id sees global role-create-form")
+	}
+	if !strings.Contains(body, "Select a manageable platform or team scope") {
+		t.Fatal("missing create scope hint")
+	}
+	if !strings.Contains(body, `data-dialog-open="role-edit-`+SanitizeIDForTest(roleA)+`-dialog"`) ||
+		!strings.Contains(body, `data-dialog-open="role-delete-`+SanitizeIDForTest(roleA)+`-dialog"`) {
+		t.Fatalf("Team A owner cannot edit/delete Team A custom role; body=%s", body[max(0, strings.Index(body, "roles-table")):strings.Index(body, "roles-table")+1200])
+	}
+	if strings.Contains(body, `data-dialog-open="role-edit-`+SanitizeIDForTest(roleB)+`-dialog"`) ||
+		strings.Contains(body, `data-dialog-open="role-delete-`+SanitizeIDForTest(roleB)+`-dialog"`) {
+		t.Fatal("Team B viewer sees unauthorized Team B role edit/delete controls")
+	}
+	direct := authzUIDo(f.h, http.MethodPost, "/admin/roles/"+roleB+"/delete", mixed, authzUIForm(), true, nil)
+	if direct.Code != http.StatusForbidden {
+		t.Fatalf("direct delete Team B role = %d, want 403", direct.Code)
+	}
+	scoped := authzUIDo(f.h, http.MethodGet, "/admin/roles?team_id="+teamB, mixed, nil, false, nil)
+	if scoped.Code != http.StatusOK || strings.Contains(scoped.Body.String(), `id="role-create-form"`) ||
+		strings.Contains(scoped.Body.String(), `data-dialog-open="role-edit-`) {
+		t.Fatal("scoped team B view wrongly shows manage controls")
+	}
+}
+
+func SanitizeIDForTest(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func TestAuthzUIMemberRoleReplaceAndClear(t *testing.T) {
+	f := newAuthzUIFixture(t)
+	// 创建两个团队自定义角色用于多角色往返。
+	created := authzUIDo(f.h, http.MethodPost, "/admin/roles", f.admin,
+		authzUIMultiForm("name", "Team Role 1", "team_id", f.teamID, "permissions", "team:read"), true, nil)
+	if created.Code != http.StatusOK {
+		t.Fatalf("create team role 1 = %d", created.Code)
+	}
+	created = authzUIDo(f.h, http.MethodPost, "/admin/roles", f.admin,
+		authzUIMultiForm("name", "Team Role 2", "team_id", f.teamID, "permissions", "role:list"), true, nil)
+	if created.Code != http.StatusOK {
+		t.Fatalf("create team role 2 = %d", created.Code)
+	}
+	var role1, role2 string
+	if err := f.st.QueryRow(context.Background(), "SELECT id FROM roles WHERE name = ?", "Team Role 1").Scan(&role1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.QueryRow(context.Background(), "SELECT id FROM roles WHERE name = ?", "Team Role 2").Scan(&role2); err != nil {
+		t.Fatal(err)
+	}
+	teamPath := page.TeamsAction(f.teamID)
+	add := authzUIDo(f.h, http.MethodPost, teamPath+"/members", f.admin,
+		authzUIMultiForm("user_id", f.plainID, "role", "member", "role_ids", role1, "role_ids", role2), true, nil)
+	if add.Code != http.StatusOK {
+		t.Fatalf("add member with two roles = %d body=%s", add.Code, add.Body.String())
+	}
+	countRoles := func() int {
+		var n int
+		if err := f.st.QueryRow(context.Background(),
+			"SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ? AND r.team_id = ?",
+			f.plainID, f.teamID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := countRoles(); got != 2 {
+		t.Fatalf("multi-role assignment count = %d, want 2", got)
+	}
+	// 清空所有团队角色（显式空 role_ids）→ 完整替换。
+	clear := authzUIDo(f.h, http.MethodPost, teamPath+"/members/"+f.plainID+"/update", f.admin,
+		authzUIMultiForm("role", "member", "role_ids", ""), true, nil)
+	if clear.Code != http.StatusOK {
+		t.Fatalf("clear member roles = %d body=%s", clear.Code, clear.Body.String())
+	}
+	if got := countRoles(); got != 0 {
+		t.Fatalf("cleared role count = %d, want 0", got)
+	}
+	// 多选再次分配与替换回单角色。
+	replace := authzUIDo(f.h, http.MethodPost, teamPath+"/members/"+f.plainID+"/update", f.admin,
+		authzUIMultiForm("role", "member", "role_ids", role1, "role_ids", role2), true, nil)
+	if replace.Code != http.StatusOK || countRoles() != 2 {
+		t.Fatalf("replace multi roles failed: code=%d count=%d", replace.Code, countRoles())
+	}
+	replace = authzUIDo(f.h, http.MethodPost, teamPath+"/members/"+f.plainID+"/update", f.admin,
+		authzUIMultiForm("role", "member", "role_ids", role2), true, nil)
+	if replace.Code != http.StatusOK || countRoles() != 1 {
+		t.Fatalf("replace to single role failed: code=%d count=%d", replace.Code, countRoles())
+	}
+}
+
+func TestAuthzUIObjectShareDeleteErrorRoot(t *testing.T) {
+	f := newAuthzUIFixture(t)
+	objectID := "share-root-obj"
+	envID := f.envID
+	claim := authzUIDo(f.h, http.MethodPost, "/partials/objects/container/"+objectID+"/claim?env_id="+envID,
+		f.admin, authzUIForm("owner_type", "user", "owner_id", f.adminID), true, nil)
+	if claim.Code != http.StatusOK {
+		t.Fatalf("claim = %d", claim.Code)
+	}
+	shareID := "019bf3d0-7c8a-7b2e-9a41-000000000401"
+	missing := authzUIDo(f.h, http.MethodPost,
+		"/partials/objects/container/"+objectID+"/shares/"+shareID+"/delete?env_id="+envID,
+		f.admin, authzUIForm(), true, nil)
+	wantRoot := `id="object-access-container-` + objectID + `-share-delete-` + SanitizeIDForTest(shareID) + `-errors"`
+	if missing.Code == http.StatusOK || !strings.Contains(missing.Body.String(), wantRoot) {
+		t.Fatalf("share delete 404 fragment root mismatch: code=%d body=%s", missing.Code, missing.Body.String())
+	}
+}
+
 func authzNewSession(t *testing.T, f *authzUIFixture, email string) authzUISession {
 	t.Helper()
 	login, appErr := f.identity.Login(context.Background(), email, authzUITestPassword)

@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/a-h/templ"
 	"github.com/imleafz/containix/internal/core"
@@ -108,10 +110,35 @@ func isForbiddenAttr(attr, val string) bool {
 	if attr == "style" || strings.HasPrefix(attr, "on") || attr == "hx-on" || strings.HasPrefix(attr, "hx-on:") {
 		return true
 	}
+	if isURLAttr(attr) {
+		return isDangerousURL(val)
+	}
+	return false
+}
+
+func isURLAttr(attr string) bool {
 	switch attr {
-	case "href", "src", "action", "hx-get", "hx-post", "hx-put", "hx-patch", "hx-delete", "hx-query", "hx-action":
-		trimmed := strings.ToLower(strings.TrimSpace(val))
-		return strings.HasPrefix(trimmed, "js:") || strings.HasPrefix(trimmed, "javascript:")
+	case "href", "src", "action", "formaction", "hx-get", "hx-post", "hx-put", "hx-patch", "hx-delete", "hx-query", "hx-action":
+		return true
+	}
+	return false
+}
+
+// isDangerousURL 按浏览器 URL scheme 解析语义做一次 HTML 实体解码并剔除
+// ASCII 控制字符/空白后判定危险 scheme；拒绝 javascript:/js:/vbscript:/data:/file:/blob:，
+// 允许常规 http/https/相对路径与 #anchor。
+func isDangerousURL(raw string) bool {
+	decoded := html.UnescapeString(raw)
+	cleaned := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, decoded)
+	for _, scheme := range []string{"javascript:", "js:", "vbscript:", "data:", "file:", "blob:"} {
+		if strings.HasPrefix(cleaned, scheme) {
+			return true
+		}
 	}
 	return false
 }

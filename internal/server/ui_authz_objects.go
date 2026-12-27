@@ -202,6 +202,11 @@ func (p authzPage) writeObjectAccessError(w http.ResponseWriter, r *http.Request
 			if formID == page.ObjectAccessCardID(kind, objectID)+"-claim" {
 				card.ClaimErr = summary
 			} else {
+				if !htmxresp.IsPartial(r) {
+					copySummary := *summary
+					copySummary.FormID = page.ObjectAccessCardID(kind, objectID) + "-share"
+					summary = &copySummary
+				}
 				card.ShareErr = summary
 			}
 		}
@@ -354,7 +359,7 @@ func uiObjectShareDeleteHandler(d uiDeps, svc *authzadmin.Service, log *slog.Log
 			httpx.WriteError(w, r, core.New(core.CodeNotFound), httpx.RequestID(p.ctx))
 			return
 		}
-		formID := page.ObjectAccessCardID(kind, objectID) + "-share"
+		formID := page.ObjectAccessCardID(kind, objectID) + "-share-delete-" + page.SanitizeID(shareID)
 		if _, appErr := parseAuthzForm(w, r); appErr != nil {
 			p.writeObjectAccessError(w, r, kind, envID, objectID, formID, appErr)
 			return

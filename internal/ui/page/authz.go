@@ -144,15 +144,16 @@ type TeamRowView struct {
 }
 
 type TeamMemberView struct {
-	UserID      string
-	Email       string
-	DisplayName string
-	Role        string
-	RoleLabel   string
-	TeamRoles   string
-	TeamRoleIDs string
-	UpdateHref  string
-	RemoveHref  string
+	UserID         string
+	Email          string
+	DisplayName    string
+	Role           string
+	RoleLabel      string
+	TeamRoles      string
+	TeamRoleIDs    string
+	TeamRoleIDList []string
+	UpdateHref     string
+	RemoveHref     string
 }
 
 type TeamsViewModel struct {
@@ -205,15 +206,16 @@ func TeamMemberRows(items []authzadmin.TeamMember, locale string) []TeamMemberVi
 		}
 		userID := SanitizeID(item.UserID)
 		out = append(out, TeamMemberView{
-			UserID:      item.UserID,
-			Email:       item.Email,
-			DisplayName: item.DisplayName,
-			Role:        item.Role,
-			RoleLabel:   roleLabel,
-			TeamRoles:   strings.Join(names, ", "),
-			TeamRoleIDs: strings.Join(ids, ","),
-			UpdateHref:  "#" + TeamMemberAddFormID + "-" + userID,
-			RemoveHref:  "#" + TeamMemberAddFormID + "-" + userID,
+			UserID:         item.UserID,
+			Email:          item.Email,
+			DisplayName:    item.DisplayName,
+			Role:           item.Role,
+			RoleLabel:      roleLabel,
+			TeamRoles:      strings.Join(names, ", "),
+			TeamRoleIDs:    strings.Join(ids, ","),
+			TeamRoleIDList: ids,
+			UpdateHref:     "#" + TeamMemberAddFormID + "-" + userID,
+			RemoveHref:     "#" + TeamMemberAddFormID + "-" + userID,
 		})
 	}
 	return out
@@ -253,6 +255,8 @@ type RoleRowView struct {
 	PermissionsList []string
 	ETag            string
 	IsBuiltin       bool
+	CanEdit         bool
+	CanDelete       bool
 	EditHref        string
 	DeleteFormID    string
 }
@@ -276,6 +280,7 @@ type RolesViewModel struct {
 	CreateTeamID        string
 	SelectedPermissions []string
 	CreateTeamRole      bool
+	CreateHint          string
 	PageErrors          *primitive.FormErrorsProps
 }
 

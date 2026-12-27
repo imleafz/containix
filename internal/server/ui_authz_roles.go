@@ -52,26 +52,14 @@ func rolesShell(p authzPage, w http.ResponseWriter, r *http.Request) layout.Shel
 	})
 }
 
-// canManageRoles 从同一访问面服务按平台/团队作用域计算角色治理能力：
-// 平台管理员由平台作用域解析；团队 owner 由团队作用域解析（不复制权限表达式）。
-func (p authzPage) canManageRoles(r *http.Request, teamID *string, roles []authzadmin.Role) bool {
-	if p.d.allowedRoutes(r)[RouteIDRolesCreate] {
-		return true
-	}
+// roleScopeAllowed 从同一访问面服务按单个角色所属作用域判定编辑/删除能力，
+// 绝不跨团队或跨通道并集。
+func (p authzPage) roleScopeAllowed(r *http.Request, teamID *string, routeID string) bool {
+	sel := httpx.ScopeSelection{Kind: httpx.AccessScopePlatform}
 	if teamID != nil {
-		return p.d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: *teamID})[RouteIDRolesCreate]
+		sel = httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: *teamID}
 	}
-	seen := map[string]bool{}
-	for _, role := range roles {
-		if role.TeamID == nil || seen[*role.TeamID] {
-			continue
-		}
-		seen[*role.TeamID] = true
-		if p.d.allowedRoutesFor(r, httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: *role.TeamID})[RouteIDRolesCreate] {
-			return true
-		}
-	}
-	return false
+	return p.d.allowedRoutesFor(r, sel)[routeID]
 }
 
 func (p authzPage) buildRolesVM(w http.ResponseWriter, r *http.Request, limit, offset int, teamID *string, query url.Values) (page.RolesViewModel, *core.Error) {
@@ -83,14 +71,27 @@ func (p authzPage) buildRolesVM(w http.ResponseWriter, r *http.Request, limit, o
 	if teamID != nil {
 		teamFilter = *teamID
 	}
+	rows := page.RoleRows(data.Items, p.locale)
+	for i, role := range data.Items {
+		rows[i].CanEdit = p.roleScopeAllowed(r, role.TeamID, RouteIDRolesUpdate)
+		rows[i].CanDelete = p.roleScopeAllowed(r, role.TeamID, RouteIDRolesDelete)
+	}
+	// 创建表单仅在平台作用域或显式 team_id 的团队作用域允许时出现；
+	// 混合团队用户未选 team_id 时不得因某一团队的权力而误显全局创建表单。
+	canCreate := p.roleScopeAllowed(r, teamID, RouteIDRolesCreate)
+	createHint := ""
+	if !canCreate {
+		createHint = i18n.TFor(p.locale, "roles.create_requires_scope")
+	}
 	return page.RolesViewModel{
 		Shell:          rolesShell(p, w, r),
-		Roles:          page.RoleRows(data.Items, p.locale),
+		Roles:          rows,
 		Catalog:        page.CatalogActionViews(),
 		Pagination:     page.FormatAuthzPaginationQuery(page.RolesPath, data.Pagination, limit, offset, query),
-		CanManage:      p.canManageRoles(r, teamID, data.Items),
+		CanManage:      canCreate,
 		CreateTeamID:   teamFilter,
 		CreateTeamRole: teamFilter != "",
+		CreateHint:     createHint,
 	}, nil
 }
 

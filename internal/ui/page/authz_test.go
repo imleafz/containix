@@ -157,7 +157,12 @@ func TestAuthzActionControlsAndLocalizedLabels(t *testing.T) {
 	var roles bytes.Buffer
 	if err := RolesPage(RolesViewModel{
 		Shell: shell, CanManage: true, Catalog: CatalogActionViews(),
-		Roles:      RoleRows([]authzadmin.Role{{ID: roleID, Name: "Custom", Permissions: []string{"team:read"}}}, "en"),
+		Roles: func() []RoleRowView {
+			rows := RoleRows([]authzadmin.Role{{ID: roleID, Name: "Custom", Permissions: []string{"team:read"}}}, "en")
+			rows[0].CanEdit = true
+			rows[0].CanDelete = true
+			return rows
+		}(),
 		Pagination: FormatAuthzPagination(RolesPath, core.OffsetPagination{}, 50, 0),
 	}).Render(ctx, &roles); err != nil {
 		t.Fatal(err)

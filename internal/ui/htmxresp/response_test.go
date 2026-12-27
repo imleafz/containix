@@ -129,6 +129,30 @@ func TestRenderDualAndFragmentSafety(t *testing.T) {
 			t.Fatalf("real inline handler accepted: %s", bad)
 		}
 	}
+	// 实体/控制字符混淆的危险 URL（浏览器会按 javascript: 等解析）必须拒绝。
+	for _, bad := range []string{
+		`<a href="java&#115;cript:alert(1)">x</a>`,
+		`<a href="java&#x09;script:alert(1)">x</a>`,
+		"<a href=\"java\nscript:alert(1)\">x</a>",
+		"<a href=\"java\tscript:alert(1)\">x</a>",
+		`<a href="&Tab;javascript:alert(1)">x</a>`,
+		`<a href="vbscript:msgbox(1)">x</a>`,
+		`<img src="data:text/html,<script>alert(1)</script>">`,
+		`<a hx-get="java&#115;cript:alert(1)">x</a>`,
+	} {
+		if err := AssertHTMLSafe([]byte(bad)); !errors.Is(err, ErrFragmentUnsafe) {
+			t.Fatalf("obfuscated dangerous URL accepted: %s", bad)
+		}
+	}
+	for _, safe := range []string{
+		`<a href="https://example.com/a?b=1&amp;c=2">x</a>`,
+		`<a href="/admin/teams?team_id=1">x</a>`,
+		`<a href="#main">x</a>`,
+	} {
+		if err := AssertHTMLSafe([]byte(safe)); err != nil {
+			t.Fatalf("safe URL rejected: %s: %v", safe, err)
+		}
+	}
 }
 
 func TestWriteValidation422Contract(t *testing.T) {
