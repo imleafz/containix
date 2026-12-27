@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"path"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/metrics"
 	"github.com/imleafz/containix/internal/opsbaseline"
+	"github.com/imleafz/containix/internal/ratelimit"
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/ui"
 	"github.com/imleafz/containix/internal/ui/layout"
@@ -51,6 +53,8 @@ type serverOptions struct {
 	auditSvc     api.AuditService
 	routeSetup   func(*httpx.Registry) error
 	assets       *ui.Assets
+	rateLimiter  httpx.RateLimiter
+	rateLimSet   bool
 }
 
 // Option 配置 Server/Handler 构造。
@@ -77,9 +81,20 @@ func WithMetrics(b *metrics.Baseline) Option {
 }
 
 // WithGateServices 注入路由网关的认证/授权/模块门控/限流/CSRF/审计服务；
-// 未注入的认证、授权与模块门控按 fail-closed 处理。
+// 未注入的认证、授权与模块门控按 fail-closed 处理；未提供限流器时由组合根
+// 默认注入真实 internal/ratelimit 实现（显式 nil/typed nil 启动 fail-closed）。
 func WithGateServices(gs httpx.GateServices) Option {
 	return func(o *serverOptions) { o.gates = gs }
+}
+
+// WithRateLimiter 注入自定义限流器（测试或平台适配）；覆盖 WithGateServices 中的
+// RateLimiter。传入 nil 或 typed nil 时构造启动 fail-closed（#54 起生产默认注入
+// 真实按副本本地令牌桶限流器）。
+func WithRateLimiter(limiter httpx.RateLimiter) Option {
+	return func(o *serverOptions) {
+		o.rateLimiter = limiter
+		o.rateLimSet = true
+	}
 }
 
 // WithIdentity 注入本地认证服务（AUTH-01）：作为默认 httpx.Authenticator（session 模式）、
@@ -223,8 +238,27 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	if gateServices.ModuleGate == nil && so.settings != nil {
 		gateServices.ModuleGate = so.settings
 	}
-	// RateLimiter 未注入是 #54 落地前的临时占位（不计数）；#54 上线后生产组合根必须在
-	// 启动时强制校验 gateServices.RateLimiter != nil（未配置则 fail-closed）并注入真实限流器。
+	// #54：生产组合根默认注入真实两阶段限流器，并在启动时强制校验非 nil（含 typed nil）
+	// fail-closed，避免生产环境无上限流；低层 httpx.NewRegistry 仅保留 nil 供单元测试装配。
+	if so.rateLimSet {
+		if isNilRateLimiter(so.rateLimiter) {
+			return nil, errors.New("server: rate limiter must not be nil")
+		}
+		gateServices.RateLimiter = so.rateLimiter
+	}
+	if gateServices.RateLimiter != nil && isNilRateLimiter(gateServices.RateLimiter) {
+		return nil, errors.New("server: rate limiter must not be nil")
+	}
+	if gateServices.RateLimiter == nil {
+		limiter, err := ratelimit.New(ratelimit.Options{Metrics: baseline, Now: so.now})
+		if err != nil {
+			return nil, fmt.Errorf("server: rate limiter: %w", err)
+		}
+		gateServices.RateLimiter = limiter
+	}
+	if isNilRateLimiter(gateServices.RateLimiter) {
+		return nil, errors.New("server: rate limiter must not be nil")
+	}
 	if gateServices.Authenticator == nil && so.identity != nil {
 		gateServices.Authenticator = so.identity
 	}
@@ -769,3 +803,16 @@ var homeRouteMeta = httpx.RouteMeta{
 }
 
 func runtimeVersion() string { return strings.TrimPrefix(runtime.Version(), "go") }
+
+func isNilRateLimiter(limiter httpx.RateLimiter) bool {
+	if limiter == nil {
+		return true
+	}
+	v := reflect.ValueOf(limiter)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}

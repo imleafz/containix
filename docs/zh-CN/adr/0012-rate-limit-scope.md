@@ -33,6 +33,7 @@
 - 多副本下总量不是精确全局配额，安全文档与部署文档需说明；运维如需严格配额应在反代配置限流。
 - 限流器状态丢失于重启，属于可接受的 DoS 缓解权衡；认证/授权边界仍由数据库事实与凭据校验保证。
 - 测试覆盖桶算法、键组成、豁免路径、429 与 `Retry-After`、多副本独立计数及 fail-open（`internal/httpx`、`internal/ratelimit`）。
+- 实现注记（#54）：`internal/ratelimit` 以整数刻度令牌桶实现两阶段（60e9 单位/令牌，无浮点误差；`Retry-After` 精确向上取整且 ≥1 秒）、单锁 map + LRU；键为规范客户端 IP 与归一化邮箱/用户 ID/主体 ID 的 SHA-256 哈希（固定长度，不含明文令牌）；公开认证端点以 64 KiB 有界读取 JSON/form `email` 并完整恢复请求体，畸形/非 UTF-8/超长标识不建账号桶但仍耗 IP；`auth=session` 且 `rate_limit=auth` 的凭据端点在认证与 CSRF 后经可选 `httpx.AuthAccountRateLimiter` 补查账号档（用户 ID 哈希），认证档不叠加 API 默认档；桶空闲 10 分钟过期清理、单副本最多 10 万桶、超限 LRU 淘汰并记指标；内部错误经 `RateLimitResult.Err` 由网关记录 WARN 并 fail-open；`server`/`app` 组合根默认注入真实限流器，显式 nil/typed nil 启动 fail-closed；限流拒绝返回对应访问面 429（`RATE_LIMIT_EXCEEDED` + `Retry-After`）且不写审计。
 
 ## 来源
 

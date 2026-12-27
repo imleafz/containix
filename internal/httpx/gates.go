@@ -70,12 +70,19 @@ type RateLimitResult struct {
 	Err        error // 内部错误：按规格 fail-open（记录告警后放行）
 }
 
-// RateLimiter 是两阶段限流接口（#54 实现）：
+// RateLimiter 是两阶段限流接口（#54 实现，生产默认 internal/ratelimit）：
 //   - PreAuth 在模块门后、认证前按 IP/档位执行阶段一；
 //   - Principal 在认证与 CSRF 后、授权前按主体执行阶段二（仅 api_default/tool）。
 type RateLimiter interface {
 	AllowPreAuth(ctx context.Context, r *http.Request, meta RouteMeta, info ClientInfo) RateLimitResult
 	AllowPrincipal(ctx context.Context, r *http.Request, meta RouteMeta, principal Principal) RateLimitResult
+}
+
+// AuthAccountRateLimiter 是 RateLimiter 的可选扩展：在会话认证成功后、CSRF 后、
+// 口令/TOTP 等凭据校验前，对 auth 档且 auth=session 的凭据端点补查账号档
+// （账号键为会话用户 ID 哈希），仍属阶段一，绝不叠加 API 默认档。
+type AuthAccountRateLimiter interface {
+	AllowAuthAccount(ctx context.Context, r *http.Request, meta RouteMeta, principal Principal) RateLimitResult
 }
 
 // CSRFValidator 校验 CSRF token（#49/#54 实现；令牌格式与来源校验属其职责）。
@@ -152,8 +159,9 @@ type Authorizer interface {
 
 // GateServices 汇总路由网关可注入的下游服务。未设置的字段遵循：
 // 认证/授权/模块门控 fail-closed；CSRF 校验未注入时失败。
-// RateLimiter 未注入是 #54 落地前的临时占位（阶段一/二均不计数）；#54 上线后生产组合根
-// 必须在启动时强制校验注入非 nil 限流器并 fail-closed，避免生产无上限流。
+// RateLimiter 在低层 Registry 中未注入时不计数（仅供直接装配 Registry 的单元/契约测试）；
+// 生产 server/app 组合根默认注入真实 internal/ratelimit 实现，并在启动时强制校验非 nil
+// 限流器（显式 nil/typed nil fail-closed），避免生产无上限流。
 type GateServices struct {
 	Authenticator Authenticator
 	Authorizer    Authorizer
@@ -368,6 +376,16 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 				g.writeGateError(w, r, csrfErr, "denied")
 				return
 			}
+		}
+	}
+
+	// 4a. 有会话的凭据端点（auth=session 且 rate_limit=auth）：会话认证与
+	// CSRF 后、口令/TOTP 凭据校验前补查账号档（账号键为会话用户 ID 哈希），
+	// 仍属阶段一；认证档不叠加 API 默认档（阶段二不适用于 auth 档）。
+	if meta.RateLimit == MetaRateLimitAuth && meta.Auth == MetaAuthSession && principal.Authenticated() {
+		if appErr := g.checkAuthAccountRateLimit(r, meta, principal); appErr != nil {
+			g.writeGateError(w, r, appErr, "rate_limited")
+			return
 		}
 	}
 
@@ -764,6 +782,22 @@ func (g *gateEnv) checkPrincipalRateLimit(r *http.Request, meta RouteMeta, princ
 	if result.Err != nil {
 		g.logRateLimiterError(meta, "principal")
 		return nil
+	}
+	if !result.Allowed {
+		return rateLimitError(result.RetryAfter)
+	}
+	return nil
+}
+
+func (g *gateEnv) checkAuthAccountRateLimit(r *http.Request, meta RouteMeta, principal Principal) *core.Error {
+	limiter, ok := g.services.RateLimiter.(AuthAccountRateLimiter)
+	if !ok || limiter == nil {
+		return nil
+	}
+	result := limiter.AllowAuthAccount(r.Context(), r, meta, principal)
+	if result.Err != nil {
+		g.logRateLimiterError(meta, "auth_account")
+		return nil // 限流器内部错误按规格 fail-open
 	}
 	if !result.Allowed {
 		return rateLimitError(result.RetryAfter)
