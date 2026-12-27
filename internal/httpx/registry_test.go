@@ -113,6 +113,20 @@ func (a *auditRecorder) Record(ctx context.Context, event AuditEvent) {
 	a.events = append(a.events, event)
 }
 
+type failingAuditSink struct {
+	events []AuditEvent
+	err    error
+}
+
+func (f *failingAuditSink) Record(ctx context.Context, event AuditEvent) {
+	f.events = append(f.events, event)
+}
+
+func (f *failingAuditSink) RecordWithError(ctx context.Context, event AuditEvent) error {
+	f.events = append(f.events, event)
+	return f.err
+}
+
 type orderRecorder struct {
 	mu     sync.Mutex
 	events []string
@@ -1110,7 +1124,7 @@ func TestRegistryAuthorizationDenialAndAntiEnumeration(t *testing.T) {
 	if envUnknown.Code != envHidden.Code || envUnknown.Message != envHidden.Message || string(envUnknown.Data) != string(envHidden.Data) {
 		t.Fatalf("hidden resource differs from unknown: hidden=%+v unknown=%+v", envHidden, envUnknown)
 	}
-	if len(audit.events) != 1 || audit.events[0].Reason != "forbidden" {
+	if len(audit.events) != 1 || audit.events[0].Reason != "object_denied" {
 		t.Fatalf("hidden denial audit = %+v", audit.events)
 	}
 	// 授权器返回任意内部错误 -> 403 FORBIDDEN，不泄露原因。
@@ -1414,7 +1428,9 @@ func TestRegistryElevationAuthorizationOrderWithPermissionScope(t *testing.T) {
 		"X-Containix-Elevation-Reason":  "maintenance",
 		"X-Containix-Elevation-Seconds": "30",
 	})
-	if rec.Code != http.StatusNoContent || !handlerCalled || len(audit.events) != 0 {
+	if rec.Code != http.StatusNoContent || !handlerCalled || len(audit.events) != 1 ||
+		audit.events[0].Outcome != "elevation_granted" || audit.events[0].Elevation.Reason != "maintenance" ||
+		audit.events[0].Elevation.Seconds != 30 {
 		t.Fatalf("order success = %d handler=%v audit=%+v", rec.Code, handlerCalled, audit.events)
 	}
 	wantOK := []string{"limit_pre", "auth:session", "csrf", "limit_principal", "authz", "handler"}
@@ -1572,6 +1588,97 @@ func TestRegistryAuthFailureAuditClassification(t *testing.T) {
 	hGroup.ServeHTTP(httptest.NewRecorder(), reqInternal)
 	if len(audit.events) != 1 || audit.events[0].Reason != "invalid_internal_token" {
 		t.Fatalf("internal failure audit = %+v", audit.events)
+	}
+}
+
+func TestAuthFailureAuditReasonCredentialClassification(t *testing.T) {
+	apiKey := testAPIKeyToken()
+	session := testSessionToken()
+	machine := testMachineToken()
+	metaAPIKey := RouteMeta{ID: "api.test", OperationID: "getTest", Method: http.MethodGet,
+		Path: "/api/v1/test", Surface: MetaSurfaceAPI, Auth: MetaAuthAPIKey,
+		Audit: []string{AuditTokenAuth}}
+	metaSessionOrAPIKey := metaAPIKey
+	metaSessionOrAPIKey.Auth = MetaAuthSessionOrAPIKey
+	metaMachine := metaAPIKey
+	metaMachine.Auth = MetaAuthMachineToken
+	metaInternal := metaAPIKey
+	metaInternal.Auth = MetaAuthInternalToken
+
+	req := func(headers map[string]string, cookies ...string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/test", nil)
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		for _, c := range cookies {
+			r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: c})
+		}
+		return r
+	}
+	cases := []struct {
+		name            string
+		meta            RouteMeta
+		r               *http.Request
+		wantReason      string
+		wantCredKind    string
+		wantTokenPrefix string
+		wantAudit       bool
+	}{
+		{"api_key", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + apiKey}), "invalid_api_key", "api_key", apiKey[:12], true},
+		{"session", metaSessionOrAPIKey, req(nil, session), "invalid_session", "session", "", true},
+		{"machine", metaMachine, req(map[string]string{"Authorization": "Bearer " + machine}), "invalid_machine_token", "machine_token", "", true},
+		{"internal", metaInternal, req(map[string]string{internalTokenHeader: testInternalToken()}), "invalid_internal_token", "internal_token", "", true},
+		{"mixed_api_key", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + apiKey}, "bad-session"), "mixed_credentials", "api_key", apiKey[:12], true},
+		{"mixed_machine", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + machine}, "bad-session"), "mixed_credentials", "machine_token", "", true},
+		{"mixed_internal", metaAPIKey, req(map[string]string{internalTokenHeader: testInternalToken()}, "bad-session"), "mixed_credentials", "internal_token", "", true},
+		{"missing", metaAPIKey, req(nil), "", "", "", false},
+		{"malformed_bearer", metaAPIKey, req(map[string]string{"Authorization": "Bearer cnx_short"}), "", "", "", false},
+		{"mixed_malformed", metaAPIKey, req(map[string]string{"Authorization": "Bearer cnx_short"}, "bad-session"), "", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, credKind, prefix, ok := authFailureAuditReason(tc.r, tc.meta)
+			if ok != tc.wantAudit || reason != tc.wantReason || credKind != tc.wantCredKind || prefix != tc.wantTokenPrefix {
+				t.Fatalf("got (%q,%q,%q,%v), want (%q,%q,%q,%v)",
+					reason, credKind, prefix, ok, tc.wantReason, tc.wantCredKind, tc.wantTokenPrefix, tc.wantAudit)
+			}
+			if len(prefix) > 12 || strings.Contains(prefix, apiKey[12:]) {
+				t.Fatalf("unsafe token prefix %q", prefix)
+			}
+		})
+	}
+}
+
+func TestRegistryErrorAuditSinkFailClosed(t *testing.T) {
+	logger, _ := newTestLogger(t)
+	auth := &recordingAuth{fn: func(context.Context, *http.Request, RouteMeta, AuthMethod) (Principal, error) {
+		return Principal{}, errors.New("invalid credential")
+	}}
+	meta := RouteMeta{
+		ID: "api.audit.failclosed", OperationID: "getAuditFailClosed", Method: http.MethodGet,
+		Path: "/api/v1/audit-failclosed", Surface: MetaSurfaceAPI, Auth: MetaAuthAPIKey,
+		Permission: "", Scope: MetaScopeNone, CSRF: MetaCSRFNone, Elevation: MetaElevationNone,
+		Audit: []string{AuditTokenAuth}, RateLimit: MetaRateLimitAPIDefault,
+		Concurrency: MetaConcurrencyNone, Idempotency: MetaIdempotencyNone,
+	}
+	sink := &failingAuditSink{err: errors.New("audit storage down")}
+	reg := NewRegistry(RegistryOptions{Logger: logger, Services: GateServices{
+		Authenticator: auth, AuditSink: sink,
+	}})
+	if err := reg.Register(meta, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("handler must not be called")
+	})); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://example.test/api/v1/audit-failclosed", nil)
+	req.Header.Set("Authorization", "Bearer "+testAPIKeyToken())
+	rec := httptest.NewRecorder()
+	New(Options{Logger: logger, LogSampleRate: 0}).Wrap(reg).ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("audit sink failure must fail closed with 503, got %d %s", rec.Code, rec.Body.String())
+	}
+	if len(sink.events) != 1 || sink.events[0].Reason != "invalid_api_key" {
+		t.Fatalf("audit event = %+v", sink.events)
 	}
 }
 

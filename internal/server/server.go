@@ -49,6 +49,7 @@ type serverOptions struct {
 	gates        httpx.GateServices
 	identity     *identity.Service
 	settings     *settings.Service
+	auditSvc     api.AuditService
 	routeSetup   func(*httpx.Registry) error
 	assets       *ui.Assets
 }
@@ -92,6 +93,11 @@ func WithIdentity(svc *identity.Service) Option {
 // ModuleGate 时作为默认 httpx.ModuleGate 接入网关（认证/限流前 fail-closed 404）。
 func WithSettingsService(svc *settings.Service) Option {
 	return func(o *serverOptions) { o.settings = svc }
+}
+
+// WithAuditService 注入 AUD-01 页面/API 共用的审计查询服务；未注入时默认 fail-closed。
+func WithAuditService(svc api.AuditService) Option {
+	return func(o *serverOptions) { o.auditSvc = svc }
 }
 
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
@@ -279,7 +285,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 
 	var routes http.Handler = reg
 	if cfg.Role.ServesUsers() {
-		if err := registerAPIRoutes(reg, so.identity, so.settings); err != nil {
+		if err := registerAPIRoutes(reg, so.identity, so.settings, api.WithAuditService(so.auditSvc)); err != nil {
 			return nil, err
 		}
 		if err := registerUIRoutes(reg, uiDeps, log); err != nil {
@@ -331,18 +337,18 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 // newRuntime 与 #62 的 tools/openapigen、tools/openapicheck 共用这一入口，避免维护
 // 第二份路由清单；下游新增 API 路由须同时调用 contract.MustRegister 注册契约描述符。
 // 认证/设置路由以 nil 服务注册（供契约生成/校验读取完整 RouteMeta）；生产组合根通过
-// registerAPIRoutes 注入 identity.Service 与 settings.Service。
-func RegisterAPIRoutes(reg *httpx.Registry) error {
-	return api.Register(reg)
+// registerAPIRoutes 注入 identity.Service、settings.Service 与可选审计服务。
+func RegisterAPIRoutes(reg *httpx.Registry, opts ...api.Option) error {
+	return api.Register(reg, opts...)
 }
 
-func registerAPIRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
-	return api.RegisterWithServices(reg, identitySvc, settingsSvc)
+func registerAPIRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service, opts ...api.Option) error {
+	return api.RegisterWithServices(reg, identitySvc, settingsSvc, opts...)
 }
 
 // RegisterAPIRoutesWithSettings 在测试/工具中只注入 settings.Service 注册公开 API 路由。
-func RegisterAPIRoutesWithSettings(reg *httpx.Registry, settingsSvc *settings.Service) error {
-	return api.RegisterWithServices(reg, nil, settingsSvc)
+func RegisterAPIRoutesWithSettings(reg *httpx.Registry, settingsSvc *settings.Service, opts ...api.Option) error {
+	return api.RegisterWithServices(reg, nil, settingsSvc, opts...)
 }
 
 type discardWriter struct{}

@@ -349,6 +349,27 @@
 | 限流 | 两阶段（预认证 IP 兜底+公开认证端点有界账号预提取→认证后主体档）；畸形/非 UTF-8/超长标识不建账号桶且仍耗 IP；各档位 429 + `Retry-After`、认证双维度、豁免路径、本地作用域与 fail-open | #54 |
 | CryptoSuite/信封/密钥环 | v1 信封六字段严格解析/AAD/上下文绑定/大小上限/错误不泄露；标准 profile AES-256-GCM/HMAC-SHA256/SHA-256/Argon2id 与错误/常量时间/无隐式回退；密钥环主用/次用/退役、启动校验 fail-closed、双读单写/CAS 重加密与回滚、审计锚点/游标/各 `*_encrypted` 列衔接；公开构建与 `containix-agent` 的 no-SM 静态与二进制检查 | #37/#38/#41/#49/#51/#66/#76/#77/#107/#118/#125/#126/#132/#133/#136/#137/#153/#156 |
 
+## 11.1 审计事件名、写入契约与丢弃策略（#66 定稿）
+
+事实源为 `internal/audit`（动作与资源类型闭集、`ActionMeta`、事件映射与脱敏实现），与本表逐项一致；schema 仍为单初始 DDL，不新增表/列。
+
+- **动作枚举**：认证与 API Key（`auth.login.success`/`auth.login.failed`/`auth.logout`/`auth.logout_all`/`auth.mfa.challenge_created`/`auth.mfa.verified`/`auth.mfa.failed`/`auth.totp.enabled`/`auth.totp.disabled`/`auth.totp.admin_reset`/`auth.session.revoked`/`auth.authentication.failed`/`auth.csrf.failed`/`auth.api_key.created`/`auth.api_key.revoked`/`auth.api_key.batch_revoked`/`auth.api_key.failed`）；授权与 elevation（`authorization.denied`/`authorization.object_denied`/`authorization.elevation_granted`/`authorization.elevation_denied`/`authorization.access_granted`/`agent.policy_denied`）；设置与品牌（`settings.updated`/`settings.logo.updated`/`settings.logo.deleted`/`settings.login_background.updated`/`settings.login_background.deleted`）；用户管理（`user.created`/`user.updated`/`user.deleted`/`user.disabled`/`user.enabled`/`user.password.changed`/`user.password.admin_reset`/`user.role.assigned`/`user.role.revoked`）；团队与角色（`team.created`/`team.updated`/`team.deleted`/`team.membership.added`/`team.membership.removed`/`team.membership.role_changed`/`role.created`/`role.updated`/`role.deleted`）；审计域（`audit.retention_applied`/`audit.forwarder.updated`/`audit.export.created`，部分由 M6 入口触发）。`/api/v1/audit/actions` 返回全部动作、默认资源类型与说明，顺序稳定。
+- **资源类型枚举**：`api_key`、`user`、`session`、`team`、`membership`、`role`、`settings`、`environment`、`environment_grant`、`environment_grant_exception`、`audit_log`、`audit_export`、`audit_forwarder`、`audit_retention_rule`、`node`、`node_file`、`container`、`image`、`volume`、`network`、`project`、`service`、`config`、`secret`、`registry`、`identity_provider`、`notification_channel`、`agent_policy`；无目标资源使用空字符串 `""`（`/api/v1/audit/resource-types` 不列出空字符串）。`resource_type`/`resource_id` 永不写 NULL；匿名主体的 `actor_id` 为 NULL，认证主体为内部 ID（用户/API Key/Agent），不使用会话 ID 或令牌。
+- **路由 `audit` token 到事件分类映射**：`success` → `authorization.access_granted`、`denial` → `authorization.denied`、`auth` → `auth.authentication.failed`；业务 service 在事务内写入时应使用具体 `Action` 常量，不由 handler 手写事件名。`httpx.ErrorAuditSink` 将网关事件映射为：
+
+| 网关 `Outcome` / `Reason` | 事件动作 | 结果 / 严重度 | `details` 关键字段 |
+| --- | --- | --- | --- |
+| `auth_failed` / `invalid_api_key` 或**格式合法 API Key** 混合凭据冲突 | `auth.api_key.failed` | `failure` / `warning` | `reason`、`token_prefix`（仅前 12 字符 `cnx_`+8）、`credential_kind`、`request_id`、`client_ip`、`route_id`、`operation_id`；`actor_type=anonymous`、`actor_id=NULL`、`resource_type=''`、`resource_id=''` |
+| `auth_failed` / `invalid_session`、`invalid_machine_token`、`invalid_internal_token` 及机器令牌/内部令牌混合凭据冲突 | `auth.authentication.failed` | `failure` / `warning` | `reason`、`credential_kind`、`request_id`、`client_ip`、`route_id`、`operation_id`（无 `token_prefix`） |
+| `csrf_failed` | `auth.csrf.failed` | `denied` / `warning` | `reason`、`client_ip`、`route_id` |
+| `denied` / `forbidden` | `authorization.denied` | `denied` / `warning` | `reason`、`client_ip`、`route_id` |
+| `denied` / `object_denied`（对象层 404 内部审计） | `authorization.object_denied` | `denied` / `info` | `reason`、`client_ip`、`route_id`；响应仍统一 404 |
+| `elevation_denied` | `authorization.elevation_denied` | `denied` / `warning` | `reason`、`client_ip`、`route_id` |
+| `elevation_granted` | `authorization.elevation_granted` | `success` / `critical` | `elevation_reason`、`elevation_seconds`、`client_ip`、`route_id`、`request_id` |
+
+- **链与写入失败策略**：按副本单链 `audit_chains.chain_id` 追加，`chain_seq` 从 1 递增，创世前驱为全零 SHA-256 十六进制；行哈希为 SHA-256 对规范字段长度前缀串联（**含 `id`**、链 ID、序号、双时间戳、动作、严重度、结果、主体、团队/环境、资源、脱敏 `details`、`request_id`）+ `\x00` + `prev_hash`，写入顺序固定为 `audit_chains(chain_id)` 行锁（PostgreSQL `SELECT ... FOR UPDATE`，SQLite `BEGIN IMMEDIATE`）→ `last_seq` 条件更新（CAS）→ 插入 `audit_logs`，进程内 mutex 仅保护丢弃令牌桶、绝不跨越 DB 调用，避免同事务多条追加与并发事务锁反转死锁（ADR 0013）。业务变更与审计同事务（失败回滚，`Writer.AppendTx` 不记 success，`Writer.Commit`/`WithTx` 仅在提交成功后计一次 success）；独立安全事件同步写入且仅在提交成功后计一次 success，DB 故障通过 `ErrorAuditSink` 返回 503 并记不可采样 ERROR 日志与 `containix_audit_writes_total{outcome="failure"}`，绝不静默成功。
+- **有界丢弃**：仅对象层 404 内部审计（`authorization.object_denied`，对应 ADR 0017 §47 洪泛风险）在单进程令牌桶超限（**默认启用 100/s、突发 100**，`WriterOptions.DisableObjectDenialDrop` 可显式关闭）后显式丢弃并返回无错误、计 `containix_audit_dropped_total{reason="object_denial_flood"}`；格式合法 Bearer 的 `auth.api_key.failed`、403 拒绝、elevation 与业务事务审计一律不丢弃/不去重。写入前 `details` 递归脱敏（删除口令/令牌/哈希/凭据字段、`[REDACTED]` 打码全部安全基线 §1 `cnx*` 令牌形态含 `cnx_`/`cnxs_`/`cnxk_`/`cnxn_`/`cnxc_`/`cnxt_`/`cnxe_`/`cnxo_`、清洗控制字符与换行，保留 12 字符展示前缀 `token_prefix`），指标标签仅固定低基数枚举，不含 IP/令牌/资源 ID。
+
 ## 12. 来源
 
 - OWASP Password Storage Cheat Sheet：https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html

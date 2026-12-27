@@ -78,20 +78,33 @@ type CSRFValidator interface {
 	Validate(ctx context.Context, r *http.Request, principal Principal) bool
 }
 
-// AuditEvent 是路由层拒绝/认证失败的可选审计钩子事件（#66 实现真正落库/映射）。
-// Reason 只使用固定分类，不包含秘密或内部错误文案。
+// AuditEvent 是路由层拒绝/认证失败的可选审计钩子事件（#66 落库/映射）。
+// Reason 只使用固定分类，不包含秘密或内部错误文案；ClientIP 为可信代理解析后的规范 IP。
+// CredentialKind 仅为凭据类别枚举（api_key/machine_token/session/internal_token），
+// TokenPrefix 仅允许展示前 12 字符（cnx_ + 8），绝不携带完整令牌或哈希。
 type AuditEvent struct {
-	RequestID   string
-	RouteID     string
-	OperationID string
-	Outcome     string // auth_failed / denied / csrf_failed / elevation_denied
-	Reason      string
-	Principal   Principal
+	RequestID      string
+	RouteID        string
+	OperationID    string
+	Outcome        string // auth_failed / denied / csrf_failed / elevation_denied / elevation_granted / allow
+	Reason         string
+	Principal      Principal
+	ClientIP       string
+	Elevation      Elevation
+	CredentialKind string
+	TokenPrefix    string
 }
 
 // AuditSink 接收路由层拒绝/认证失败事件；成功业务审计由 service 在事务内写入。
 type AuditSink interface {
 	Record(ctx context.Context, event AuditEvent)
+}
+
+// ErrorAuditSink 是 AuditSink 的 fail-closed 扩展：独立安全事件同步写入失败必须
+// 向上返回错误，由网关返回 503（不得静默放行）。仅实现 AuditSink 的旧钩子按无错误对待。
+type ErrorAuditSink interface {
+	AuditSink
+	RecordWithError(ctx context.Context, event AuditEvent) error
 }
 
 // ScopeSelection 是 /api/v1/access-surface 解析后的当前作用域。
@@ -298,8 +311,11 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
 		if meta.HasAuditToken(AuditTokenAuth) || meta.HasAuditToken(AuditTokenDenial) {
-			if reason, shouldAudit := authFailureAuditReason(r, meta); shouldAudit {
-				g.audit(r, meta, principal, "auth_failed", reason)
+			if reason, credKind, tokenPrefix, shouldAudit := authFailureAuditReason(r, meta); shouldAudit {
+				if auditErr := g.audit(r, meta, principal, "auth_failed", reason, Elevation{}, credKind, tokenPrefix); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
 			}
 		}
 		g.writeUnauthenticated(w, r, meta)
@@ -327,7 +343,10 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		if !skip {
 			if csrfErr, reason := g.checkCSRFOrigin(r, principal); csrfErr != nil {
 				if meta.HasAuditToken(AuditTokenDenial) {
-					g.audit(r, meta, principal, "csrf_failed", reason)
+					if auditErr := g.audit(r, meta, principal, "csrf_failed", reason, Elevation{}, "", ""); auditErr != nil {
+						g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+						return
+					}
 				}
 				g.writeGateError(w, r, csrfErr, "denied")
 				return
@@ -348,16 +367,27 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	if needsRouteAuthorization(meta) {
 		if g.services.Authorizer == nil {
 			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "denied", "authorizer_unavailable")
+				if auditErr := g.audit(r, meta, principal, "denied", "authorizer_unavailable", Elevation{}, "", ""); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
 			}
 			g.writeGateError(w, r, core.New(core.CodeForbidden), "denied")
 			return
 		}
 		if err := g.services.Authorizer.Authorize(r.Context(), r, meta, principal); err != nil {
-			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "denied", "forbidden")
+			appErr := asCoreError(err, core.New(core.CodeForbidden))
+			reason := "forbidden"
+			if appErr != nil && appErr.Code == core.CodeNotFound {
+				reason = "object_denied" // 对象层 404 内部审计，响应仍统一防枚举
 			}
-			g.writeGateError(w, r, asCoreError(err, core.New(core.CodeForbidden)), "denied")
+			if meta.HasAuditToken(AuditTokenDenial) {
+				if auditErr := g.audit(r, meta, principal, "denied", reason, Elevation{}, "", ""); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
+			}
+			g.writeGateError(w, r, appErr, "denied")
 			return
 		}
 	}
@@ -368,10 +398,19 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		elev, elevErr, reason := validateElevation(r, principal)
 		if elevErr != nil {
 			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "elevation_denied", reason)
+				if auditErr := g.audit(r, meta, principal, "elevation_denied", reason, Elevation{}, "", ""); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
 			}
 			g.writeGateError(w, r, elevErr, "denied")
 			return
+		}
+		if meta.HasAuditToken(AuditTokenSuccess) || meta.HasAuditToken(AuditTokenAuth) {
+			if auditErr := g.audit(r, meta, principal, "elevation_granted", "", elev, "", ""); auditErr != nil {
+				g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+				return
+			}
 		}
 		r = r.WithContext(contextWithElevation(r.Context(), elev))
 	}
@@ -674,64 +713,91 @@ func validateElevation(r *http.Request, principal Principal) (Elevation, *core.E
 	return Elevation{Reason: reason, Seconds: seconds}, nil, ""
 }
 
-func authFailureAuditReason(r *http.Request, meta RouteMeta) (string, bool) {
+// authFailureAuditReason 仅对格式合法且到达凭据校验的凭据返回固定原因分类、
+// 凭据类别与展示前缀（前 12 字符，仅 API Key）；缺失/畸形格式不写逐次审计。
+func authFailureAuditReason(r *http.Request, meta RouteMeta) (reason, credKind, tokenPrefix string, shouldAudit bool) {
 	if r == nil {
-		return "", false
+		return "", "", "", false
 	}
-	// 混合凭据：仅当携带格式合法的 Bearer 凭据（或合法内部令牌头）时记录一次失败审计；
-	// 畸形 Bearer/缺失凭据按安全基线 §4 不写逐次审计。
+	// 混合凭据：按安全基线 §4 区分合法 API Key 与其它格式合法凭据；
+	// 畸形 Bearer/缺失凭据不写逐次审计。
 	if hasSessionCookie(r) && (hasAuthorizationHeader(r) || len(r.Header.Values(internalTokenHeader)) > 0) {
-		if token, ok := ParseBearerToken(r); ok && (IsValidAPIKeyToken(token) || IsValidMachineToken(token)) {
-			return "mixed_credentials", true
+		if token, ok := ParseBearerToken(r); ok {
+			switch {
+			case IsValidAPIKeyToken(token):
+				return "mixed_credentials", "api_key", displayTokenPrefix(token), true
+			case IsValidMachineToken(token):
+				return "mixed_credentials", "machine_token", "", true
+			}
 		}
 		if _, ok := SingleHeaderNonEmpty(r, internalTokenHeader); ok {
-			return "mixed_credentials", true
+			return "mixed_credentials", "internal_token", "", true
 		}
-		return "", false
+		return "", "", "", false
 	}
 	switch meta.Auth {
 	case MetaAuthSession:
 		if cookie, err := r.Cookie(sessionCookieName); err == nil && IsValidSessionToken(cookie.Value) {
-			return "invalid_session", true
+			return "invalid_session", "session", "", true
 		}
 	case MetaAuthAPIKey:
 		if token, ok := ParseBearerToken(r); ok && IsValidAPIKeyToken(token) {
-			return "invalid_api_key", true
+			return "invalid_api_key", "api_key", displayTokenPrefix(token), true
 		}
 	case MetaAuthSessionOrAPIKey:
 		if cookie, err := r.Cookie(sessionCookieName); err == nil {
 			if IsValidSessionToken(cookie.Value) {
-				return "invalid_session", true
+				return "invalid_session", "session", "", true
 			}
-			return "", false
+			return "", "", "", false
 		}
 		if token, ok := ParseBearerToken(r); ok && IsValidAPIKeyToken(token) {
-			return "invalid_api_key", true
+			return "invalid_api_key", "api_key", displayTokenPrefix(token), true
 		}
 	case MetaAuthMachineToken:
 		if token, ok := ParseBearerToken(r); ok && IsValidMachineToken(token) {
-			return "invalid_machine_token", true
+			return "invalid_machine_token", "machine_token", "", true
 		}
 	case MetaAuthInternalToken:
 		if _, ok := SingleHeaderNonEmpty(r, internalTokenHeader); ok {
-			return "invalid_internal_token", true
+			return "invalid_internal_token", "internal_token", "", true
 		}
 	}
-	return "", false
+	return "", "", "", false
 }
 
-func (g *gateEnv) audit(r *http.Request, meta RouteMeta, principal Principal, outcome, reason string) {
-	if g.services.AuditSink == nil {
-		return
+// displayTokenPrefix 返回安全基线 §1 规定的展示前缀（前 12 字符：cnx_ + 8）；
+// 绝不输出完整令牌或哈希。
+func displayTokenPrefix(token string) string {
+	const displayPrefixLen = 12
+	if len(token) <= displayPrefixLen {
+		return token
 	}
-	g.services.AuditSink.Record(r.Context(), AuditEvent{
-		RequestID:   RequestID(r.Context()),
-		RouteID:     meta.ID,
-		OperationID: meta.OperationID,
-		Outcome:     outcome,
-		Reason:      reason,
-		Principal:   principal,
-	})
+	return token[:displayPrefixLen]
+}
+
+func (g *gateEnv) audit(r *http.Request, meta RouteMeta, principal Principal, outcome, reason string, elev Elevation, credKind, tokenPrefix string) error {
+	if g.services.AuditSink == nil {
+		return nil
+	}
+	clientIP, _ := ClientInfoFromContext(r.Context())
+	ev := AuditEvent{
+		RequestID:      RequestID(r.Context()),
+		RouteID:        meta.ID,
+		OperationID:    meta.OperationID,
+		Outcome:        outcome,
+		Reason:         reason,
+		Principal:      principal,
+		ClientIP:       clientIP.IPString(),
+		Elevation:      elev,
+		CredentialKind: credKind,
+		TokenPrefix:    displayTokenPrefix(tokenPrefix),
+	}
+	if sink, ok := g.services.AuditSink.(ErrorAuditSink); ok {
+		return sink.RecordWithError(r.Context(), ev)
+	}
+	g.services.AuditSink.Record(r.Context(), ev)
+	return nil
 }
 
 func (g *gateEnv) writeGateError(w http.ResponseWriter, r *http.Request, appErr *core.Error, outcome string) {
