@@ -270,7 +270,7 @@ type adminAuditRecord struct {
 	details    map[string]any
 }
 
-func (s *Service) emitAdminAudit(ctx context.Context, rec adminAuditRecord) {
+func (s *Service) emitAdminAudit(ctx context.Context, rec adminAuditRecord) error {
 	details := rec.details
 	if details != nil {
 		copied := make(map[string]any, len(details))
@@ -279,7 +279,7 @@ func (s *Service) emitAdminAudit(ctx context.Context, rec adminAuditRecord) {
 		}
 		details = copied
 	}
-	s.recordAudit(ctx, AuditEvent{
+	return s.recordAudit(ctx, AuditEvent{
 		Action: rec.action, Outcome: rec.outcome, ActorType: "user", ActorID: rec.actorID,
 		ResourceType: "user", ResourceID: rec.resourceID, Details: details,
 	})
@@ -329,7 +329,9 @@ func (s *Service) denyAdmin(ctx context.Context, actorID, targetID string, appEr
 		action: AuditActionAuthorizationDeny, outcome: audit.OutcomeDenied,
 		actorID: actorID, resourceID: targetID, details: map[string]any{"reason": reason},
 	}
-	s.emitAdminAudit(ctx, rec)
+	if err := s.emitAdminAudit(ctx, rec); err != nil {
+		return errServiceUnavailable(err)
+	}
 	if s.auditWriter != nil {
 		if _, err := s.auditWriter.Record(ctx, s.adminAuditEntry(ctx, rec)); err != nil {
 			return errServiceUnavailable(err)
@@ -1033,7 +1035,9 @@ func (s *Service) CreateUser(ctx context.Context, actorID string, in CreateUserI
 		return AdminUserDetail{}, errInternal(err)
 	}
 	committed = true
-	s.emitAdminAudit(ctx, auditRec)
+	if err := s.emitAdminAudit(ctx, auditRec); err != nil {
+		return AdminUserDetail{}, errServiceUnavailable(err)
+	}
 	return detail, nil
 }
 
@@ -1151,7 +1155,9 @@ func (s *Service) UpdateUser(ctx context.Context, actorID, targetID string, in U
 	}
 	committed = true
 	if auditRec != nil {
-		s.emitAdminAudit(ctx, *auditRec)
+		if err := s.emitAdminAudit(ctx, *auditRec); err != nil {
+			return AdminUserDetail{}, errServiceUnavailable(err)
+		}
 	}
 	return detail, nil
 }
@@ -1251,7 +1257,9 @@ func (s *Service) DeleteUser(ctx context.Context, actorID, targetID string, ifMa
 		return errInternal(err)
 	}
 	committed = true
-	s.emitAdminAudit(ctx, auditRec)
+	if err := s.emitAdminAudit(ctx, auditRec); err != nil {
+		return errServiceUnavailable(err)
+	}
 	return nil
 }
 
@@ -1307,7 +1315,9 @@ func (s *Service) EnableUser(ctx context.Context, actorID, targetID string) (Adm
 	}
 	committed = true
 	if auditRec != nil {
-		s.emitAdminAudit(ctx, *auditRec)
+		if err := s.emitAdminAudit(ctx, *auditRec); err != nil {
+			return AdminUserDetail{}, errServiceUnavailable(err)
+		}
 	}
 	return detail, nil
 }
@@ -1398,7 +1408,9 @@ func (s *Service) DisableUser(ctx context.Context, actorID, targetID string) (Ad
 	}
 	committed = true
 	if auditRec != nil {
-		s.emitAdminAudit(ctx, *auditRec)
+		if err := s.emitAdminAudit(ctx, *auditRec); err != nil {
+			return AdminUserDetail{}, errServiceUnavailable(err)
+		}
 	}
 	return detail, nil
 }
@@ -1514,7 +1526,9 @@ func (s *Service) AssignUserRole(ctx context.Context, actorID, targetID, roleID 
 		return AdminUserDetail{}, errInternal(err)
 	}
 	committed = true
-	s.emitAdminAudit(ctx, auditRec)
+	if err := s.emitAdminAudit(ctx, auditRec); err != nil {
+		return AdminUserDetail{}, errServiceUnavailable(err)
+	}
 	return detail, nil
 }
 
@@ -1597,7 +1611,9 @@ func (s *Service) RevokeUserRole(ctx context.Context, actorID, targetID, roleID 
 		return errInternal(err)
 	}
 	committed = true
-	s.emitAdminAudit(ctx, auditRec)
+	if err := s.emitAdminAudit(ctx, auditRec); err != nil {
+		return errServiceUnavailable(err)
+	}
 	return nil
 }
 

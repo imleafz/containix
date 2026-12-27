@@ -172,9 +172,11 @@ type AuditEvent struct {
 	Details      map[string]any
 }
 
-// AuditSink 接收认证/资料域审计事件（#66 审计服务落地后接入持久化与哈希链）。
+// AuditSink 接收认证/资料域审计事件。安全相关事件持久化失败必须返回错误，
+// 由 service 按 fail-closed 语义终止当前操作（不得静默成功）；未纳入 #66 闭集的
+// 遥测事件明确忽略并返回 nil。
 type AuditSink interface {
-	Record(ctx context.Context, event AuditEvent)
+	Record(ctx context.Context, event AuditEvent) error
 }
 
 // TOTPVerifier 是自助改密等敏感操作所需的 TOTP 校验钩子（#51 TOTP 服务实现）。

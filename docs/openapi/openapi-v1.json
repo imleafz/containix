@@ -141,6 +141,374 @@
         "x-containix-max-body-bytes": 1048576
       }
     },
+    "/api/v1/apikeys": {
+      "get": {
+        "operationId": "listAPIKeys",
+        "summary": "列出可见 API Key",
+        "description": "仅用户会话可调用；返回本人个人密钥及具备 membership:manage 的团队密钥元数据（含吊销历史），永不返回明文 token 或 token_hash；支持 scope/team_id 过滤与偏移分页。",
+        "tags": [
+          "apikeys"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页条数，默认 50，1..200。",
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "偏移量（默认 0；offset+limit<=10000）。",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "作用域过滤（personal/team）。",
+            "schema": {
+              "enum": [
+                "personal",
+                "team"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "description": "团队过滤（UUIDv7；需该团队 membership:manage）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/APIKeyListData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.apikeys.list",
+        "x-containix-operation-id": "listAPIKeys",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "offset",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      },
+      "post": {
+        "operationId": "createAPIKey",
+        "summary": "创建 API Key",
+        "description": "仅用户会话（Cookie + CSRF/Origin）；团队密钥另需该团队 membership:manage 且权限不得超过签发人当前团队权限、不得含平台专属动作或 *。响应 Cache-Control: no-store 且仅本次返回明文 token。",
+        "tags": [
+          "apikeys"
+        ],
+        "requestBody": {
+          "description": "创建 API Key 请求体（严格 JSON，上限 64 KiB）。",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/APIKeyCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": {
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            },
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/APIKeyCreated"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.apikeys.create",
+        "x-containix-operation-id": "createAPIKey",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 65536
+      }
+    },
+    "/api/v1/apikeys/{id}": {
+      "delete": {
+        "operationId": "revokeAPIKey",
+        "summary": "吊销 API Key",
+        "description": "仅用户会话（Cookie + CSRF/Origin）；个人密钥仅 owner 可吊销，团队密钥需该团队 membership:manage。保留历史行并写 revoked_at/revoked_reason，立即生效；已吊销返回 409 CONFLICT。",
+        "tags": [
+          "apikeys"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          }
+        ],
+        "x-containix-route-id": "api.apikeys.revoke",
+        "x-containix-operation-id": "revokeAPIKey",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "",
+        "x-containix-scope": "self",
+        "x-containix-csrf": "required",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "success",
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "operationId": "listAuditLogs",
@@ -4543,6 +4911,280 @@
   },
   "components": {
     "schemas": {
+      "APIKey": {
+        "additionalProperties": true,
+        "description": "API Key 安全元数据（不含明文 token 与 token_hash；包含吊销历史）。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "owner_user_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revoked_reason": {
+            "maxLength": 64,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "personal",
+              "team"
+            ],
+            "type": "string"
+          },
+          "team_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_prefix": {
+            "maxLength": 12,
+            "minLength": 12,
+            "pattern": "^cnx_[A-Za-z0-9_-]{8}$",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "last_used_at",
+          "name",
+          "owner_user_id",
+          "permissions",
+          "revoked_at",
+          "revoked_reason",
+          "scope",
+          "team_id",
+          "token_prefix",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "APIKeyCreateRequest": {
+        "additionalProperties": false,
+        "description": "创建 API Key 请求体；严格 JSON，未知字段 422。scope 缺省为 personal；团队密钥需 team_id 与非空 permissions；expires_at 缺省 90 天、最长 365 天且必须晚于当前时间。",
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "enum": [
+              "personal",
+              "team"
+            ],
+            "type": "string"
+          },
+          "team_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "APIKeyCreated": {
+        "additionalProperties": true,
+        "description": "创建 API Key 响应 data：安全元数据 + 仅本次返回的明文 token。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "owner_user_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revoked_reason": {
+            "maxLength": 64,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "personal",
+              "team"
+            ],
+            "type": "string"
+          },
+          "team_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "description": "API Key 明文令牌（cnx_ + 43 字符 base64url），仅创建响应返回一次，Cache-Control: no-store。",
+            "maxLength": 47,
+            "minLength": 47,
+            "pattern": "^cnx_[A-Za-z0-9_-]{43}$",
+            "type": "string"
+          },
+          "token_prefix": {
+            "maxLength": 12,
+            "minLength": 12,
+            "pattern": "^cnx_[A-Za-z0-9_-]{8}$",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "last_used_at",
+          "name",
+          "owner_user_id",
+          "permissions",
+          "revoked_at",
+          "revoked_reason",
+          "scope",
+          "team_id",
+          "token",
+          "token_prefix",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "APIKeyListData": {
+        "additionalProperties": true,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/APIKey"
+            },
+            "type": "array"
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/OffsetPagination"
+          }
+        },
+        "required": [
+          "items",
+          "pagination"
+        ],
+        "type": "object"
+      },
       "AccessSurfaceData": {
         "additionalProperties": true,
         "properties": {

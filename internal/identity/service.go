@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"github.com/imleafz/containix/internal/audit"
+	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/httpx"
@@ -38,6 +39,8 @@ type serviceConfig struct {
 	totp           TOTPVerifier
 	builtinTOTP    bool
 	auditWriter    AuditWriter
+	apiKeyProvider authzengine.APIKeyProvider
+	apiKeyAuthz    APIKeyTeamAuthorizer
 }
 
 // Option 配置 Service。
@@ -134,8 +137,9 @@ type AuditWriter interface {
 	Record(ctx context.Context, entry audit.Entry) (string, error)
 }
 
-// WithAuditWriter 注入 #66 审计写入器：用户管理写操作与管理员重置密码在同一事务内
-// 追加 audit_logs（fail-closed，事务回滚时不落审计）。未注入时仅经 AuditSink 钩子报告。
+// WithAuditWriter 注入 #66 审计写入器：用户管理写操作、管理员重置密码与 API Key
+// 生命周期（创建/吊销/团队批量吊销）在同一事务内追加 audit_logs（fail-closed，
+// 审计失败回滚业务并返回 503）；API Key 生命周期在未注入 Writer 时拒绝执行（503）。
 func WithAuditWriter(w AuditWriter) Option {
 	return func(c *serviceConfig) {
 		if w != nil {
@@ -147,19 +151,21 @@ func WithAuditWriter(w AuditWriter) Option {
 // Service 是本地认证与不透明会话服务，同时实现 httpx.Authenticator（session 模式）、
 // httpx.SessionCookieCleaner 与 /api/v1/auth/* 所需的 CSRF/审计辅助。
 type Service struct {
-	db          store.DB
-	suite       crypto.CryptoSuite
-	hasher      crypto.PasswordHasher
-	settings    SecuritySettingsProvider
-	mfa         MFAEvaluator
-	audit       AuditSink
-	random      func(int) ([]byte, error)
-	csrf        *CSRFResolver
-	kdfSem      chan struct{}
-	dummy       string
-	avatar      AvatarStore
-	totp        TOTPVerifier
-	auditWriter AuditWriter
+	db             store.DB
+	suite          crypto.CryptoSuite
+	hasher         crypto.PasswordHasher
+	settings       SecuritySettingsProvider
+	mfa            MFAEvaluator
+	audit          AuditSink
+	random         func(int) ([]byte, error)
+	csrf           *CSRFResolver
+	kdfSem         chan struct{}
+	dummy          string
+	avatar         AvatarStore
+	totp           TOTPVerifier
+	auditWriter    AuditWriter
+	apiKeyProvider authzengine.APIKeyProvider
+	apiKeyAuthz    APIKeyTeamAuthorizer
 }
 
 var (
@@ -205,18 +211,20 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		return nil, err
 	}
 	s := &Service{
-		db:          db,
-		suite:       suite,
-		hasher:      cfg.hasher,
-		settings:    cfg.settings,
-		mfa:         cfg.mfa,
-		audit:       cfg.audit,
-		random:      cfg.random,
-		csrf:        csrfResolver,
-		kdfSem:      make(chan struct{}, cfg.kdfConcurrency),
-		avatar:      cfg.avatar,
-		totp:        cfg.totp,
-		auditWriter: cfg.auditWriter,
+		db:             db,
+		suite:          suite,
+		hasher:         cfg.hasher,
+		settings:       cfg.settings,
+		mfa:            cfg.mfa,
+		audit:          cfg.audit,
+		random:         cfg.random,
+		csrf:           csrfResolver,
+		kdfSem:         make(chan struct{}, cfg.kdfConcurrency),
+		avatar:         cfg.avatar,
+		totp:           cfg.totp,
+		auditWriter:    cfg.auditWriter,
+		apiKeyProvider: cfg.apiKeyProvider,
+		apiKeyAuthz:    cfg.apiKeyAuthz,
 	}
 	dummy, err := cfg.hasher.Hash([]byte(dummyPasswordPlaintext))
 	if err != nil {
@@ -228,6 +236,9 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 	s.dummy = dummy
 	if s.totp == nil && cfg.builtinTOTP {
 		s.totp = s
+	}
+	if err := s.configureAPIKeys(db, cfg.apiKeyProvider, cfg.apiKeyAuthz); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
@@ -293,11 +304,18 @@ func (s *Service) verifyCredentialSnapshotTx(ctx context.Context, tx store.Tx, u
 	return nil
 }
 
-func (s *Service) recordLoginFailure(ctx context.Context) {
-	s.recordAudit(ctx, AuditEvent{
+func (s *Service) recordLoginFailure(ctx context.Context) error {
+	return s.recordAudit(ctx, AuditEvent{
 		Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
 		Details: map[string]any{"reason": "invalid_credentials"},
 	})
+}
+
+func (s *Service) loginFailure(ctx context.Context) (LoginResult, *core.Error) {
+	if err := s.recordLoginFailure(ctx); err != nil {
+		return LoginResult{}, errServiceUnavailable(err)
+	}
+	return LoginResult{}, invalidCredentialsError()
 }
 
 func registrationDisabledError() *core.Error {
@@ -366,9 +384,9 @@ func (s *Service) randomToken(prefix string) (string, string, error) {
 	return token, HashToken(token), nil
 }
 
-func (s *Service) recordAudit(ctx context.Context, event AuditEvent) {
+func (s *Service) recordAudit(ctx context.Context, event AuditEvent) error {
 	if s.audit == nil {
-		return
+		return nil
 	}
 	if event.RequestID == "" {
 		event.RequestID = httpx.RequestID(ctx)
@@ -380,7 +398,7 @@ func (s *Service) recordAudit(ctx context.Context, event AuditEvent) {
 		}
 		event.Details = copied
 	}
-	s.audit.Record(ctx, event)
+	return s.audit.Record(ctx, event)
 }
 
 func (s *Service) loadSettings(ctx context.Context) (SecuritySettings, *core.Error) {
@@ -512,7 +530,7 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (RegisterResul
 	}
 	committed = true
 
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action:       "auth.register",
 		Outcome:      "success",
 		ActorType:    "user",
@@ -520,7 +538,9 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (RegisterResul
 		ResourceType: "user",
 		ResourceID:   userID,
 		Details:      map[string]any{"first_user": firstUser},
-	})
+	}); err != nil {
+		return RegisterResult{}, errServiceUnavailable(err)
+	}
 	return RegisterResult{User: rec.public(), FirstUser: firstUser}, nil
 }
 
@@ -586,8 +606,7 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 		if appErr := s.verifyDummyPassword(ctx, []byte(password)); appErr != nil {
 			return LoginResult{}, appErr
 		}
-		s.recordLoginFailure(ctx)
-		return LoginResult{}, invalidCredentialsError()
+		return s.loginFailure(ctx)
 	}
 
 	ok, needsRehash, appErr := s.verifyPassword(ctx, []byte(password), rec.PasswordHash)
@@ -595,8 +614,7 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 		return LoginResult{}, appErr
 	}
 	if !ok {
-		s.recordLoginFailure(ctx)
-		return LoginResult{}, invalidCredentialsError()
+		return s.loginFailure(ctx)
 	}
 	expected := &credentialSnapshot{
 		passwordHash:      rec.PasswordHash,
@@ -627,16 +645,17 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 			token, expiresAt, appErr := s.issueMFAChallenge(ctx, rec.ID, expected)
 			if appErr != nil {
 				if appErr.Code == core.CodeUnauthenticated {
-					s.recordLoginFailure(ctx)
-					return LoginResult{}, invalidCredentialsError()
+					return s.loginFailure(ctx)
 				}
 				return LoginResult{}, appErr
 			}
-			s.recordAudit(ctx, AuditEvent{
+			if err := s.recordAudit(ctx, AuditEvent{
 				Action: "auth.login.mfa_required", Outcome: "success", ActorType: "user", ActorID: rec.ID,
 				ResourceType: "user", ResourceID: rec.ID,
 				Details: map[string]any{"reason": "mfa_required"},
-			})
+			}); err != nil {
+				return LoginResult{}, errServiceUnavailable(err)
+			}
 			return LoginResult{
 				User: rec.public(), MFARequired: true, ChallengeToken: token, ChallengeExpiresAt: expiresAt,
 			}, nil
@@ -646,18 +665,19 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 	session, appErr := s.createSessionForUser(ctx, rec.ID, settings.SingleSession, true, expected)
 	if appErr != nil {
 		if appErr.Code == core.CodeUnauthenticated {
-			s.recordLoginFailure(ctx)
-			return LoginResult{}, invalidCredentialsError()
+			return s.loginFailure(ctx)
 		}
 		return LoginResult{}, appErr
 	}
 	if refreshed, err := s.findUserByIDWith(ctx, s.db, rec.ID); err == nil {
 		rec = refreshed
 	}
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: "auth.login", Outcome: "success", ActorType: "user", ActorID: rec.ID,
 		ResourceType: "user", ResourceID: rec.ID,
-	})
+	}); err != nil {
+		return LoginResult{}, errServiceUnavailable(err)
+	}
 	return LoginResult{User: rec.public(), Session: &session}, nil
 }
 
@@ -807,10 +827,12 @@ func (s *Service) IssueSession(ctx context.Context, userID string) (Session, *co
 	if appErr != nil {
 		return Session{}, appErr
 	}
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: "auth.session.issued", Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "session", ResourceID: session.ID,
-	})
+	}); err != nil {
+		return Session{}, errServiceUnavailable(err)
+	}
 	return session, nil
 }
 
@@ -943,11 +965,13 @@ func (s *Service) Logout(ctx context.Context, sessionID string) *core.Error {
 		return errInternal(err)
 	}
 	if affected, _ := res.RowsAffected(); affected > 0 {
-		s.recordAudit(ctx, AuditEvent{
+		if err := s.recordAudit(ctx, AuditEvent{
 			Action: "auth.logout", Outcome: "success", ActorType: "user", ActorID: userID,
 			ResourceType: "session", ResourceID: sessionID,
 			Details: map[string]any{"reason": string(RevokeReasonLogout)},
-		})
+		}); err != nil {
+			return errServiceUnavailable(err)
+		}
 	}
 	return nil
 }
@@ -983,11 +1007,13 @@ func (s *Service) RevokeSession(ctx context.Context, sessionID string, reason Re
 		return errInternal(err)
 	}
 	if affected, _ := res.RowsAffected(); affected > 0 {
-		s.recordAudit(ctx, AuditEvent{
+		if err := s.recordAudit(ctx, AuditEvent{
 			Action: "auth.session.revoked", Outcome: "success", ActorType: "user", ActorID: userID,
 			ResourceType: "session", ResourceID: sessionID,
 			Details: map[string]any{"reason": string(reason)},
-		})
+		}); err != nil {
+			return errServiceUnavailable(err)
+		}
 	}
 	return nil
 }
@@ -1027,11 +1053,13 @@ func (s *Service) revokeAllUserSessions(ctx context.Context, userID string, reas
 	}
 	committed = true
 	if affected > 0 {
-		s.recordAudit(ctx, AuditEvent{
+		if err := s.recordAudit(ctx, AuditEvent{
 			Action: action, Outcome: "success", ActorType: "user", ActorID: userID,
 			ResourceType: "user", ResourceID: userID,
 			Details: map[string]any{"reason": string(reason), "revoked_sessions": affected},
-		})
+		}); err != nil {
+			return 0, errServiceUnavailable(err)
+		}
 	}
 	return affected, nil
 }
@@ -1139,11 +1167,13 @@ func (s *Service) RotateSession(ctx context.Context, oldSessionID string, reason
 		return Session{}, errInternal(err)
 	}
 	committed = true
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: "auth.session.rotated", Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "session", ResourceID: session.ID,
 		Details: map[string]any{"reason": string(reason), "rotated_from": oldSessionID},
-	})
+	}); err != nil {
+		return Session{}, errServiceUnavailable(err)
+	}
 	return session, nil
 }
 
@@ -1214,14 +1244,16 @@ func (s *Service) AdminResetPassword(ctx context.Context, actorID, targetUserID,
 		return errInternal(err)
 	}
 	committed = true
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: auditRec.action, Outcome: "success", ActorType: "user", ActorID: actorID,
 		ResourceType: "user", ResourceID: targetUserID,
 		Details: map[string]any{
 			"reason": string(RevokeReasonAdminReset), "new_generation": generation + 1,
 			"revoked_sessions": revoked,
 		},
-	})
+	}); err != nil {
+		return errServiceUnavailable(err)
+	}
 	return nil
 }
 

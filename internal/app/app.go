@@ -91,8 +91,10 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	}
 	replicaID := replicaUUID.String()
 	baseline := metrics.NewBaseline(version.Version, string(cfg.Role), strings.TrimPrefix(runtime.Version(), "go"))
-	// #66 审计写入器：管理员用户管理、settings.updated 与重置密码同事务落库；
-	// 同一 Writer/Sink 注入 settings.Service、identity、authzengine 与网关 GateServices.AuditSink。
+	// #66 审计写入器：管理员用户管理/重置密码、API Key 生命周期（创建/吊销/团队批量吊销）
+	// 与 settings.updated 同事务落库；同一 Writer/Sink 同时注入 settings.Service、identity
+	// （AuditWriter + 其余认证/资料事件 AuditSink）、authzengine 与网关 GateServices.AuditSink
+	// （拒绝/CSRF/认证失败落库）。
 	auditWriter, err := audit.NewWriter(st, audit.WriterOptions{
 		ReplicaID: replicaID,
 		Logger:    log,
@@ -103,6 +105,8 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		return nil, err
 	}
 	auditSink := &audit.Sink{Writer: auditWriter, Logger: log, Metrics: baseline}
+	identityAuditSink := &identity.IdentityEventSink{Writer: auditWriter}
+	apiKeyProvider := authzengine.NewStoreAPIKeyProvider(st)
 	// #70 系统设置页面与 JSON API 共用 settings.Service 校验/版本并发/审计钩子。
 	settingsSvc, err := settings.NewService(st,
 		settings.WithAuditRecorder(settingsAuditRecorder{writer: auditWriter}),
@@ -112,13 +116,24 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		closeAvatar()
 		return nil, err
 	}
+	authzSvc, err := authzengine.NewEngine(st,
+		authzengine.WithAuditSink(auditSink),
+		authzengine.WithAPIKeyProvider(apiKeyProvider),
+	)
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
 	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
 	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）；头像存储未注入时
-	// 头像端点 503 fail-closed。
+	// 头像端点 503 fail-closed；API Key provider 与 authzengine 共用同一实例/语义。
 	identityOpts := []identity.Option{
 		identity.WithSecuritySettingsProvider(settingsSvc),
 		identity.WithBuiltinTOTPVerifier(),
 		identity.WithAuditWriter(auditWriter),
+		identity.WithAuditSink(identityAuditSink),
+		identity.WithAPIKeyProvider(apiKeyProvider),
+		identity.WithAPIKeyTeamAuthorizer(authzSvc),
 	}
 	if avatarStore != nil {
 		identityOpts = append(identityOpts, identity.WithAvatarStore(avatarStore))
@@ -128,15 +143,12 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		closeAvatar()
 		return nil, err
 	}
-	authzSvc, err := authzengine.NewEngine(st, authzengine.WithAuditSink(auditSink))
-	if err != nil {
-		closeAvatar()
-		return nil, err
-	}
+	apiKeyAuthenticator := identity.NewAPIKeyAuthenticator(identitySvc)
 	srvOpts := append([]server.Option{
 		server.WithDB(st),
 		server.WithMetrics(baseline),
 		server.WithIdentity(identitySvc),
+		server.WithAPIKeyAuthenticator(apiKeyAuthenticator),
 		server.WithSettingsService(settingsSvc),
 		server.WithAuthorizer(authzSvc),
 		server.WithAuditSink(auditSink),

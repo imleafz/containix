@@ -252,10 +252,12 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, in ProfileUp
 	committed = true
 
 	details := map[string]any{"changed_fields": changed}
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionProfileUpdate, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "user", ResourceID: userID, Details: details,
-	})
+	}); err != nil {
+		return User{}, errServiceUnavailable(err)
+	}
 	return rec.public(), nil
 }
 
@@ -280,15 +282,22 @@ func validTOTPCode(code string) bool {
 	return true
 }
 
-func (s *Service) recordPasswordFailure(ctx context.Context, userID, reason string) {
+func (s *Service) recordPasswordFailure(ctx context.Context, userID, reason string) error {
 	actorType := "user"
 	if userID == "" {
 		actorType = "anonymous"
 	}
-	s.recordAudit(ctx, AuditEvent{
+	return s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionProfilePasswordFail, Outcome: "failure", ActorType: actorType, ActorID: userID,
 		ResourceType: "user", ResourceID: userID, Details: map[string]any{"reason": reason},
 	})
+}
+
+func (s *Service) passwordFailure(ctx context.Context, userID, reason string) (int64, *core.Error) {
+	if err := s.recordPasswordFailure(ctx, userID, reason); err != nil {
+		return 0, errServiceUnavailable(err)
+	}
+	return 0, invalidCredentialsError()
 }
 
 // ChangePassword 实现 POST /api/v1/profile/password 自助改密：
@@ -330,8 +339,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 		if dummyErr := s.verifyDummyPassword(ctx, []byte(in.CurrentPassword)); dummyErr != nil {
 			return 0, dummyErr
 		}
-		s.recordPasswordFailure(ctx, userID, "invalid_credentials")
-		return 0, invalidCredentialsError()
+		return s.passwordFailure(ctx, userID, "invalid_credentials")
 	}
 	if err != nil {
 		return 0, errInternal(err)
@@ -340,27 +348,29 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 		if dummyErr := s.verifyDummyPassword(ctx, []byte(in.CurrentPassword)); dummyErr != nil {
 			return 0, dummyErr
 		}
-		s.recordPasswordFailure(ctx, userID, "invalid_credentials")
-		return 0, invalidCredentialsError()
+		return s.passwordFailure(ctx, userID, "invalid_credentials")
 	}
 	ok, _, verifyErr := s.verifyPassword(ctx, []byte(in.CurrentPassword), rec.PasswordHash)
 	if verifyErr != nil {
 		return 0, verifyErr
 	}
 	if !ok {
-		s.recordPasswordFailure(ctx, userID, "invalid_credentials")
-		return 0, invalidCredentialsError()
+		return s.passwordFailure(ctx, userID, "invalid_credentials")
 	}
 
 	if settings.OTPEnabled {
 		requiresMFA, mfaErr := s.mfa.RequiresMFA(ctx, userID)
 		if mfaErr != nil {
-			s.recordPasswordFailure(ctx, userID, "totp_unavailable")
+			if err := s.recordPasswordFailure(ctx, userID, "totp_unavailable"); err != nil {
+				return 0, errServiceUnavailable(err)
+			}
 			return 0, errServiceUnavailable(mfaErr)
 		}
 		if requiresMFA {
 			if s.totp == nil {
-				s.recordPasswordFailure(ctx, userID, "totp_unavailable")
+				if err := s.recordPasswordFailure(ctx, userID, "totp_unavailable"); err != nil {
+					return 0, errServiceUnavailable(err)
+				}
 				return 0, errServiceUnavailable(errors.New("identity: totp verifier not configured"))
 			}
 			if in.TOTPCode == "" {
@@ -375,12 +385,13 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 			}
 			totpOK, totpErr := s.totp.VerifyTOTP(ctx, userID, in.TOTPCode)
 			if totpErr != nil {
-				s.recordPasswordFailure(ctx, userID, "totp_unavailable")
+				if err := s.recordPasswordFailure(ctx, userID, "totp_unavailable"); err != nil {
+					return 0, errServiceUnavailable(err)
+				}
 				return 0, errServiceUnavailable(totpErr)
 			}
 			if !totpOK {
-				s.recordPasswordFailure(ctx, userID, "totp_invalid")
-				return 0, invalidCredentialsError()
+				return s.passwordFailure(ctx, userID, "totp_invalid")
 			}
 		}
 	}
@@ -416,8 +427,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 	// 失败审计必须在显式回滚释放事务连接之后调用，避免 DB-backed AuditSink 重入死锁。
 	if affected, _ := res.RowsAffected(); affected != 1 {
 		_ = tx.Rollback(ctx)
-		s.recordPasswordFailure(ctx, userID, "invalid_credentials")
-		return 0, invalidCredentialsError()
+		return s.passwordFailure(ctx, userID, "invalid_credentials")
 	}
 	revoked, err := s.revokeUserSessionsTx(ctx, tx, userID, string(RevokeReasonPasswordChanged), nowMS)
 	if err != nil {
@@ -432,7 +442,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 	}
 	committed = true
 
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionProfilePassword, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "user", ResourceID: userID,
 		Details: map[string]any{
@@ -440,6 +450,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 			"revoked_sessions": revoked,
 			"new_generation":   newGeneration,
 		},
-	})
+	}); err != nil {
+		return 0, errServiceUnavailable(err)
+	}
 	return revoked, nil
 }
