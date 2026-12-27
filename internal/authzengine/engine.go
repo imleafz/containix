@@ -9,6 +9,7 @@ import (
 	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/objectmeta"
 	"github.com/imleafz/containix/internal/store"
 )
 
@@ -325,6 +326,19 @@ func (e *Engine) AuthorizeObject(ctx context.Context, principal httpx.Principal,
 		return core.New(core.CodeForbidden)
 	}
 	return ac.AuthorizeObject(ctx, envID, kind, objectID, action)
+}
+
+// AuthorizeObjectWithLabels 是面向对象服务层的标签安全入口（安全基线 §5.3/ADR 0017）：
+// 先剥离 containix.* 与 com.docker.compose.* 保留标签并返回可安全用于响应/日志的副本，
+// 再仅依据 object_ownership 与角色/环境范围数据库事实执行对象授权。标签永远不参与
+// 归属、权限或策略推导——不可信标签不能伪造归属/权限/标签策略。
+//
+// M4 对象路由尚未全部落地时，测试通过本方法 + 真实 authzengine 验证标签剥离与
+// 归属事实源边界；后续对象服务/适配器应在读取对象标签时复用
+// objectmeta.StripReservedLabels（或本方法）并在返回/落库前使用剥离后的副本。
+func (e *Engine) AuthorizeObjectWithLabels(ctx context.Context, principal httpx.Principal, envID, kind, objectID, action string, labels map[string]string) (map[string]string, error) {
+	sanitized := objectmeta.StripReservedLabels(labels)
+	return sanitized, e.AuthorizeObject(ctx, principal, envID, kind, objectID, action)
 }
 
 // AuthorizeObjects 检查主体对批量对象的对象级权限；任一失败整批 404，不部分执行。

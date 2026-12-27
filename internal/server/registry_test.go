@@ -46,10 +46,23 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 	if len(metas) != 94 {
 		t.Fatalf("registered routes = %d, want 94: %+v", len(metas), metas)
 	}
+	if problems := httpx.ValidateRouteCoverage(metas, server.DocumentedRoutePermissionExceptions()); len(problems) != 0 {
+		t.Fatalf("registered route coverage problems: %v", problems)
+	}
+	// 明确断言例外清单逐条提供理由并精确命中注册路由，防止孤儿/过期例外。
+	for _, ex := range server.DocumentedRoutePermissionExceptions() {
+		if ex.Reason == "" || ex.ID == "" || ex.Auth == "" || ex.Surface == "" || ex.Scope == "" {
+			t.Errorf("documented route permission exception incomplete: %+v", ex)
+		}
+	}
+	// 全部访问面均有生产路由（page/fragment/api/probe；machine/internal/SSE/WS 由
+	// httpx.RouteCoverage 单测与合成注册覆盖，尚未有 M2 生产路由）。
+	surfaces := map[httpx.MetaSurface]bool{}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}
 	seenOp := map[string]bool{}
 	for _, meta := range metas {
+		surfaces[meta.Surface] = true
 		if err := meta.Validate(); err != nil {
 			t.Errorf("registered route %q invalid: %v", meta.ID, err)
 		}
@@ -79,6 +92,13 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		}
 		if strings.HasPrefix(meta.Path, "/static") {
 			t.Errorf("static assets must be exempt from RouteMeta, found %q", meta.ID)
+		}
+	}
+	for _, surface := range []httpx.MetaSurface{
+		httpx.MetaSurfacePage, httpx.MetaSurfaceFragment, httpx.MetaSurfaceAPI, httpx.MetaSurfaceProbe,
+	} {
+		if !surfaces[surface] {
+			t.Errorf("no registered production route for surface %q", surface)
 		}
 	}
 	for _, ep := range opsbaseline.OpsEndpoints {

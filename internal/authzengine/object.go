@@ -5,6 +5,7 @@ import (
 
 	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/core"
+	"github.com/imleafz/containix/internal/httpx"
 )
 
 type channelCandidate struct {
@@ -190,7 +191,53 @@ func (c *AuthzContext) authorizeObjectAction(ctx context.Context, envID, kind, o
 // AuthorizeObjects 对批量对象执行统一预检：任一对象缺少对象权限或不存在时整批
 // 返回 404；范围/动作不足返回 403。方法本身不执行任何副作用，调用方必须在全部
 // 通过后再进入事务执行，确保不做部分执行。
+//
+// 批处理路由通常不含单对象 ID，网关路由级授权只校验范围/动作，对象层预检在
+// service 层调用本方法完成；因此预检失败时在此按当前路由/主体上下文写一次拒绝
+// 审计（经 WithAuditSink 注入的 sink；无路由上下文的直接单元测试不写），避免
+// 批量整批 404/403 漏记审计；写入失败经 ErrorAuditSink 返回 503 fail-closed。
 func (c *AuthzContext) AuthorizeObjects(ctx context.Context, envID, kindRaw string, objectIDs []string, action string) error {
+	return c.auditPreflightDenial(ctx, c.authorizeObjects(ctx, envID, kindRaw, objectIDs, action))
+}
+
+func (c *AuthzContext) auditPreflightDenial(ctx context.Context, err error) error {
+	if err == nil || c == nil || c.engine == nil || c.engine.audit == nil {
+		return err
+	}
+	meta, ok := httpx.RouteMetaFromContext(ctx)
+	if !ok || meta.ID == "" || !meta.HasAuditToken(httpx.AuditTokenDenial) {
+		return err
+	}
+	principal, ok := httpx.PrincipalFromContext(ctx)
+	if !ok {
+		principal = c.principal
+	}
+	reason := "forbidden"
+	if appErr, ok := core.AsError(err); ok && appErr.Code == core.CodeNotFound {
+		reason = "object_denied"
+	}
+	ev := httpx.AuditEvent{
+		RequestID:   httpx.RequestID(ctx),
+		RouteID:     meta.ID,
+		OperationID: meta.OperationID,
+		Outcome:     "denied",
+		Reason:      reason,
+		Principal:   principal,
+	}
+	if info, ok := httpx.ClientInfoFromContext(ctx); ok {
+		ev.ClientIP = info.IPString()
+	}
+	if sink, ok := c.engine.audit.(httpx.ErrorAuditSink); ok {
+		if auditErr := sink.RecordWithError(ctx, ev); auditErr != nil {
+			return core.New(core.CodeServiceUnavailable, core.WithCause(auditErr))
+		}
+		return err
+	}
+	c.engine.audit.Record(ctx, ev)
+	return err
+}
+
+func (c *AuthzContext) authorizeObjects(ctx context.Context, envID, kindRaw string, objectIDs []string, action string) error {
 	if c == nil || !c.valid {
 		return core.New(core.CodeForbidden)
 	}

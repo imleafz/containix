@@ -427,14 +427,24 @@ func TestHandlerBoundaryCheck(t *testing.T) {
 	if len(problems) != 0 {
 		t.Fatalf("handler boundary violations: %v", problems)
 	}
-	// 注入违规文件到临时目录，确认检查器能捕获直接导入与 SQL 字面量。
-	dir := t.TempDir()
-	if err := writeBoundarySample(dir, "internal/api/bad.go", "database/sql"); err != nil {
-		t.Fatal(err)
-	}
-	problems = contract.CheckHandlerBoundaries(dir)
-	if len(problems) == 0 || !strings.Contains(problems[0], "database/sql") {
-		t.Fatalf("expected forbidden import detection, got %v", problems)
+	// 注入违规文件到临时目录，确认检查器能捕获直接导入（store/驱动与授权规则）与 SQL 字面量。
+	for _, tc := range []struct {
+		name, rel, importPath, want string
+	}{
+		{"driver import", "internal/api/bad.go", "database/sql", "database/sql"},
+		{"server handler authorization import", "internal/server/bad.go", "github.com/imleafz/containix/internal/authzengine", "handler must not import"},
+		{"api handler authz catalog import", "internal/api/bad_authz.go", "github.com/imleafz/containix/internal/authz", "handler must not import"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := writeBoundarySample(dir, tc.rel, tc.importPath); err != nil {
+				t.Fatal(err)
+			}
+			problems = contract.CheckHandlerBoundaries(dir)
+			if len(problems) == 0 || !strings.Contains(problems[0], tc.want) {
+				t.Fatalf("expected forbidden import detection %q, got %v", tc.want, problems)
+			}
+		})
 	}
 }
 

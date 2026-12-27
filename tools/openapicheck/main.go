@@ -6,7 +6,7 @@
 //  3. 路由注册表公开面与 OpenAPI 操作非双向一一对应；
 //  4. security、x-containix-* 与 RouteMeta / 契约描述符不一致（含 SCIM 分页扩展）；
 //  5. 错误响应不符合通用 ErrorEnvelope / ValidationErrorData（SCIM 按 RFC 7644 例外）；
-//  6. handler 依赖边界（internal/api、internal/web 不直接导入 store/driver 或内联 SQL）。
+//  6. handler 依赖边界（internal/api、internal/web、internal/server 不直接导入 store/driver/authz/authzengine 或内联 SQL）。
 package main
 
 import (

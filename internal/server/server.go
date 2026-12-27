@@ -407,6 +407,9 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 			return nil, err
 		}
 	}
+	if err := validateRegisteredRouteCoverage(reg, cfg.Role.ServesUsers()); err != nil {
+		return nil, err
+	}
 
 	stack := httpx.New(httpx.Options{
 		Logger:               log,
