@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/imleafz/containix/internal/authzadmin"
+	"github.com/imleafz/containix/internal/objectmeta"
 )
 
 func TestReservedObjectLabelNormalizationAndRoots(t *testing.T) {
@@ -179,5 +180,41 @@ func TestStripReservedNestedTypedMapsSlicesAndJSON(t *testing.T) {
 		if _, err := authzadmin.StripReservedJSON(bad); !errors.Is(err, authzadmin.ErrInvalidLabelJSON) {
 			t.Errorf("StripReservedJSON(%q) error = %v, want ErrInvalidLabelJSON", bad, err)
 		}
+	}
+}
+
+func TestLabelHelpersMatchObjectmetaSingleSource(t *testing.T) {
+	keys := []string{
+		"containix.owner",
+		"containix\u200b.owner",
+		"containix\\u0000.owner",
+		"\u0063ontainix.owner",
+		"com.docker.compose\u200b.project",
+		"app",
+		"containix_owner",
+		"my app label",
+	}
+	for _, key := range keys {
+		if got, want := authzadmin.IsReservedLabel(key), objectmeta.IsReservedLabel(key); got != want {
+			t.Errorf("IsReservedLabel(%q): authzadmin=%v objectmeta=%v", key, got, want)
+		}
+	}
+	input := map[any]any{
+		"containix\u200b.owner": "forged",
+		"safe": map[any]string{
+			"com.docker.compose\\u0000.project": "forged-nested",
+			"app":                               "web",
+		},
+		42: "keep-int",
+	}
+	gotNested := authzadmin.StripReservedNested(input)
+	wantNested := objectmeta.StripReservedNested(input)
+	if !reflect.DeepEqual(gotNested, wantNested) {
+		t.Fatalf("StripReservedNested parity mismatch: authzadmin=%#v objectmeta=%#v", gotNested, wantNested)
+	}
+	cleanedAuthz, err1 := authzadmin.StripReservedJSON([]byte(`{"containix\\u200b.owner":"x","app":"web"}`))
+	cleanedObject, err2 := objectmeta.StripReservedJSON([]byte(`{"containix\\u200b.owner":"x","app":"web"}`))
+	if (err1 != nil) != (err2 != nil) || string(cleanedAuthz) != string(cleanedObject) {
+		t.Fatalf("StripReservedJSON parity mismatch: authzadmin=%s/%v objectmeta=%s/%v", cleanedAuthz, err1, cleanedObject, err2)
 	}
 }

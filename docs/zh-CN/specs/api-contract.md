@@ -340,7 +340,7 @@
 - 本地与 CI 门禁：`mise run verify` 包含 `openapi-check`（#62 已加入 `mise.toml` `verify` 数组）；CI `go` job 运行 `mise run openapi-check`，且 `ci.yml` `changes` 的 `go` 路径矩阵已纳入 `docs/openapi/`，由 `ci-ok` 的 `go` 汇总覆盖（#62 已落地）。
 - 运行时一致性：#43 提供 `httpx.Registry` 作为唯一注册入口（生产代码不得直接调用 `http.ServeMux.Handle*` 注册业务路由）；`RouteMeta.Validate()` 在注册时同步校验，非法/重复/缺字段立即失败（启动 fail-closed），测试遍历注册表断言覆盖与元数据完整。
 - 响应契约测试：#62 编写通用契约断言辅助（将实际响应 JSON 对照生成 schema 的必填字段/类型/枚举/错误码/头校验，使用纯 Go 最小校验器，不依赖网络）；#62 对通用外壳、分页、错误码、批量及 409/412/428 并发错误码做表驱动黄金单测（真实 ETag/If-Match 事务判定、幂等指纹与批量执行语义仍由对应领域路由/服务测试覆盖）；#47/#81 集成测试对代表性端点（至少每个错误家族与分页/批量/幂等/并发）校验实际响应与契约一致；除 SCIM RFC 7644 错误体外，任何 `success=false` 响应必须能通过 `ErrorEnvelope` schema，`2xx` 有体响应必须通过对应成功 schema。
-- 服务层共用校验：#43/#60 的覆盖测试断言页面/片段/API 路由调用同一 service 接口/授权判定与审计路径；`internal/api`、`internal/web` handler 包不得直接导入 `database/sql`/驱动/`internal/store` 具体实现或复制 SQL/授权规则（测试或 `go list` 依赖检查 + 代码评审）。静态检查失败时门禁失败。
+- 服务层共用校验：#43/#60 的覆盖测试断言页面/片段/API 路由调用同一 service 接口/授权判定与审计路径；`internal/api`、`internal/web` 与 `internal/server`（页面/片段 handler）不得直接导入 `database/sql`/驱动/`internal/store` 具体实现/`internal/authz`/`internal/authzengine` 或复制 SQL/授权规则（`contract.CheckHandlerBoundaries` 静态 AST 扫描，随 `mise run openapi-check` 与 `internal/contract` 测试执行；SQL 字面量仅按大写关键字上下文匹配以避免误伤普通英文文案，小写内联 SQL 仍由 handler 薄层评审、边界测试与代码评审兜底）。静态检查失败时门禁失败。
 
 ### 7.4 版本化、兼容与破坏性变更规则
 
@@ -376,6 +376,7 @@
 | `openapi` | 派生 | `surface ∈ {api, sse, ws, machine}` 必须出现在公开 OpenAPI；其余 surface 必须不出现 |
 
 - `RouteMeta.Validate()` 必须拒绝未知枚举、非法 id/path、重复 `id`/`operation_id`/`(method, path)`、不满足上述组合约束的条目；注册 API 只暴露经 `Validate` 的注册入口，失败在启动/测试时 fail-closed（不得静默跳过）。
+- **路由授权覆盖校验（#60 已落地）**：`httpx.ValidateRouteCoverage(routes, exceptions)` 在 `server.New` 全部路由（含测试/下游 `WithRouteSetup` 注入）注册完成后同步执行，失败即启动失败；测试同时断言合并 #53/#59/#63/#70 后的 94 条生产路由（OpenAPI 81 个公开操作）逐条通过。规则：全部访问面（page/fragment/api/sse/ws/machine/internal/probe）必须声明完整元数据且 `id`/`operation_id`/(method, 路径形状) 唯一；`auth=public`/`none` 必须 `permission` 为空且 `scope ∈ {self, none}`；已认证路由必须显式声明目录 `permission`、使用 `scope ∈ {self, none}`，或精确匹配文档化例外（当前唯一例外 `api.access_surface.get`：`auth=session_or_api_key`、`scope=platform`、`permission=""`，作用域由 `accesssurface.Service` 与 `Authorizer.AccessSurface` 按 §8.5 校验并记录在 `server.DocumentedRoutePermissionExceptions()`；新增例外必须同步更新本文、门禁与测试）；`surface=machine` 仅允许 `auth=machine_token`、空权限、`scope=none`；`surface=ws` 且 `auth=machine_token`（Agent 隧道机器端点）同样要求空权限与 `scope=none`；`surface=internal` 仅允许 `auth=internal_token`、空权限、`scope=none`；`surface=probe` 固定元数据由 `validateProbeMeta` 校验；例外清单过期/重复/字段不匹配同样失败。未来新增路由缺失元数据、缺权限或违反组合约束在启动与 `mise run test` 自动失败（机器/内部路由仍不出现在公开 OpenAPI 与 UI 访问面）。
 - **运维端点（`surface=probe`）元数据固定**（可执行基线 `internal/opsbaseline.OpsEndpoints`）：`GET /health` → `probe.health.get` / `getHealth` / `auth=public`；`GET /ready` → `probe.ready.get` / `getReady` / `public`；`GET /metrics` → `probe.metrics.get` / `getMetrics` / `ops_token`（未配置令牌或禁用 404，令牌错误 401）；`GET /debug/pprof/`（唯一固定前缀 RouteMeta）→ `probe.pprof.index.get` / `getPprofIndex` / `ops_token`。pprof 不注册独立子路径或参数化路由模板：该单一前缀 RouteMeta 覆盖索引、固定子路径 `cmdline`/`profile`/`symbol`/`trace` 与命名 profile `/debug/pprof/{profile}` 请求；固定子路径由 handler 分发到显式注册的 `net/http/pprof` handler，命名 profile 白名单 `heap`/`goroutine`/`allocs`/`block`/`mutex`/`threadcreate` 由 handler 校验，未知 profile 返回 404。全部 `surface=probe`、`module` 空、`permission` 空、`scope=none`、`csrf=none`、`elevation=none`、`audit=["none"]`、`rate_limit=exempt`、`concurrency=none`、`idempotency=none`；`ops_token` 仅允许出现在这些固定探针路由且必须为 GET，未配置令牌/默认关闭/禁用返回 404，认证失败按 §3.7 纯文本 401。上述探针路由不进入公开 OpenAPI，也不出现在 `/access-surface` 的页面菜单项（机器/内部/探针不进入 UI 访问面）。
 - 路由注册表同时是 `/api/v1/access-surface` 的唯一元数据来源：访问面服务读取同一注册表 + 当前 `AuthzContext` + 模块门控，返回当前作用域 `allowed`、有效权限与页面菜单项；无消费方的条目不得登记，机器/内部路由不出现在 UI 访问面。作用域参数 `team_id`/`env_id` 互斥：同时提供返回 `422 VALIDATION_ERROR`（字段 `team_id`，`code=conflict`）；无平台角色且未选择作用域返回 `422 VALIDATION_ERROR`（字段 `team_id`，`code=required`）；服务端按 `AuthzContext` 校验所选作用域，不可访问返回 `403 FORBIDDEN`，不因参数扩权。响应字段与过滤细则见 §8.5。
 
@@ -408,7 +409,7 @@
 - service 返回统一类型化错误（`internal/core` #39 的错误模型：稳定 `code`、HTTP 状态映射、可选 `FieldError`/`data` 细节）；JSON 与 HTML 渲染器共享同一错误分类/状态映射，保证同一校验失败在 API 返回 `422 VALIDATION_ERROR`+`data.fields`，在 htmx 返回 `422` 片段，且字段集合一致。
 - 授权在 service/授权引擎（#58）完成：路由元数据 `permission` 提供入口级最小权限，对象层/环境范围/归属共享规则由 service 逐请求按数据库事实求值；handler 不复制授权。
 - 审计由 service 与业务变更同事务写入（或同步安全事件）；页面与 API 共享路由元数据 `audit` token 到事件名的映射（#66 实现），不在 handler 手写审计。
-- 共享测试：每个域 service 的单元/集成测试同时覆盖 API 与页面路径；#43/#60 的覆盖测试断言页面/API/片段路由均声明元数据并调用同一 service/授权路径；#62 增加依赖边界检查（handler 包不得导入存储驱动/具体 store 实现或复制授权/SQL）。
+- 共享测试：每个域 service 的单元/集成测试同时覆盖 API 与页面路径；#43/#60 的覆盖测试断言页面/API/片段路由均声明元数据并调用同一 service/授权路径（`internal/server/shared_service_test.go` 验证 API/整页/htmx 片段调用同一 `api.AuditService` 且无权限时在 handler 前由同一网关 403 并写拒绝审计）；#62 增加且由 #60 扩展依赖边界检查（`internal/api`/`internal/web`/`internal/server` handler 包不得导入存储驱动/具体 store 实现/`internal/authz`/`internal/authzengine` 或复制授权/SQL）。
 
 ### 8.4 代表性路由元数据示例
 
