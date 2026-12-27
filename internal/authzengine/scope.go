@@ -222,6 +222,19 @@ func extractObjectIdentity(meta httpx.RouteMeta, r *http.Request) objectIdentity
 	params := requestPathParams(meta, r)
 	if objectID := firstParam(params, "objectId", "object_id"); objectID != "" {
 		kindRaw := firstParam(params, "kind", "object_kind")
+		if kindRaw == "" {
+			// 字面量对象种类路由（如 /objects/container/{objectId}/shares）没有
+			// {kind} 参数；从路由模板中的已知种类字面段回退识别，找不到仍 fail-closed 404。
+			for _, seg := range splitPath(meta.Path) {
+				if seg == "object" || seg == "objects" || isParamSegment(seg) {
+					continue
+				}
+				if _, ok := normalizeObjectKind(seg); ok {
+					kindRaw = seg
+					break
+				}
+			}
+		}
 		kind, ok := normalizeObjectKind(kindRaw)
 		if !ok {
 			return objectIdentity{identified: true, valid: false}

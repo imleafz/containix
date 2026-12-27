@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/imleafz/containix/internal/api"
+	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
@@ -54,6 +55,7 @@ type serverOptions struct {
 	auditSvc     api.AuditService
 	auditSink    httpx.AuditSink
 	apiKeyAuth   httpx.Authenticator
+	authzAdmin   *authzadmin.Service
 	routeSetup   func(*httpx.Registry) error
 	assets       *ui.Assets
 	rateLimiter  httpx.RateLimiter
@@ -139,6 +141,12 @@ func WithAuditSink(sink httpx.AuditSink) Option {
 // 未显式提供且注入 identity.Service 时默认使用 identity.NewAPIKeyAuthenticator。
 func WithAPIKeyAuthenticator(a httpx.Authenticator) Option {
 	return func(o *serverOptions) { o.apiKeyAuth = a }
+}
+
+// WithAuthzAdminService 注入 #59 团队/角色/环境授权/对象归属共用服务；
+// 未注入时相关 API 路由处理器 fail-closed 返回 503。
+func WithAuthzAdminService(svc *authzadmin.Service) Option {
+	return func(o *serverOptions) { o.authzAdmin = svc }
 }
 
 // WithRouteSetup 允许测试/下游在默认路由注册后追加经 RouteMeta 校验的路由。
@@ -373,7 +381,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 
 	var routes http.Handler = reg
 	if cfg.Role.ServesUsers() {
-		if err := registerAPIRoutes(reg, so.identity, so.settings, api.WithAuditService(so.auditSvc)); err != nil {
+		if err := registerAPIRoutes(reg, so.identity, so.settings, api.WithAuditService(so.auditSvc), api.WithAuthzAdminService(so.authzAdmin)); err != nil {
 			return nil, err
 		}
 		if err := registerUIRoutes(reg, uiDeps, so.settings, so.auditSvc, log); err != nil {

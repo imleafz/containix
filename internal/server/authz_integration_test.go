@@ -15,10 +15,12 @@ import (
 	"testing"
 
 	"github.com/imleafz/containix/internal/authz"
+	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/store"
@@ -46,6 +48,12 @@ func (s *authzTestSink) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.events = nil
+}
+
+type authzTestTeamKeyRevoker struct{}
+
+func (authzTestTeamKeyRevoker) RevokeTeamAPIKeysWithAuditTx(context.Context, store.Tx, string, string, int64) ([]identity.APIKey, error) {
+	return nil, nil
 }
 
 type authzTestAuth struct{}
@@ -292,6 +300,10 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
+		authzAdminSvc, err := authzadmin.New(st, engine, authzadmin.WithTeamAPIKeyRevoker(authzTestTeamKeyRevoker{}))
+		if err != nil {
+			t.Fatal(err)
+		}
 		var elevationHandlerCalls atomic.Int64
 		cfg := serverTestConfig(config.RoleAll)
 		cfg.PublicOrigin = "https://app.example.com"
@@ -299,6 +311,7 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 			server.WithAssets(testUIAssets()),
 			server.WithSettingsService(settingsSvc),
 			server.WithAuthorizer(engine),
+			server.WithAuthzAdminService(authzAdminSvc),
 			server.WithGateServices(httpx.GateServices{Authenticator: authzTestAuth{}, AuditSink: sink}),
 			server.WithRouteSetup(func(reg *httpx.Registry) error {
 				demoList := httpx.RouteMeta{
@@ -311,20 +324,6 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 					Idempotency: httpx.MetaIdempotencyNone,
 				}
 				if err := reg.Register(demoList, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				})); err != nil {
-					return err
-				}
-				envTags := httpx.RouteMeta{
-					ID: "api.environment.tags.get", OperationID: "getEnvironmentTags", Method: http.MethodGet,
-					Path: "/api/v1/environments/{envId}/tags", Surface: httpx.MetaSurfaceAPI,
-					Auth: httpx.MetaAuthSessionOrAPIKey, Permission: "environment:read",
-					Scope: httpx.MetaScopeEnvironment, CSRF: httpx.MetaCSRFNone,
-					Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenDenial},
-					RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
-					Idempotency: httpx.MetaIdempotencyNone,
-				}
-				if err := reg.Register(envTags, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(http.StatusOK)
 				})); err != nil {
 					return err
@@ -404,7 +403,7 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 			t.Fatalf("teamOwner env access-surface data = %+v", surface)
 		}
 		// 团队只有 env read 级别：敏感 tags 页面不在访问面 allowed，后端路由 403。
-		if containsPerm(surface.Allowed, "api.environment.tags.get") {
+		if containsPerm(surface.Allowed, "api.environments.tags.get") {
 			t.Fatalf("sensitive tags route leaked in access-surface at read level: %v", surface.Allowed)
 		}
 		rec = authzDo(h, http.MethodGet, "/api/v1/environments/"+env1+"/tags", teamOwner, "", nil)
@@ -420,7 +419,7 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 		if err := json.Unmarshal(authzEnvelope(t, rec).Data, &surface); err != nil {
 			t.Fatal(err)
 		}
-		if !containsPerm(surface.Allowed, "api.environment.tags.get") {
+		if !containsPerm(surface.Allowed, "api.environments.tags.get") {
 			t.Fatalf("sensitive tags route missing at manage level: %v", surface.Allowed)
 		}
 		rec = authzDo(h, http.MethodGet, "/api/v1/environments/"+env1+"/tags", teamOwner, "", nil)

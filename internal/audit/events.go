@@ -70,6 +70,18 @@ const (
 	ActionRoleUpdated Action = "role.updated"
 	ActionRoleDeleted Action = "role.deleted"
 
+	// 环境授权边、限时例外、环境标签与对象归属/共享。
+	ActionEnvironmentGrantCreated      Action = "environment.grant.created"
+	ActionEnvironmentGrantDeleted      Action = "environment.grant.deleted"
+	ActionEnvironmentGrantBatchApplied Action = "environment.grant.batch_applied"
+	ActionEnvironmentExceptionCreated  Action = "environment.grant_exception.created"
+	ActionEnvironmentExceptionRevoked  Action = "environment.grant_exception.revoked"
+	ActionEnvironmentTagsUpdated       Action = "environment.tags.updated"
+	ActionObjectClaimed                Action = "object.claimed"
+	ActionObjectOwnershipTransferred   Action = "object.ownership.transferred"
+	ActionObjectShareCreated           Action = "object.share.created"
+	ActionObjectShareRevoked           Action = "object.share.revoked"
+
 	// 审计域自身（部分由 M6 入口触发，此处仅固化事件名，不实现 M6 能力）。
 	ActionRetentionApplied Action = "audit.retention_applied"
 	ActionForwarderUpdated Action = "audit.forwarder.updated"
@@ -132,6 +144,8 @@ const (
 	ResourceIdentityProvider     ResourceType = "identity_provider"
 	ResourceNotificationChannel  ResourceType = "notification_channel"
 	ResourceAgentPolicy          ResourceType = "agent_policy"
+	ResourceObjectOwnership      ResourceType = "object_ownership"
+	ResourceObjectShare          ResourceType = "object_share"
 )
 
 // ActionMeta 描述一个动作的默认资源类型、严重度、结果与稳定说明。
@@ -196,6 +210,17 @@ var actionCatalog = []ActionMeta{
 	{ActionRoleUpdated, ResourceRole, SeverityWarning, OutcomeSuccess, "更新角色权限"},
 	{ActionRoleDeleted, ResourceRole, SeverityWarning, OutcomeSuccess, "删除角色"},
 
+	{ActionEnvironmentGrantCreated, ResourceEnvironmentGrant, SeverityWarning, OutcomeSuccess, "创建环境授权边"},
+	{ActionEnvironmentGrantDeleted, ResourceEnvironmentGrant, SeverityWarning, OutcomeSuccess, "删除环境授权边"},
+	{ActionEnvironmentGrantBatchApplied, ResourceEnvironmentGrant, SeverityWarning, OutcomeSuccess, "按环境标签批量物化/撤销环境授权边"},
+	{ActionEnvironmentExceptionCreated, ResourceEnvironmentException, SeverityWarning, OutcomeSuccess, "创建环境限时例外"},
+	{ActionEnvironmentExceptionRevoked, ResourceEnvironmentException, SeverityWarning, OutcomeSuccess, "撤销环境限时例外"},
+	{ActionEnvironmentTagsUpdated, ResourceEnvironment, SeverityWarning, OutcomeSuccess, "更新环境标签"},
+	{ActionObjectClaimed, ResourceObjectOwnership, SeverityWarning, OutcomeSuccess, "认领对象归属"},
+	{ActionObjectOwnershipTransferred, ResourceObjectOwnership, SeverityWarning, OutcomeSuccess, "转移对象归属"},
+	{ActionObjectShareCreated, ResourceObjectShare, SeverityWarning, OutcomeSuccess, "创建对象引用共享"},
+	{ActionObjectShareRevoked, ResourceObjectShare, SeverityWarning, OutcomeSuccess, "撤回对象引用共享"},
+
 	{ActionRetentionApplied, ResourceAuditRetentionRule, SeverityCritical, OutcomeSuccess, "执行审计保留裁剪"},
 	{ActionForwarderUpdated, ResourceAuditForwarder, SeverityCritical, OutcomeSuccess, "变更审计转发器配置"},
 	{ActionExportCreated, ResourceAuditExport, SeverityWarning, OutcomeSuccess, "发起审计导出"},
@@ -226,6 +251,7 @@ var resourceTypeCatalog = []ResourceType{
 	ResourceContainer, ResourceImage, ResourceVolume, ResourceNetwork, ResourceProject,
 	ResourceService, ResourceConfig, ResourceSecret, ResourceRegistry,
 	ResourceIdentityProvider, ResourceNotificationChannel, ResourceAgentPolicy,
+	ResourceObjectOwnership, ResourceObjectShare,
 }
 
 // ActionInfo 是 GET /api/v1/audit/actions 的单项响应。
