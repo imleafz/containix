@@ -107,6 +107,9 @@ func TestRenderDualAndFragmentSafety(t *testing.T) {
 		`<div><script>alert(1)</script></div>`,
 		`<style nonce="abc">a{}</style>`,
 		`<input value="ok" onerror="alert(1)">`,
+		`<svg><a xlink:href="javascript:alert(1)">x</a></svg>`,
+		`<svg><use xlink:href=" data:text/html,<script>alert(1)</script>"></use></svg>`,
+		`<a xml:base="JaVaScRiPt:alert(1)" href="/x">x</a>`,
 	} {
 		if err := AssertFragmentSafe([]byte(bad)); !errors.Is(err, ErrFragmentUnsafe) {
 			t.Fatalf("unsafe fragment accepted: %s", bad)
@@ -167,6 +170,7 @@ func TestAssertHTMLSafeIgnoresEscapedPayloads(t *testing.T) {
 		`<div data-note="a < b style=none onclick=noop">text</div>`,
 		`<!-- <button onclick="x"> --> <p>ok</p>`,
 		`<p>1 < 2 and 3 > 2</p>`,
+		`<svg><a xlink:href="https://example.com/docs">docs</a><use xlink:href="#icon"></use></svg>`,
 	} {
 		if err := AssertHTMLSafe([]byte(safe)); err != nil {
 			t.Fatalf("safe escaped HTML rejected: %s: %v", safe, err)

@@ -149,6 +149,9 @@ templ AdminUsersListPanel(vm AdminUsersListView) {
 			}
 			<p class="cx-muted">{ i18n.T(ctx, "admin_users.results.count", i18n.Vars{"count": strconv.FormatInt(vm.Total, 10)}) }</p>
 		</div>
+		if vm.Alert != nil {
+			@primitive.Alert(*vm.Alert)
+		}
 		if vm.State == primitive.StateEmpty {
 			@primitive.EmptyState(primitive.EmptyStateProps{
 				Title:       i18n.T(ctx, "admin_users.empty.title"),
@@ -224,7 +227,7 @@ templ AdminUsersListPanel(vm AdminUsersListView) {
 			})
 		}
 		if vm.CanCreate {
-			@adminUsersCreateDialog(vm)
+			@adminUsersCreateDialog(adminUsersCreateDialogVM(vm))
 		}
 		for _, row := range vm.Rows {
 			if row.CanUpdate && row.IsActive && !row.IsSelf {
@@ -298,6 +301,13 @@ templ adminUsersRowActions(vm AdminUsersListView, row AdminUsersRowView) {
 			</button>
 		}
 	</div>
+}
+
+func adminUsersCreateDialogVM(vm AdminUsersListView) AdminUsersListView {
+	// 面板级错误提示显示在列表面板顶部，避免同时复制到创建对话框表单；
+	// 创建表单自身的 422 字段错误仍须保留。
+	vm.Alert = nil
+	return vm
 }
 
 templ adminUsersCreateDialog(vm AdminUsersListView) {
@@ -647,65 +657,65 @@ func adminUsersRoleNames(roles []AdminUsersPlatformRoleView) []string {
 }
 
 templ AdminUsersEditFormFragment(vm AdminUsersDetailView) {
-	@adminUsersEditForm(vm)
+	<form
+		id={ AdminUsersEditFormID }
+		method="post"
+		action={ AdminUsersListPath + "/" + vm.User.ID + "/edit" }
+		class="cx-form"
+		hx-post={ AdminUsersListPath + "/" + vm.User.ID + "/edit" }
+		hx-target={ "#" + AdminUsersEditFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + AdminUsersEditFormID + "-errors" }
+		hx-status:409={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+		hx-status:412={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+		hx-status:428={ "swap:outerHTML target:#" + AdminUsersEditFormID }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + AdminUsersEditFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.EditCSRF)
+		<input type="hidden" name="_etag" value={ vm.EditEcho.ETag }/>
+		@adminUsersFormErrors(AdminUsersEditFormID, vm.EditErrors, vm.Alert)
+		if vm.Conflict {
+			<div id={ AdminUsersConflictID + "-inline" } class="cx-panel" role="alert" aria-live="assertive" data-current-etag={ vm.CurrentETag }>
+				<p>{ i18n.T(ctx, "admin_users.conflict.body") }</p>
+				<a class="cx-btn cx-btn-secondary" href={ AdminUsersListPath + "/" + vm.User.ID }
+					hx-get={ AdminUsersListPath + "/" + vm.User.ID } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
+					{ i18n.T(ctx, "admin_users.conflict.refresh") }
+				</a>
+			</div>
+		}
+		<div class="cx-form-grid">
+			@primitive.InputField(primitive.InputProps{
+				ID: AdminUsersEditFormID + "-display_name", Name: "display_name",
+				Label: i18n.T(ctx, "form.display_name"), Type: "text", Value: vm.EditEcho.DisplayName,
+				Error: AdminUsersFieldError(vm.EditErrors, "display_name"),
+				Invalid: AdminUsersFieldError(vm.EditErrors, "display_name") != "",
+				Required: true, Autocomplete: "name",
+			})
+			@primitive.InputField(primitive.InputProps{
+				ID: AdminUsersEditFormID + "-email", Name: "email",
+				Label: i18n.T(ctx, "form.email"), Type: "email", Value: vm.EditEcho.Email,
+				Error: AdminUsersFieldError(vm.EditErrors, "email"),
+				Invalid: AdminUsersFieldError(vm.EditErrors, "email") != "",
+				Required: true, Autocomplete: "email",
+			})
+		</div>
+		<p class="cx-muted">{ i18n.T(ctx, "admin_users.edit.etag", i18n.Vars{"etag": vm.User.ETag}) }</p>
+		<div class="cx-gallery-row">
+			<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "common.save") }</button>
+		</div>
+		<div id={ AdminUsersEditFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
 }
 
 templ adminUsersEditForm(vm AdminUsersDetailView) {
 	<section class="cx-panel" aria-labelledby="admin-users-edit-title">
 		<h2 id="admin-users-edit-title">{ i18n.T(ctx, "admin_users.edit.title") }</h2>
-		<form
-			id={ AdminUsersEditFormID }
-			method="post"
-			action={ AdminUsersListPath + "/" + vm.User.ID + "/edit" }
-			class="cx-form"
-			hx-post={ AdminUsersListPath + "/" + vm.User.ID + "/edit" }
-			hx-target={ "#" + AdminUsersEditFormID }
-			hx-swap="outerHTML"
-			hx-status:422={ "swap:outerHTML target:#" + AdminUsersEditFormID + "-errors" }
-			hx-status:409={ "swap:outerHTML target:#" + AdminUsersEditFormID }
-			hx-status:412={ "swap:outerHTML target:#" + AdminUsersEditFormID }
-			hx-status:428={ "swap:outerHTML target:#" + AdminUsersEditFormID }
-			hx-disable="findAll button[type=submit], findAll input[type=submit]"
-			hx-sync="this:drop"
-			hx-indicator={ "#" + AdminUsersEditFormID + "-indicator" }
-		>
-			@primitive.HiddenCSRF(vm.EditCSRF)
-			<input type="hidden" name="_etag" value={ vm.EditEcho.ETag }/>
-			@adminUsersFormErrors(AdminUsersEditFormID, vm.EditErrors, vm.Alert)
-			if vm.Conflict {
-				<div id={ AdminUsersConflictID + "-inline" } class="cx-panel" role="alert" aria-live="assertive" data-current-etag={ vm.CurrentETag }>
-					<p>{ i18n.T(ctx, "admin_users.conflict.body") }</p>
-					<a class="cx-btn cx-btn-secondary" href={ AdminUsersListPath + "/" + vm.User.ID }
-						hx-get={ AdminUsersListPath + "/" + vm.User.ID } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
-						{ i18n.T(ctx, "admin_users.conflict.refresh") }
-					</a>
-				</div>
-			}
-			<div class="cx-form-grid">
-				@primitive.InputField(primitive.InputProps{
-					ID: AdminUsersEditFormID + "-display_name", Name: "display_name",
-					Label: i18n.T(ctx, "form.display_name"), Type: "text", Value: vm.EditEcho.DisplayName,
-					Error: AdminUsersFieldError(vm.EditErrors, "display_name"),
-					Invalid: AdminUsersFieldError(vm.EditErrors, "display_name") != "",
-					Required: true, Autocomplete: "name",
-				})
-				@primitive.InputField(primitive.InputProps{
-					ID: AdminUsersEditFormID + "-email", Name: "email",
-					Label: i18n.T(ctx, "form.email"), Type: "email", Value: vm.EditEcho.Email,
-					Error: AdminUsersFieldError(vm.EditErrors, "email"),
-					Invalid: AdminUsersFieldError(vm.EditErrors, "email") != "",
-					Required: true, Autocomplete: "email",
-				})
-			</div>
-			<p class="cx-muted">{ i18n.T(ctx, "admin_users.edit.etag", i18n.Vars{"etag": vm.User.ETag}) }</p>
-			<div class="cx-gallery-row">
-				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "common.save") }</button>
-			</div>
-			<div id={ AdminUsersEditFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
-				@primitive.Spinner()
-				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
-			</div>
-		</form>
+		@AdminUsersEditFormFragment(vm)
 	</section>
 }
 
@@ -748,14 +758,7 @@ templ adminUsersEnableDisableForm(vm AdminUsersDetailView) {
 }
 
 templ AdminUsersPasswordFormFragment(vm AdminUsersDetailView) {
-	@adminUsersPasswordForm(vm)
-}
-
-templ adminUsersPasswordForm(vm AdminUsersDetailView) {
-	<section class="cx-panel" aria-labelledby="admin-users-password-title">
-		<h2 id="admin-users-password-title">{ i18n.T(ctx, "admin_users.password.title") }</h2>
-		<p class="cx-muted">{ i18n.T(ctx, "admin_users.password.help") }</p>
-		<form
+	<form
 			id={ AdminUsersPasswordFormID }
 			method="post"
 			action={ AdminUsersListPath + "/" + vm.User.ID + "/reset-password" }
@@ -793,36 +796,19 @@ templ adminUsersPasswordForm(vm AdminUsersDetailView) {
 				@primitive.Spinner()
 				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
 			</div>
-		</form>
+	</form>
+}
+
+templ adminUsersPasswordForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-password-title">
+		<h2 id="admin-users-password-title">{ i18n.T(ctx, "admin_users.password.title") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "admin_users.password.help") }</p>
+		@AdminUsersPasswordFormFragment(vm)
 	</section>
 }
 
 templ AdminUsersRoleAssignFormFragment(vm AdminUsersDetailView) {
-	@adminUsersRoleAssignForm(vm)
-}
-
-templ adminUsersRoleAssignForm(vm AdminUsersDetailView) {
-	<section class="cx-panel" aria-labelledby="admin-users-roles-title">
-		<h2 id="admin-users-roles-title">{ i18n.T(ctx, "admin_users.roles.title") }</h2>
-		if len(vm.User.Roles) > 0 {
-			<ul>
-				for _, role := range vm.User.Roles {
-					<li id={ "admin-user-role-" + role.ID }>
-						<span>{ role.Name }</span>
-						<form method="post" action={ primitive.SafePath(role.RevokeAction) } class="cx-inline-form"
-							hx-post={ primitive.SafePath(role.RevokeAction) } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
-							@primitive.HiddenCSRF(vm.EditCSRF)
-							<button type="submit" class="cx-btn cx-btn-secondary cx-btn-sm">
-								{ i18n.T(ctx, "admin_users.roles.revoke") }
-							</button>
-						</form>
-					</li>
-				}
-			</ul>
-		} else {
-			<p class="cx-muted">{ i18n.T(ctx, "admin_users.roles.empty") }</p>
-		}
-		<form
+	<form
 			id={ AdminUsersRoleAssignFormID }
 			method="post"
 			action={ AdminUsersListPath + "/" + vm.User.ID + "/roles" }
@@ -847,11 +833,35 @@ templ adminUsersRoleAssignForm(vm AdminUsersDetailView) {
 			<div class="cx-gallery-row">
 				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "admin_users.roles.assign") }</button>
 			</div>
-			<div id={ AdminUsersRoleAssignFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
-				@primitive.Spinner()
-				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
-			</div>
-		</form>
+		<div id={ AdminUsersRoleAssignFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ adminUsersRoleAssignForm(vm AdminUsersDetailView) {
+	<section class="cx-panel" aria-labelledby="admin-users-roles-title">
+		<h2 id="admin-users-roles-title">{ i18n.T(ctx, "admin_users.roles.title") }</h2>
+		if len(vm.User.Roles) > 0 {
+			<ul>
+				for _, role := range vm.User.Roles {
+					<li id={ "admin-user-role-" + role.ID }>
+						<span>{ role.Name }</span>
+						<form method="post" action={ primitive.SafePath(role.RevokeAction) } class="cx-inline-form"
+							hx-post={ primitive.SafePath(role.RevokeAction) } hx-target={ "#" + AdminUsersDetailID } hx-swap="outerHTML">
+							@primitive.HiddenCSRF(vm.EditCSRF)
+							<button type="submit" class="cx-btn cx-btn-secondary cx-btn-sm">
+								{ i18n.T(ctx, "admin_users.roles.revoke") }
+							</button>
+						</form>
+					</li>
+				}
+			</ul>
+		} else {
+			<p class="cx-muted">{ i18n.T(ctx, "admin_users.roles.empty") }</p>
+		}
+		@AdminUsersRoleAssignFormFragment(vm)
 	</section>
 }
 

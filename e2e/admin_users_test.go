@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -331,15 +332,21 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 	b.WaitPredicate(`document.querySelector('#admin-users-conflict-inline')?.dataset.currentEtag !== undefined`)
 	if b.EvalString(`document.querySelector('#admin-users-edit-form-display_name')?.value || ''`) != "Alice Local" ||
 		b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 ||
+		b.EvalInt(`document.querySelectorAll('#admin-users-edit-title').length`) != 1 ||
+		b.EvalInt(`document.querySelectorAll('section[aria-labelledby="admin-users-edit-title"]').length`) != 1 ||
+		b.EvalBool(`document.querySelector('#admin-users-edit-form')?.closest('section')?.parentElement?.closest('section') !== null`) ||
 		b.EvalInt(`window.__adminToasts || 0`) != 0 {
-		t.Fatal("412 conflict lost user input, nested detail or emitted toast")
+		t.Fatal("412 conflict lost user input, nested panel/duplicate id or emitted toast")
 	}
 	// 428：缺少 _etag 前置条件，同样只替换编辑表单片段，detail 根唯一。
 	b.EvalBool(`(() => { document.querySelector('#admin-users-edit-form input[name=_etag]')?.remove(); return true; })()`)
 	b.Click(`#admin-users-edit-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-edit-form')?.textContent.includes('out of date') === true`)
-	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 {
-		t.Fatal("428 conflict nested duplicate #admin-users-detail")
+	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 1 ||
+		b.EvalInt(`document.querySelectorAll('#admin-users-edit-title').length`) != 1 ||
+		b.EvalInt(`document.querySelectorAll('section[aria-labelledby="admin-users-edit-title"]').length`) != 1 ||
+		b.EvalBool(`document.querySelector('#admin-users-edit-form')?.closest('section')?.parentElement?.closest('section') !== null`) {
+		t.Fatal("428 conflict nested panel/duplicate id")
 	}
 	b.Navigate(env.Fixture.URL + detailPath)
 	b.WaitVisible("#admin-users-detail")
@@ -390,7 +397,7 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 	if _, appErr := env.Identity.DisableUser(context.Background(), env.AdminID, disposable.ID); appErr != nil {
 		t.Fatal(appErr)
 	}
-	b.Navigate(env.Fixture.URL + page.AdminUsersListPath + "?status=disabled&q=stale-enable")
+	b.Navigate(env.Fixture.URL + page.AdminUsersListPath + "?status=disabled&q=stale-enable&notice=created")
 	b.WaitPredicate(`document.querySelector('#admin-users-enable-` + disposable.ID + `-form') !== null`)
 	if appErr := env.Identity.DeleteUser(context.Background(), env.AdminID, disposable.ID, nil); appErr != nil {
 		t.Fatal(appErr)
@@ -398,8 +405,9 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 	b.Click(`#admin-users-enable-` + disposable.ID + `-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#admin-users-panel')?.textContent.includes('The user or role was not found.') === true`)
 	if b.EvalInt(`document.querySelectorAll('#admin-users-detail').length`) != 0 ||
+		b.EvalBool(`document.querySelector('#error-fragment') !== null`) ||
 		b.EvalString(`document.querySelector('#admin-users-filter-q')?.value || ''`) != "stale-enable" {
-		t.Fatal("list enable error nested #admin-users-detail or lost filter state")
+		t.Fatal("list enable error with notice Referer nested #admin-users-detail, generic error or lost filter state")
 	}
 
 	// 7) 角色分配与移除；最后活跃平台管理员角色移除返回 409 且 detail 根唯一。
@@ -432,8 +440,31 @@ func TestAdminUsersBrowserFlow(t *testing.T) {
 		t.Fatalf("delete 409 error target mismatch: status=%d body=%s", status, deleteBody)
 	}
 	status, totpBody := b.browserHTMXProbe(page.AdminUsersListPath+"/019bf3d0-7c8a-7b2e-9a41-000000000999/totp/revoke", "_source=detail")
-	if status != http.StatusNotFound || strings.Contains(totpBody, `id="admin-users-detail"`) {
-		t.Fatalf("TOTP 404 fragment = %d body=%s", status, totpBody)
+	if status != http.StatusNotFound ||
+		!strings.HasPrefix(totpBody, `<form id="admin-users-totp-dialog-form"`) ||
+		strings.Contains(totpBody, `id="error-fragment"`) ||
+		strings.Contains(totpBody, `id="admin-users-detail"`) {
+		t.Fatalf("TOTP 404 dialog fragment = %d body=%s", status, totpBody)
+	}
+	// 非 htmx 删除/停用不存在用户 → 404（不回归 500）。
+	for _, action := range []string{"disable", "delete"} {
+		probe, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+			env.Fixture.URL+page.AdminUsersListPath+"/019bf3d0-7c8a-7b2e-9a41-000000000999/"+action,
+			strings.NewReader("_source=detail&_csrf="+url.QueryEscape(env.AdminCSRF)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		probe.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: env.AdminSession})
+		probe.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: env.AdminCSRF})
+		resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(probe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("non-htmx %s missing user = %d, want 404", action, resp.StatusCode)
+		}
 	}
 
 	// 8) 重置密码（确认不一致 422 → 成功），口令不回显。

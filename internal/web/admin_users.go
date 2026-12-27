@@ -206,25 +206,42 @@ func splitAdminUsersNotice(values url.Values) (url.Values, string) {
 	return rest, vals[0]
 }
 
-// adminUsersRefererListQuery 从同源 Referer 恢复列表筛选条件（POST 动作 URL 不含原筛选查询串）；
-// 使用 core.ValidateReturnTo 校验同源相对路径，拒绝外部来源。
+// adminUsersRefererListQuery 从同源 Referer 恢复列表面板筛选条件（POST 动作 URL 不含原筛选查询串）。
+// 仅接受精确 /admin/users 路径与 identity.ParseUserListQuery 允许的查询键，剥离 notice 等页面提示参数；
+// 解析失败或外部来源返回空集合，调用方不得将零值 query 传给 ListUsers。
 func adminUsersRefererListQuery(r *http.Request) url.Values {
 	ref := strings.TrimSpace(r.Header.Get("Referer"))
 	if ref == "" {
 		return url.Values{}
 	}
 	u, err := url.Parse(ref)
-	if err != nil || u.Host != r.Host || u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+	if err != nil || u.Host != r.Host || (u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https") {
+		return url.Values{}
+	}
+	if u.Path != page.AdminUsersListPath {
 		return url.Values{}
 	}
 	pathQuery := u.RequestURI()
-	if !strings.HasPrefix(pathQuery, page.AdminUsersListPath) {
-		return url.Values{}
-	}
 	if _, err := core.ValidateReturnTo(pathQuery); err != nil {
 		return url.Values{}
 	}
-	return u.Query()
+	raw := u.Query()
+	raw.Del("notice")
+	allowed := map[string]bool{
+		"limit": true, "offset": true, "sort": true,
+		"status": true, "role_id": true, "q": true,
+	}
+	cleaned := url.Values{}
+	for k, v := range raw {
+		if !allowed[k] || len(v) != 1 {
+			continue
+		}
+		cleaned[k] = v
+	}
+	if _, fields := identity.ParseUserListQuery(cleaned); len(fields) > 0 {
+		return url.Values{}
+	}
+	return cleaned
 }
 
 func normalizeAdminUsersQueryValues(values url.Values) url.Values {
@@ -687,7 +704,11 @@ func adminUsersEditPostHandler(d Deps) http.HandlerFunc {
 					d.writeValidation(ctx, w, r, page.AdminUsersEditFormID, core.ErrorFields(appErr), labels)
 					return
 				}
-				vm, _ := d.currentAdminUserDetailVM(w, r, ctx, locale)
+				vm, getErr := d.currentAdminUserDetailVM(w, r, ctx, locale)
+				if getErr != nil {
+					httpx.WriteError(w, r, getErr, httpx.RequestID(ctx))
+					return
+				}
 				vm.EditErrors = d.validationFields(ctx, core.ErrorFields(appErr), labels, page.AdminUsersEditFormID)
 				adminUsersDetailRender(d, ctx, w, r, http.StatusUnprocessableEntity, vm)
 				return
@@ -812,13 +833,18 @@ func (d Deps) adminUsersStatusPostHandler(enable bool) http.HandlerFunc {
 		} else {
 			action += "/disable"
 		}
-		vm, _ := d.currentAdminUserDetailVM(w, r, ctx, locale)
 		if appErr != nil {
 			alert := d.adminUsersErrorAlert(ctx, appErr, "")
 			if source == "list" && enable {
 				// 列表行内联启用表单 hx-target=#admin-users-panel，错误片段须为列表面板根，
 				// 非 htmx 回退同样返回整页列表并保留本地化错误。
 				d.writeAdminUsersListPanelError(ctx, w, r, appErr.StatusCode(), alert)
+				return
+			}
+			vm, vmErr := d.currentAdminUserDetailVM(w, r, ctx, locale)
+			if vmErr != nil {
+				// 目标不存在/已删除或服务不可用时不得用零值 ShellProps 渲染详情错误页（会退化为 500）。
+				httpx.WriteError(w, r, appErr, httpx.RequestID(ctx))
 				return
 			}
 			d.writeAdminUsersFormError(ctx, w, r, appErr.StatusCode(), formID, action,
@@ -874,9 +900,13 @@ func adminUsersPasswordResetPostHandler(d Deps) http.HandlerFunc {
 		}
 		values, appErr := parseForm(w, r, adminUsersFormMaxBytes, "new_password", "new_password_confirm")
 		if appErr != nil {
-			vm, _ := d.currentAdminUserDetailVM(w, r, ctx, locale)
 			if appErr.Code == core.CodeValidationError && htmxresp.IsPartial(r) {
 				d.writeValidation(ctx, w, r, page.AdminUsersPasswordFormID, core.ErrorFields(appErr), labels)
+				return
+			}
+			vm, getErr := d.currentAdminUserDetailVM(w, r, ctx, locale)
+			if getErr != nil {
+				httpx.WriteError(w, r, getErr, httpx.RequestID(ctx))
 				return
 			}
 			alert := d.adminUsersErrorAlert(ctx, appErr, "")
@@ -975,7 +1005,11 @@ func adminUsersRoleAssignPostHandler(d Deps) http.HandlerFunc {
 				d.writeValidation(ctx, w, r, page.AdminUsersRoleAssignFormID, core.ErrorFields(appErr), labels)
 				return
 			}
-			vm, _ := d.currentAdminUserDetailVM(w, r, ctx, locale)
+			vm, getErr := d.currentAdminUserDetailVM(w, r, ctx, locale)
+			if getErr != nil {
+				httpx.WriteError(w, r, getErr, httpx.RequestID(ctx))
+				return
+			}
 			vm.RoleAssignAlert = d.adminUsersErrorAlert(ctx, appErr, "")
 			renderRoleAssignFormError(ctx, w, r, appErr.StatusCode(), vm)
 			return
@@ -1084,6 +1118,13 @@ func adminUsersTOTPRevokePostHandler(d Deps) http.HandlerFunc {
 		targetID := r.PathValue("id")
 		vm, getErr := d.currentAdminUserDetailVM(w, r, ctx, locale)
 		if getErr != nil {
+			if htmxresp.IsPartial(r) {
+				d.writeAdminUsersFormError(ctx, w, r, getErr.StatusCode(), "admin-users-totp-dialog-form",
+					page.AdminUsersListPath+"/"+targetID+"/totp/revoke",
+					i18n.T(ctx, "admin_users.totp.revoke_submit"), i18n.T(ctx, "common.cancel"),
+					"detail", true, d.adminUsersErrorAlert(ctx, getErr, ""), page.AdminUsersDetailView{})
+				return
+			}
 			httpx.WriteError(w, r, getErr, httpx.RequestID(ctx))
 			return
 		}
@@ -1141,7 +1182,11 @@ func adminUsersDeletePostHandler(d Deps) http.HandlerFunc {
 			source = "detail"
 		}
 		if appErr := d.Identity.DeleteUser(ctx, principal.ActorID, targetID, nil); appErr != nil {
-			vm, _ := d.currentAdminUserDetailVM(w, r, ctx, locale)
+			vm, getErr := d.currentAdminUserDetailVM(w, r, ctx, locale)
+			if getErr != nil {
+				httpx.WriteError(w, r, appErr, httpx.RequestID(ctx))
+				return
+			}
 			alert := d.adminUsersErrorAlert(ctx, appErr, "")
 			if htmxresp.IsPartial(r) {
 				formID := "admin-users-delete-dialog-form"

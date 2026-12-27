@@ -3,6 +3,7 @@ package web_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -458,4 +459,114 @@ func auditContains(details []string, action string) bool {
 		}
 	}
 	return false
+}
+
+// TestAdminUsersReviewErrorFragmentRootsAnd404 验证复核剩余项：
+// 表单错误片段根与 hx-target 一致（无 section 包装/重复 id）、Referer 带 notice/未知参数仍能恢复列表面板、
+// 非 htmx 删除/停用不存在用户返回 404 而非 500、TOTP 预检查返回对话框片段。
+func TestAdminUsersReviewErrorFragmentRootsAnd404(t *testing.T) {
+	f := newAdminUsersFixture(t)
+	c := f.newClient(t)
+
+	missingID := "019bf3d0-7c8a-7b2e-9a41-000000000999"
+
+	// 1) 非 htmx 删除/停用不存在用户 → 404（不得用零值 ShellProps 渲染导致 500）。
+	for _, action := range []string{"disable", "delete"} {
+		rec := c.form("/admin/users/"+missingID+"/"+action, url.Values{"_source": {"detail"}}, false)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("non-htmx %s missing user = %d, want 404: %s", action, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2) htmx TOTP 预检查不存在用户 → 对话框片段根与 #admin-users-totp-dialog-form 对齐。
+	totp := c.form("/admin/users/"+missingID+"/totp/revoke", url.Values{"_source": {"detail"}}, true)
+	if totp.Code != http.StatusNotFound ||
+		!strings.HasPrefix(totp.Body.String(), `<form id="admin-users-totp-dialog-form"`) ||
+		strings.Contains(totp.Body.String(), `id="error-fragment"`) {
+		t.Fatalf("totp 404 dialog fragment = %d body=%s", totp.Code, totp.Body.String())
+	}
+
+	// 3) 编辑 412/428/409 片段根为表单自身，无 section 包装或重复标题 id。
+	target, appErr := f.identity.CreateUser(context.Background(), f.adminID, identity.CreateUserInput{
+		Email: "roots@example.com", Password: testPassword, DisplayName: "Roots",
+	})
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	editPath := "/admin/users/" + target.ID + "/edit"
+	stale := c.form(editPath, url.Values{
+		"display_name": {"Stale"}, "email": {"roots@example.com"}, "_etag": {`"stale-etag"`},
+	}, true)
+	if stale.Code != http.StatusPreconditionFailed ||
+		!strings.HasPrefix(stale.Body.String(), `<form id="admin-users-edit-form"`) ||
+		strings.Contains(stale.Body.String(), `id="admin-users-edit-title"`) ||
+		strings.Contains(stale.Body.String(), `<section`) {
+		t.Fatalf("edit 412 fragment root mismatch = %d body=%s", stale.Code, stale.Body.String())
+	}
+	precondition := c.form(editPath, url.Values{"display_name": {"NoETag"}, "email": {"roots@example.com"}}, true)
+	if precondition.Code != http.StatusPreconditionRequired ||
+		!strings.HasPrefix(precondition.Body.String(), `<form id="admin-users-edit-form"`) ||
+		strings.Contains(precondition.Body.String(), `id="admin-users-edit-title"`) {
+		t.Fatalf("edit 428 fragment root mismatch = %d body=%s", precondition.Code, precondition.Body.String())
+	}
+	other, appErr := f.identity.CreateUser(context.Background(), f.adminID, identity.CreateUserInput{
+		Email: "other@example.com", Password: testPassword, DisplayName: "Other",
+	})
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	dupEmail := c.form("/admin/users/"+other.ID+"/edit", url.Values{
+		"display_name": {"Other"}, "email": {"roots@example.com"}, "_etag": {other.ETag()},
+	}, true)
+	if dupEmail.Code != http.StatusConflict ||
+		!strings.HasPrefix(dupEmail.Body.String(), `<form id="admin-users-edit-form"`) ||
+		strings.Contains(dupEmail.Body.String(), `id="admin-users-edit-title"`) {
+		t.Fatalf("edit 409 fragment root mismatch = %d body=%s", dupEmail.Code, dupEmail.Body.String())
+	}
+
+	// 密码与角色分配错误片段同理必须只含表单根。
+	badPass := c.form("/admin/users/"+target.ID+"/reset-password", url.Values{
+		"new_password": {"short"}, "new_password_confirm": {"short"},
+	}, true) // 422 仅交换 -errors 容器，不替换表单；以下断言确认不含 section 包装
+	if badPass.Code != http.StatusUnprocessableEntity || strings.Contains(badPass.Body.String(), "<section") {
+		t.Fatalf("password 422 fragment = %d body=%s", badPass.Code, badPass.Body.String())
+	}
+	roleErr := c.form("/admin/users/"+target.ID+"/roles", url.Values{"role_id": {"bad-uuid"}}, true)
+	if roleErr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("role assign 422 = %d", roleErr.Code)
+	}
+
+	// 4) 列表启用失败且 Referer 带 notice=created / unknown=1 时仍返回 #admin-users-panel（非 422 通用错误片段），
+	// 并保留已知合法筛选条件。
+	req := httptest.NewRequest(http.MethodPost, "http://containix.test/admin/users/"+missingID+"/enable",
+		strings.NewReader(url.Values{"_source": {"list"}, "_csrf": {c.csrf()}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Request-Type", "partial")
+	req.Header.Set("Referer", "http://containix.test/admin/users?status=disabled&notice=created&evil=1")
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: f.adminSess})
+	req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: f.adminCSRF})
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound ||
+		!strings.HasPrefix(rec.Body.String(), `<section id="admin-users-panel"`) ||
+		strings.Contains(rec.Body.String(), `id="error-fragment"`) ||
+		!strings.Contains(rec.Body.String(), `The user or role was not found.`) ||
+		!strings.Contains(rec.Body.String(), `0 users`) {
+		t.Fatalf("list enable 404 with notice/unknown Referer = %d body=%s", rec.Code, rec.Body.String())
+	}
+	// 非精确列表路径 Referer 降级为空筛选，仍返回面板片段。
+	req2 := httptest.NewRequest(http.MethodPost, "http://containix.test/admin/users/"+missingID+"/enable",
+		strings.NewReader(url.Values{"_source": {"list"}, "_csrf": {c.csrf()}}.Encode()))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req2.Header.Set("HX-Request", "true")
+	req2.Header.Set("HX-Request-Type", "partial")
+	req2.Header.Set("Referer", "http://containix.test/admin/users/"+missingID+"?notice=created")
+	req2.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: f.adminSess})
+	req2.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: f.adminCSRF})
+	rec2 := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotFound || !strings.HasPrefix(rec2.Body.String(), `<section id="admin-users-panel"`) {
+		t.Fatalf("list enable 404 non-exact Referer = %d body=%s", rec2.Code, rec2.Body.String())
+	}
 }
