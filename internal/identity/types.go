@@ -77,16 +77,24 @@ func (r RevokeReason) Valid() bool {
 }
 
 // User 是安全的用户公开表示（不含 password_hash 或任何秘密）。
+// AvatarKey/AvatarURL 为可空字段（无头像时 JSON null）；AvatarKey 仅在通过
+// storage 对象键严格校验后输出，AvatarURL 为同源 /files/avatars/<name>。
 type User struct {
 	ID                string      `json:"id"`
 	Email             string      `json:"email"`
 	DisplayName       string      `json:"display_name"`
 	IsActive          bool        `json:"is_active"`
+	AvatarKey         *string     `json:"avatar_key"`
+	AvatarURL         *string     `json:"avatar_url"`
 	LastLoginAt       core.Millis `json:"last_login_at"`
 	PasswordChangedAt core.Millis `json:"password_changed_at"`
 	CreatedAt         core.Millis `json:"created_at"`
 	UpdatedAt         core.Millis `json:"updated_at"`
+	etag              string
 }
+
+// ETag 返回基于当前持久化用户状态计算的强 ETag（含双引号；空值表示未计算）。
+func (u User) ETag() string { return u.etag }
 
 // Session 是服务端创建的会话结果；Token 仅用于写入 HttpOnly Cookie，绝不落库/输出 JSON/日志。
 type Session struct {
@@ -164,7 +172,14 @@ type AuditEvent struct {
 	Details      map[string]any
 }
 
-// AuditSink 接收认证域审计事件（#66 审计服务落地后接入持久化与哈希链）。
+// AuditSink 接收认证/资料域审计事件（#66 审计服务落地后接入持久化与哈希链）。
 type AuditSink interface {
 	Record(ctx context.Context, event AuditEvent)
+}
+
+// TOTPVerifier 是自助改密等敏感操作所需的 TOTP 校验钩子（#51 TOTP 服务实现）。
+// 返回 (true, nil) 表示验证码有效且已完成重放保护；任何 error 均按不可用 fail-closed。
+// 未注入时若 security.otp_enabled=true 且用户已启用 TOTP，改密返回 503 且不修改口令。
+type TOTPVerifier interface {
+	VerifyTOTP(ctx context.Context, userID string, code string) (bool, error)
 }

@@ -259,6 +259,9 @@ func authMeHandler(svc *identity.Service) http.Handler {
 			writeAuthError(w, r, appErr, "")
 			return
 		}
+		if user.ETag() != "" {
+			w.Header().Set("ETag", user.ETag())
+		}
 		writeAuthSuccess(w, r, http.StatusOK, user, "")
 	})
 }

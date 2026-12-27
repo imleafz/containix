@@ -160,6 +160,16 @@ func init() {
 				Constraint: contract.Constraint{Required: true},
 			},
 			{
+				Name: "avatar_key", Type: "string",
+				Description: "头像相对对象键（avatars/<UUIDv7>.png|jpg）；无头像时为 null。",
+				Constraint:  contract.Constraint{Required: true, Nullable: true, Pattern: avatarObjectKeyPattern},
+			},
+			{
+				Name: "avatar_url", Type: "string",
+				Description: "同源头像读取地址 /files/avatars/<name>；无头像时为 null。",
+				Constraint:  contract.Constraint{Required: true, Nullable: true, Pattern: avatarURLPattern},
+			},
+			{
 				Name: "is_active", Type: "boolean",
 				Constraint: contract.Constraint{Required: true},
 			},
@@ -261,9 +271,13 @@ func init() {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/auth/me",
 		Summary:     "获取当前登录用户",
-		Description: "需要有效 Cookie 会话；返回当前用户安全公开字段，不返回口令哈希或令牌。",
+		Description: "需要有效 Cookie 会话；返回当前用户安全公开字段（含可空 avatar_key/avatar_url）与强 ETag，不返回口令哈希或令牌。",
 		Tags:        []string{"auth"},
 		Success: contract.ResponseSpec{
+			Description: "当前用户安全公开对象。",
+			Headers: map[string]any{
+				"ETag": map[string]any{"$ref": "#/components/headers/ETag"},
+			},
 			Content: contract.EnvelopeContent("AuthUser"),
 		},
 		Pagination: contract.PaginationNone,
@@ -291,6 +305,150 @@ func init() {
 		SuccessStatus: http.StatusNoContent,
 		Success: contract.ResponseSpec{
 			Description: "No Content",
+		},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
+
+	// AUTH-03/AUTH-12：个人资料、自助改密与头像（#52）。
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:               "ProfileUpdateRequest",
+		GoType:             reflect.TypeOf(profileUpdateRequest{}),
+		Description:        "PATCH /api/v1/profile 部分更新请求体；仅接受 display_name/email（schema users 表无 phone 列），严格 JSON，未知字段 422。",
+		DisallowAdditional: true,
+		Fields: []contract.DTOField{
+			{
+				Name: "email", Type: "string",
+				Description: "新邮箱（去首尾空白、转小写、ASCII 格式校验；唯一冲突 409 CONFLICT）。",
+				Constraint:  contract.Constraint{Required: false, MinLength: intPtr(1), MaxLength: intPtr(254)},
+			},
+			{
+				Name: "display_name", Type: "string",
+				Description: "新显示名（去首尾空白，最多 100 个字符；空串清空；拒绝 NUL/C0/C1/DEL 控制字符）。",
+				Constraint:  contract.Constraint{Required: false, MaxLength: intPtr(100)},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:               "ProfilePasswordChangeRequest",
+		GoType:             reflect.TypeOf(profilePasswordRequest{}),
+		Description:        "POST /api/v1/profile/password 自助改密请求体；严格 JSON，未知字段 422。",
+		DisallowAdditional: true,
+		Fields: []contract.DTOField{
+			{
+				Name: "current_password", Type: "string",
+				Description: "当前口令（不裁剪；UTF-8 超过 1024 字节返回 422；验证失败统一 401）。",
+				Constraint:  contract.Constraint{Required: true, MinLength: intPtr(1), MaxLength: intPtr(1024)},
+			},
+			{
+				Name: "new_password", Type: "string",
+				Description: "新口令：12–128 个 Unicode 标量值且 UTF-8 不超过 1024 字节；不裁剪首尾空格。",
+				Constraint:  contract.Constraint{Required: true, MinLength: intPtr(12), MaxLength: intPtr(128)},
+			},
+			{
+				Name: "totp_code", Type: "string",
+				Description: "TOTP 6 位数字验证码；仅 security.otp_enabled=true 且用户已启用 TOTP 时必需（缺失/非法 422，校验失败 401，校验器未注入 503 fail-closed）；可省略或空字符串。",
+				Constraint:  contract.Constraint{Required: false, MaxLength: intPtr(6), Pattern: `^([0-9]{6})?$`},
+			},
+		},
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPatch,
+		Path:        "/api/v1/profile",
+		Summary:     "更新当前用户资料",
+		Description: "已认证会话自助更新 display_name/email；email 归一化小写且唯一（冲突 409 CONFLICT）；缺省 last-write-wins，携带 If-Match 时校验单个强 ETag（不匹配/非法 412 PRECONDITION_FAILED）；成功返回更新后的 AuthUser 与强 ETag。当前资料读取复用 GET /api/v1/auth/me。",
+		Tags:        []string{"profile"},
+		Parameters: []contract.Parameter{
+			{
+				Name: "If-Match", In: "header",
+				Description: "可选单个强 ETag；缺失为 last-write-wins，弱标签/多值/*/非法/不匹配返回 412 PRECONDITION_FAILED。",
+				Schema:      contract.Schema{"type": "string"},
+			},
+		},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "资料部分更新请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("ProfileUpdateRequest")},
+			},
+		},
+		Success: contract.ResponseSpec{
+			Description: "更新后的用户资料。",
+			Headers: map[string]any{
+				"ETag": map[string]any{"$ref": "#/components/headers/ETag"},
+			},
+			Content: contract.EnvelopeContent("AuthUser"),
+		},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: authMaxBodyBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/profile/password",
+		Summary:     "自助修改口令",
+		Description: "已认证会话校验当前口令（security.otp_enabled=true 且用户已启用 TOTP 时还需有效 TOTP，未注入 TOTP 校验器 503 fail-closed）；新口令遵循 12–128 标量/≤1024 字节策略与 Argon2id 存储；成功后递增 session_generation、吊销全部旧会话（password_changed）、不签发新会话，返回 204 并清除 Cookie 与 Clear-Site-Data；v0.1.0 不提供公开自助密码重置。",
+		Tags:        []string{"profile"},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "自助改密请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("ProfilePasswordChangeRequest")},
+			},
+		},
+		SuccessStatus: http.StatusNoContent,
+		Success: contract.ResponseSpec{
+			Description: "No Content",
+		},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: authMaxBodyBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/profile/avatar",
+		Summary:     "上传并替换头像",
+		Description: "已认证会话上传原始图片请求体；仅接受 PNG/JPEG（按魔数与完整解码判定、不信任 Content-Type；≤1 MiB、单边≤1024px、总像素≤1,048,576，拒绝 APNG/GIF/WebP/SVG/动画），重编码剥离元数据后写入 avatars/ 下 UUIDv7 对象键并替换 users.avatar_key、删除旧对象；成功返回更新后的 AuthUser 与强 ETag。尺寸/像素/格式非法 422，超过 1 MiB 413。",
+		Tags:        []string{"profile"},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "原始 PNG/JPEG 图片字节（服务端按魔数校验并重编码；请求体上限 1 MiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"image/png":                {Schema: contract.Schema{"type": "string", "contentEncoding": "binary"}},
+				"image/jpeg":               {Schema: contract.Schema{"type": "string", "contentEncoding": "binary"}},
+				"application/octet-stream": {Schema: contract.Schema{"type": "string", "contentEncoding": "binary"}},
+			},
+		},
+		Success: contract.ResponseSpec{
+			Description: "更新后的用户资料。",
+			Headers: map[string]any{
+				"ETag": map[string]any{"$ref": "#/components/headers/ETag"},
+			},
+			Content: contract.EnvelopeContent("AuthUser"),
+		},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: identity.MaxAvatarUploadBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/profile/avatar",
+		Summary:     "删除当前用户头像",
+		Description: "已认证会话删除当前头像并清空 users.avatar_key、删除存储对象；合法 If-Match 不匹配/非法返回 412 PRECONDITION_FAILED（优先于无头像 404）；成功返回 204 与新的强 ETag。",
+		Tags:        []string{"profile"},
+		Parameters: []contract.Parameter{
+			{
+				Name: "If-Match", In: "header",
+				Description: "可选单个强 ETag；缺失为 last-write-wins，弱标签/多值/*/非法/不匹配返回 412 PRECONDITION_FAILED。",
+				Schema:      contract.Schema{"type": "string"},
+			},
+		},
+		SuccessStatus: http.StatusNoContent,
+		Success: contract.ResponseSpec{
+			Description: "No Content",
+			Headers: map[string]any{
+				"ETag": map[string]any{"$ref": "#/components/headers/ETag"},
+			},
 		},
 		Pagination: contract.PaginationNone,
 		Batch:      contract.BatchNone,
@@ -497,6 +655,12 @@ func init() {
 		Batch:      contract.BatchNone,
 	})
 }
+
+const (
+	uuidv7RegexSegment     = `[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}`
+	avatarObjectKeyPattern = `^avatars/` + uuidv7RegexSegment + `\.(png|jpg)$`
+	avatarURLPattern       = `^/files/avatars/` + uuidv7RegexSegment + `\.(png|jpg)$`
+)
 
 func intPtr(v int) *int { return &v }
 

@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -32,6 +33,8 @@ type serviceConfig struct {
 	audit          AuditSink
 	random         func(int) ([]byte, error)
 	kdfConcurrency int
+	avatar         AvatarStore
+	totp           TOTPVerifier
 }
 
 // Option 配置 Service。
@@ -91,6 +94,26 @@ func WithKDFConcurrency(n int) Option {
 	}
 }
 
+// WithAvatarStore 注入共享存储实现（生产组合根注入 internal/storage.Store）。
+// 未注入时所有头像写入/删除/读取按 503 fail-closed，资料读写与自助改密不依赖头像存储。
+func WithAvatarStore(s AvatarStore) Option {
+	return func(c *serviceConfig) {
+		if s != nil {
+			c.avatar = s
+		}
+	}
+}
+
+// WithTOTPVerifier 注入 TOTP 校验实现（#51 TOTP 服务落地后由组合根注入）。
+// 未注入且 security.otp_enabled=true 且用户已启用 TOTP 时，自助改密按 503 fail-closed。
+func WithTOTPVerifier(v TOTPVerifier) Option {
+	return func(c *serviceConfig) {
+		if v != nil {
+			c.totp = v
+		}
+	}
+}
+
 // Service 是本地认证与不透明会话服务，同时实现 httpx.Authenticator（session 模式）、
 // httpx.SessionCookieCleaner 与 /api/v1/auth/* 所需的 CSRF/审计辅助。
 type Service struct {
@@ -103,6 +126,8 @@ type Service struct {
 	random   func(int) ([]byte, error)
 	kdfSem   chan struct{}
 	dummy    string
+	avatar   AvatarStore
+	totp     TOTPVerifier
 }
 
 var (
@@ -152,6 +177,8 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		audit:    cfg.audit,
 		random:   cfg.random,
 		kdfSem:   make(chan struct{}, cfg.kdfConcurrency),
+		avatar:   cfg.avatar,
+		totp:     cfg.totp,
 	}
 	dummy, err := cfg.hasher.Hash([]byte(dummyPasswordPlaintext))
 	if err != nil {
@@ -694,7 +721,7 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 	nowExpr := s.nowExpr()
 	query := fmt.Sprintf(`SELECT s.id, s.user_id, s.generation, s.created_at, s.expires_at, s.last_seen_at,
 			s.revoked_at, COALESCE(s.revoked_reason, ''),
-			u.email, u.display_name, u.password_hash, u.session_generation, u.is_active,
+			u.email, u.display_name, u.password_hash, u.session_generation, u.is_active, u.avatar_key,
 			u.last_login_at, u.password_changed_at, u.created_at, u.updated_at, u.deleted_at,
 			%s AS now_ms
 		FROM user_sessions s JOIN users u ON u.id = s.user_id
@@ -710,12 +737,13 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 		uLastLogin, uPasswordChanged  core.Millis
 		uCreated, uUpdated, uDeleted  core.Millis
 		userActive                    int64
+		uAvatar                       sql.NullString
 		nowMS                         int64
 	)
 	err := s.db.QueryRow(ctx, query, HashToken(token)).Scan(
 		&sessionID, &userID, &sessionGen, &sCreated, &sExpires, &sLastSeen,
 		&sRevoked, &sRevokedReason,
-		&uEmail, &uDisplay, &uPassword, &userGen, &userActive,
+		&uEmail, &uDisplay, &uPassword, &userGen, &userActive, &uAvatar,
 		&uLastLogin, &uPasswordChanged, &uCreated, &uUpdated, &uDeleted,
 		&nowMS,
 	)
@@ -756,16 +784,20 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 		}
 	}
 
-	user := User{
+	user := userRecord{
 		ID:                userID,
 		Email:             uEmail,
 		DisplayName:       uDisplay,
+		PasswordHash:      uPassword,
+		SessionGeneration: userGen,
 		IsActive:          userActive == 1,
+		AvatarKey:         nullStringValue(uAvatar),
 		LastLoginAt:       uLastLogin,
 		PasswordChangedAt: uPasswordChanged,
 		CreatedAt:         uCreated,
 		UpdatedAt:         uUpdated,
-	}
+		DeletedAt:         uDeleted,
+	}.public()
 	return SessionInfo{
 		SessionID: sessionID, UserID: userID, Generation: sessionGen,
 		CreatedAt: sCreated, ExpiresAt: sExpires, LastSeenAt: sLastSeen,
@@ -1107,6 +1139,7 @@ type userRecord struct {
 	PasswordHash      string
 	SessionGeneration int64
 	IsActive          bool
+	AvatarKey         string
 	LastLoginAt       core.Millis
 	PasswordChangedAt core.Millis
 	CreatedAt         core.Millis
@@ -1114,35 +1147,24 @@ type userRecord struct {
 	DeletedAt         core.Millis
 }
 
-func (u userRecord) public() User {
-	return User{
-		ID:                u.ID,
-		Email:             u.Email,
-		DisplayName:       u.DisplayName,
-		IsActive:          u.IsActive,
-		LastLoginAt:       u.LastLoginAt,
-		PasswordChangedAt: u.PasswordChangedAt,
-		CreatedAt:         u.CreatedAt,
-		UpdatedAt:         u.UpdatedAt,
-	}
-}
-
 const userSelectColumns = `id, email, display_name, password_hash, session_generation, is_active,
-	last_login_at, password_changed_at, created_at, updated_at, deleted_at`
+	avatar_key, last_login_at, password_changed_at, created_at, updated_at, deleted_at`
 
 func scanUserRecord(row interface{ Scan(...any) error }) (userRecord, error) {
 	var (
 		rec    userRecord
 		active int64
+		avatar sql.NullString
 	)
 	err := row.Scan(
 		&rec.ID, &rec.Email, &rec.DisplayName, &rec.PasswordHash, &rec.SessionGeneration, &active,
-		&rec.LastLoginAt, &rec.PasswordChangedAt, &rec.CreatedAt, &rec.UpdatedAt, &rec.DeletedAt,
+		&avatar, &rec.LastLoginAt, &rec.PasswordChangedAt, &rec.CreatedAt, &rec.UpdatedAt, &rec.DeletedAt,
 	)
 	if err != nil {
 		return userRecord{}, err
 	}
 	rec.IsActive = active == 1
+	rec.AvatarKey = nullStringValue(avatar)
 	return rec, nil
 }
 
