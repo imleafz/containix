@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"unicode"
 )
@@ -18,22 +19,60 @@ const (
 )
 
 // IsReservedLabel 报告标签键是否属于必须剥离的平台/Compose 保留命名空间。
-// 判定大小写不敏感，并忽略键首尾的空白/控制字符，防止通过大小写或可打印
-// 伪装绕过保留前缀（例如 "Containix.Owner"、" COM.DOCKER.COMPOSE.project"）。
-// 标签本身永远不作为归属/权限事实来源；本函数仅用于剥离与防线。
+//
+// 键规范化语义（安全基线 §5.3 / ADR 0017）：判定前移除键中任意位置的 Unicode
+// 空白、控制字符、格式字符（Cf，含 BOM U+FEFF）与零宽/不可见字符（如 U+200B
+// ZERO WIDTH SPACE、U+2060 WORD JOINER、U+00AD SOFT HYPHEN、U+034F CGJ、
+// U+180E、方向控制 U+202A..U+202E/U+2066..U+2069），再执行大小写折叠；
+// 若规范化结果等于 `containix`/`com.docker.compose` 命名空间根或以
+// `containix.`/`com.docker.compose.` 开头则判定为保留标签并剥离。该规则可阻断
+// `containix\x00.owner`、`containix\n.owner`、`containix .owner`、
+// `containix\u200b.owner`、`\ufeffcontainix.owner` 等注入形式。
+//
+// 非保留键在 StripReservedLabels/StripReservedNested 中保持原样（不重写键），
+// 避免误伤含空白/标点的正常业务标签。标签本身永远不作为归属/权限事实来源；
+// 本函数仅用于剥离与防线。
 func IsReservedLabel(key string) bool {
-	normalized := strings.ToLower(strings.TrimLeftFunc(key, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}))
-	normalized = strings.TrimRightFunc(normalized, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	})
+	normalized := canonicalLabelKey(key)
 	for _, namespace := range []string{ReservedNamespaceContainix, ReservedNamespaceCompose} {
 		if normalized == namespace || strings.HasPrefix(normalized, namespace+".") {
 			return true
 		}
 	}
 	return false
+}
+
+// canonicalLabelKey 仅用于保留命名空间匹配：移除任意位置空白/控制/格式/零宽/
+// 不可见/BOM 字符并做 ASCII 小写折叠；不用于改写非保留标签键。
+func canonicalLabelKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for _, r := range key {
+		if isInvisibleOrSpace(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.ToLower(b.String())
+}
+
+func isInvisibleOrSpace(r rune) bool {
+	if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		return true
+	}
+	switch r {
+	case '\u00ad', // SOFT HYPHEN
+		'\u034f', // COMBINING GRAPHEME JOINER
+		'\u180e', // MONGOLIAN VOWEL SEPARATOR
+		'\u200b', // ZERO WIDTH SPACE
+		'\u200c', // ZERO WIDTH NON-JOINER
+		'\u200d', // ZERO WIDTH JOINER
+		'\u2060', // WORD JOINER
+		'\ufeff': // ZERO WIDTH NO-BREAK SPACE / BOM
+		return true
+	default:
+		return false
+	}
 }
 
 // HasReservedLabel 报告标签表中是否存在任意保留标签。
@@ -48,6 +87,7 @@ func HasReservedLabel(labels map[string]string) bool {
 
 // StripReservedLabels 返回剥离 containix.* 与 com.docker.compose.* 标签后的新副本。
 // 不修改调用方输入；空/nil 输入返回非 nil 空 map，保证序列化输出稳定。
+// 非保留键保持原样（包括其原始拼写/字符），只有保留键被移除。
 func StripReservedLabels(labels map[string]string) map[string]string {
 	out := make(map[string]string, len(labels))
 	for key, value := range labels {
@@ -59,50 +99,98 @@ func StripReservedLabels(labels map[string]string) map[string]string {
 	return out
 }
 
-// StripReservedNested 递归剥离嵌套 map/切片中的保留标签键，返回新副本不修改输入。
-// 支持常见对象元数据形态（map[string]string、map[string]any、[]string、[]any 及
-// 上述类型的嵌套切片/map）；其他标量值原样返回。序列化 JSON 边界请使用
-// StripReservedJSON。
+// StripReservedNested 递归剥离任意嵌套 map/slice/array 中的保留标签键，返回新副本且
+// 不修改输入。使用反射保留具体容器类型（如 map[string]map[string]string 仍返回
+// 同类型，[]map[string]any 保持切片类型且元素类型不变），并在任意深度移除保留键
+// （含通过空白/控制/零宽/BOM 伪装的键）；interface/指针嵌套同样递归复制。
+// 标量与 struct 值原样复制/返回；需要 JSON 序列化边界处理时使用 StripReservedJSON。
 func StripReservedNested(value any) any {
-	switch v := value.(type) {
-	case nil:
+	if value == nil {
 		return nil
-	case map[string]string:
-		return StripReservedLabels(v)
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for key, item := range v {
-			if IsReservedLabel(key) {
+	}
+	return stripReservedValue(reflect.ValueOf(value)).Interface()
+}
+
+func stripReservedValue(v reflect.Value) reflect.Value {
+	if !v.IsValid() {
+		return v
+	}
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		inner := stripReservedValue(v.Elem())
+		out := reflect.New(v.Type()).Elem()
+		if inner.IsValid() && inner.Type().AssignableTo(v.Type()) {
+			out.Set(inner)
+			return out
+		}
+		out.Set(v.Elem())
+		return out
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		inner := stripReservedValue(v.Elem())
+		if !inner.IsValid() || !inner.Type().AssignableTo(v.Type().Elem()) {
+			return v
+		}
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(inner)
+		return out
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		elemType := v.Type().Elem()
+		iter := v.MapRange()
+		for iter.Next() {
+			key := iter.Key()
+			if key.Kind() == reflect.String && IsReservedLabel(key.String()) {
 				continue
 			}
-			out[key] = StripReservedNested(item)
+			val := iter.Value()
+			cleaned := assignableValue(stripReservedValue(val), elemType, val)
+			out.SetMapIndex(key, cleaned)
 		}
 		return out
-	case []string:
-		out := make([]string, len(v))
-		copy(out, v)
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = StripReservedNested(item)
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		elemType := v.Type().Elem()
+		for i := 0; i < v.Len(); i++ {
+			orig := v.Index(i)
+			out.Index(i).Set(assignableValue(stripReservedValue(orig), elemType, orig))
 		}
 		return out
-	case []map[string]string:
-		out := make([]map[string]string, len(v))
-		for i, item := range v {
-			out[i] = StripReservedLabels(item)
-		}
-		return out
-	case []map[string]any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = StripReservedNested(item)
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		elemType := v.Type().Elem()
+		for i := 0; i < v.Len(); i++ {
+			orig := v.Index(i)
+			out.Index(i).Set(assignableValue(stripReservedValue(orig), elemType, orig))
 		}
 		return out
 	default:
-		return value
+		return v
 	}
+}
+
+func assignableValue(cleaned reflect.Value, target reflect.Type, original reflect.Value) reflect.Value {
+	if !cleaned.IsValid() {
+		return original
+	}
+	if cleaned.Type().AssignableTo(target) {
+		return cleaned
+	}
+	if cleaned.Type().ConvertibleTo(target) {
+		return cleaned.Convert(target)
+	}
+	return original
 }
 
 // ErrInvalidLabelJSON 表示待剥离的 JSON 不是单个合法 JSON 值。

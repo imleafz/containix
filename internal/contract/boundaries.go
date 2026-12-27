@@ -23,7 +23,10 @@ var forbiddenHandlerImports = []string{
 	"github.com/imleafz/containix/internal/authzengine",
 }
 
-var sqlLiteralPattern = regexp.MustCompile(`(?i)\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b`)
+// sqlLiteralPattern 仅匹配大写 SQL 关键字上下文，避免误伤普通英文文案（例如
+// "Select a team from the list."）；真实 SQL 字面量（SELECT ... FROM table、
+// INSERT INTO table、UPDATE table SET、DELETE FROM table）仍被拒绝。
+var sqlLiteralPattern = regexp.MustCompile(`(?s)\b(?:SELECT\s+.+?\s+FROM\s+[A-Za-z0-9_."]+|INSERT\s+INTO\s+[A-Za-z0-9_."]+|UPDATE\s+[A-Za-z0-9_."]+\s+SET\b|DELETE\s+FROM\s+[A-Za-z0-9_."]+)\b`)
 
 // CheckHandlerBoundaries 静态检查 handler/页面渲染包（internal/api、internal/web、
 // internal/server 的页面/片段与组合根 handler）不直接导入 database/sql、数据库驱动、

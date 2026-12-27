@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -422,7 +423,13 @@ func TestDTORegistrationReflectBinding(t *testing.T) {
 }
 
 func TestHandlerBoundaryCheck(t *testing.T) {
-	root := ".."
+	// go test 在包目录 internal/contract 下运行，仓库根位于 ../..
+	root := filepath.Join("..", "..")
+	for _, dir := range []string{"internal/api", "internal/server"} {
+		if _, err := os.Stat(filepath.Join(root, dir)); err != nil {
+			t.Fatalf("test root %q does not contain %s: %v", root, dir, err)
+		}
+	}
 	problems := contract.CheckHandlerBoundaries(root)
 	if len(problems) != 0 {
 		t.Fatalf("handler boundary violations: %v", problems)
@@ -440,11 +447,43 @@ func TestHandlerBoundaryCheck(t *testing.T) {
 			if err := writeBoundarySample(dir, tc.rel, tc.importPath); err != nil {
 				t.Fatal(err)
 			}
-			problems = contract.CheckHandlerBoundaries(dir)
-			if len(problems) == 0 || !strings.Contains(problems[0], tc.want) {
-				t.Fatalf("expected forbidden import detection %q, got %v", tc.want, problems)
+			got := contract.CheckHandlerBoundaries(dir)
+			if len(got) == 0 || !strings.Contains(got[0], tc.want) {
+				t.Fatalf("expected forbidden import detection %q, got %v", tc.want, got)
 			}
 		})
+	}
+	// 真实 SQL 字面量必须拒绝；普通英文文案不得误伤（含大小写/上下文回归）。
+	for _, lit := range []string{
+		"SELECT id, name FROM users WHERE id = ?",
+		"SELECT *\nFROM audit_logs\nWHERE action = ?",
+		"INSERT INTO users (id, email) VALUES (?, ?)",
+		"UPDATE users SET email = ? WHERE id = ?",
+		"DELETE FROM users WHERE id = ?",
+	} {
+		dir := t.TempDir()
+		if err := writeBoundaryStringSample(dir, "internal/api/bad_sql.go", lit); err != nil {
+			t.Fatal(err)
+		}
+		got := contract.CheckHandlerBoundaries(dir)
+		if len(got) == 0 || !strings.Contains(got[0], "handler must not contain SQL") {
+			t.Fatalf("SQL literal %q not rejected: %v", lit, got)
+		}
+	}
+	for _, lit := range []string{
+		"Select a team from the list.",
+		"select a team from the list.",
+		"Please update the settings for this team and set it active.",
+		"Delete from the list after confirmation.",
+		"Choose an option from the menu.",
+	} {
+		dir := t.TempDir()
+		if err := writeBoundaryStringSample(dir, "internal/api/ok_text.go", lit); err != nil {
+			t.Fatal(err)
+		}
+		if got := contract.CheckHandlerBoundaries(dir); len(got) != 0 {
+			t.Fatalf("ordinary copy %q falsely rejected: %v", lit, got)
+		}
 	}
 }
 
@@ -711,5 +750,14 @@ func writeBoundarySample(root, rel, importPath string) error {
 		return err
 	}
 	content := "package api\n\nimport _ \"" + importPath + "\"\n"
+	return os.WriteFile(full, []byte(content), 0644)
+}
+
+func writeBoundaryStringSample(root, rel, literal string) error {
+	full := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		return err
+	}
+	content := "package api\n\nvar sample = " + strconv.Quote(literal) + "\n"
 	return os.WriteFile(full, []byte(content), 0644)
 }

@@ -716,16 +716,20 @@ func TestServerObjectDenialAuditBoundedDrop(t *testing.T) {
 		if got := f.baseline.AuditDropped.Value("object_denial_flood"); got != float64(flood-2) {
 			t.Fatalf("object_denial_flood drops = %v, want %d", got, flood-2)
 		}
-		// 非对象 404 的 403 拒绝审计不受对象洪泛丢弃策略影响。
-		before := f.auditCount("authorization.denied", "actor_id = ?", ids.plain)
+		// 同一对象路由的动作/范围不足 403 拒绝审计不受对象 404 洪泛丢弃策略影响
+		//（viewer 平台只读通道缺 container:delete，在授权阶段 403 且不泄露对象存在性）。
+		before := f.auditCount("authorization.denied", "actor_id = ? AND details LIKE '%api.test.container.delete%'", ids.viewer)
 		for i := 0; i < 3; i++ {
-			rec := authzDo(f.h, http.MethodGet, "/api/v1/settings", ids.plain, "", nil)
+			rec := authzDo(f.h, http.MethodGet, "/api/v1/docker/"+ids.env1+"/containers/"+ids.objUserOwned, ids.viewer, "", nil)
 			if rec.Code != http.StatusForbidden {
-				t.Fatalf("plain settings denial %d = %d", i, rec.Code)
+				t.Fatalf("viewer object route denial %d = %d body=%s", i, rec.Code, rec.Body.String())
 			}
 		}
-		if got := f.auditCount("authorization.denied", "actor_id = ?", ids.plain); got != before+3 {
-			t.Fatalf("non-object denial audits were dropped: before=%d after=%d", before, got)
+		if got := f.auditCount("authorization.denied", "actor_id = ? AND details LIKE '%api.test.container.delete%'", ids.viewer); got != before+3 {
+			t.Fatalf("object-route 403 denial audits were dropped: before=%d after=%d", before, got)
+		}
+		if got := f.auditCount("authorization.object_denied", "actor_id = ?", ids.otherObj); got != 2 {
+			t.Fatalf("object_denied persisted rows changed during 403 flood: %d", got)
 		}
 	})
 }

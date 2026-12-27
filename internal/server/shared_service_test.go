@@ -158,18 +158,26 @@ func TestPageFragmentAndAPIUseSameAuditServiceAndAuthorizationPath(t *testing.T)
 	if deniedPage.Code != http.StatusForbidden {
 		t.Fatalf("viewer page audit = %d body=%s", deniedPage.Code, deniedPage.Body.String())
 	}
+	// htmx 片段表示同样在网关授权层拒绝，且不泄露列表片段/HX-Redirect/HX-Trigger。
+	deniedPartial := auditPageReq(hDenied, http.MethodGet, "/audit-logs", "viewer", map[string]string{
+		"HX-Request": "true", "HX-Request-Type": "partial",
+	})
+	if deniedPartial.Code != http.StatusForbidden || strings.Contains(deniedPartial.Body.String(), "audit-logs-results") ||
+		deniedPartial.Header().Get("HX-Redirect") != "" || deniedPartial.Header().Get("HX-Trigger") != "" {
+		t.Fatalf("viewer partial audit = %d headers=%v body=%s", deniedPartial.Code, deniedPartial.Header(), deniedPartial.Body.String())
+	}
 	beforeDeniedCalls, _, _ := rec.snapshot()
 	if calls, _, _ := rec.snapshot(); len(calls) != len(beforeDeniedCalls) {
 		t.Fatalf("denied requests still reached service: list calls=%d, want %d", len(calls), len(beforeDeniedCalls))
 	}
 	events := sink.snapshot()
-	routeSeen := map[string]bool{}
+	routeSeen := map[string]int{}
 	for _, ev := range events {
 		if ev.Outcome == "denied" && ev.Principal.ActorID == auditViewerID {
-			routeSeen[ev.RouteID] = true
+			routeSeen[ev.RouteID]++
 		}
 	}
-	if !routeSeen["api.audit.list"] || !routeSeen["page.audit_logs"] {
-		t.Fatalf("shared authorization denial audit missing: %+v", events)
+	if routeSeen["api.audit.list"] != 1 || routeSeen["page.audit_logs"] != 2 {
+		t.Fatalf("shared authorization denial audit counts = %v events=%+v", routeSeen, events)
 	}
 }

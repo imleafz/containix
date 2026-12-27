@@ -23,6 +23,7 @@ type RoutePermissionException struct {
 //   - 非公开认证路由必须显式声明 permission，或属于 self/none 作用域，
 //     或列入显式文档化的 RoutePermissionException（字段与理由必须精确匹配）；
 //   - machine 路由仅允许 machine_token + 空权限 + scope=none；
+//   - ws 路由使用 machine_token（如 Agent 隧道）时同样要求空权限 + scope=none；
 //   - internal 路由仅允许 internal_token + 空权限 + scope=none；
 //   - probe 固定元数据由 RouteMeta.Validate 校验；
 //   - 例外清单中的每一条都必须对应一条实际注册路由（不允许过期/重复例外）。
@@ -86,6 +87,15 @@ func ValidateRouteCoverage(routes []RouteMeta, exceptions []RoutePermissionExcep
 			}
 			if meta.Scope != MetaScopeNone {
 				problems = append(problems, fmt.Sprintf("route %q: machine surface requires scope=none", id))
+			}
+		case MetaSurfaceWS:
+			if meta.Auth == MetaAuthMachineToken {
+				if meta.Permission != "" {
+					problems = append(problems, fmt.Sprintf("route %q: ws machine_token route must not declare catalog permission (machine tokens carry no user permissions)", id))
+				}
+				if meta.Scope != MetaScopeNone {
+					problems = append(problems, fmt.Sprintf("route %q: ws machine_token route requires scope=none", id))
+				}
 			}
 		case MetaSurfaceInternal:
 			if meta.Auth != MetaAuthInternalToken {

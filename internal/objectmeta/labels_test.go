@@ -22,6 +22,22 @@ func TestIsReservedLabel(t *testing.T) {
 		"containix",
 		"com.docker.compose",
 		" containix. ",
+		"containix\x00.owner",
+		"containix\n.owner",
+		"containix\t.owner",
+		"containix .owner",
+		"containix\u00a0.owner",
+		"containix\u200b.owner",
+		"containix\u2060.owner",
+		"containix\u00ad.owner",
+		"\ufeffcontainix.owner",
+		"\u200bcontainix.owner",
+		"com.docker.compose\x00.project",
+		"com.docker.compose\n.project",
+		"com.docker.compose .project",
+		"com.docker.compose\u200b.project",
+		"\ufeffcom.docker.compose.project",
+		"Containix\u200b.Owner",
 	}
 	for _, key := range reserved {
 		if !IsReservedLabel(key) {
@@ -38,6 +54,11 @@ func TestIsReservedLabel(t *testing.T) {
 		"org.opencontainers.image.title",
 		"team",
 		"label",
+		"my app label",
+		"app containix.owner",
+		"\x00safe",
+		"containixx.owner",
+		"contains.owner",
 	}
 	for _, key := range allowed {
 		if IsReservedLabel(key) {
@@ -48,15 +69,18 @@ func TestIsReservedLabel(t *testing.T) {
 
 func TestStripReservedLabelsCopiesAndRemovesNamespace(t *testing.T) {
 	in := map[string]string{
-		"containix.owner_id":            "forged-user",
-		"Containix.Owner":               "forged",
-		"com.docker.compose.project":    "forged-project",
-		"COM.DOCKER.COMPOSE.service":    "forged-service",
-		"\tcontainix.permission":        "environment:manage",
-		"app.kubernetes.io/part-of":     "containix",
-		"traefik.http.routers.api":      "true",
-		"com.docker.compose2.ignored":   "keep",
-		"containixx.owner.also-ignored": "keep2",
+		"containix.owner_id":             "forged-user",
+		"Containix.Owner":                "forged",
+		"com.docker.compose.project":     "forged-project",
+		"COM.DOCKER.COMPOSE.service":     "forged-service",
+		"\tcontainix.permission":         "environment:manage",
+		"app.kubernetes.io/part-of":      "containix",
+		"traefik.http.routers.api":       "true",
+		"com.docker.compose2.ignored":    "keep",
+		"containixx.owner.also-ignored":  "keep2",
+		"containix\u200b.owner":          "forged-invisible",
+		"com.docker.compose\x00.project": "forged-compose-invisible",
+		"\x00safe":                       "keep-invisible",
 	}
 	original := make(map[string]string, len(in))
 	for k, v := range in {
@@ -71,6 +95,7 @@ func TestStripReservedLabelsCopiesAndRemovesNamespace(t *testing.T) {
 		"traefik.http.routers.api":      "true",
 		"com.docker.compose2.ignored":   "keep",
 		"containixx.owner.also-ignored": "keep2",
+		"\x00safe":                      "keep-invisible",
 	}
 	if !reflect.DeepEqual(out, want) {
 		t.Fatalf("StripReservedLabels = %#v, want %#v", out, want)
@@ -195,6 +220,111 @@ func TestStripReservedNestedAndSerializationBoundary(t *testing.T) {
 	// 合法标量/数组也正常序列化。
 	if out, err := StripReservedJSON([]byte(`[{"containix.a":1},{"b":2}]`)); err != nil || string(out) != `[{},{"b":2}]` {
 		t.Fatalf("array strip = %s err=%v", out, err)
+	}
+}
+
+func TestStripReservedNestedTypedMapsAndSlices(t *testing.T) {
+	// 任意 typed map/slice 递归剥离，保留具体类型且不修改输入。
+	typed := map[string]map[string]string{
+		"keep-group": {
+			"containix.owner":                "forged",
+			"containix\u200b.owner_id":       "forged-invisible",
+			"COM.DOCKER.COMPOSE.service":     "forged-svc",
+			"com.docker.compose\x00.project": "forged-compose",
+			"safe":                           "v",
+		},
+		"containix\u200b.group": {"safe": "removed-group"},
+	}
+	cleanedTyped, ok := StripReservedNested(typed).(map[string]map[string]string)
+	if !ok || reflect.TypeOf(cleanedTyped) != reflect.TypeOf(typed) {
+		t.Fatalf("typed map type changed: %T", StripReservedNested(typed))
+	}
+	if len(cleanedTyped) != 1 || !reflect.DeepEqual(cleanedTyped["keep-group"], map[string]string{"safe": "v"}) {
+		t.Fatalf("typed map cleaned = %#v", cleanedTyped)
+	}
+	if len(typed["keep-group"]) != 5 || typed["containix\u200b.group"]["safe"] != "removed-group" {
+		t.Fatalf("typed map input mutated: %#v", typed)
+	}
+
+	deepTyped := map[string]map[string]map[string]string{
+		"outer": {
+			"inner": {
+				"containix.owner": "forged",
+				"safe":            "kept",
+			},
+			"com.docker.compose\u200b.project": {"safe": "removed"},
+		},
+	}
+	cleanedDeep, ok := StripReservedNested(deepTyped).(map[string]map[string]map[string]string)
+	if !ok {
+		t.Fatalf("deep typed map type changed: %T", StripReservedNested(deepTyped))
+	}
+	if len(cleanedDeep) != 1 || len(cleanedDeep["outer"]) != 1 || !reflect.DeepEqual(cleanedDeep["outer"]["inner"], map[string]string{"safe": "kept"}) {
+		t.Fatalf("deep typed map cleaned = %#v", cleanedDeep)
+	}
+
+	sliceTyped := []map[string]any{
+		{
+			"containix.owner": "forged",
+			"nested": map[string]any{
+				"com.docker.compose.service": "forged-svc",
+				"keep":                       true,
+			},
+		},
+		{"\ufeffcontainix.owner": "forged-bom", "safe": "ok"},
+	}
+	cleanedSlice, ok := StripReservedNested(sliceTyped).([]map[string]any)
+	if !ok || reflect.TypeOf(cleanedSlice) != reflect.TypeOf(sliceTyped) {
+		t.Fatalf("typed slice type changed: %T", StripReservedNested(sliceTyped))
+	}
+	if len(cleanedSlice) != 2 || len(cleanedSlice[0]) != 1 || len(cleanedSlice[1]) != 1 || cleanedSlice[1]["safe"] != "ok" {
+		t.Fatalf("typed slice cleaned = %#v", cleanedSlice)
+	}
+	nested := cleanedSlice[0]["nested"].(map[string]any)
+	if len(nested) != 1 || nested["keep"] != true {
+		t.Fatalf("typed slice nested map = %#v", nested)
+	}
+	if _, exists := sliceTyped[0]["containix.owner"]; !exists {
+		t.Fatal("typed slice input mutated")
+	}
+
+	// []map[string]string 与 []string 保持类型。
+	mapsSlice := []map[string]string{{"containix.owner": "x", "safe": "y"}}
+	cleanedMaps, ok := StripReservedNested(mapsSlice).([]map[string]string)
+	if !ok || len(cleanedMaps) != 1 || !reflect.DeepEqual(cleanedMaps[0], map[string]string{"safe": "y"}) {
+		t.Fatalf("[]map[string]string cleaned = %#v", cleanedMaps)
+	}
+	stringsSlice := []string{"a", "b"}
+	cleanedStrings := StripReservedNested(stringsSlice).([]string)
+	if !reflect.DeepEqual(cleanedStrings, stringsSlice) || &cleanedStrings[0] == &stringsSlice[0] {
+		t.Fatalf("[]string copy invalid: %#v", cleanedStrings)
+	}
+
+	// pointer nesting 也递归并保持容器类型。
+	ptr := &map[string]string{"containix.owner": "forged", "safe": "ptr"}
+	cleanedPtr, ok := StripReservedNested(ptr).(*map[string]string)
+	if !ok || !reflect.DeepEqual(*cleanedPtr, map[string]string{"safe": "ptr"}) || len(*ptr) != 2 {
+		t.Fatalf("pointer nested strip = %#v input=%#v", cleanedPtr, ptr)
+	}
+}
+
+func TestStripReservedJSONInvisibleKeys(t *testing.T) {
+	raw := []byte(`{
+		"containix\u200b.owner": "forged-zw",
+		"\ufeffcontainix.owner": "forged-bom",
+		"com.docker.compose\u0000.project": "forged-nul",
+		"safe": "kept"
+	}`)
+	out, err := StripReservedJSON(raw)
+	if err != nil {
+		t.Fatalf("StripReservedJSON: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed) != 1 || parsed["safe"] != "kept" {
+		t.Fatalf("invisible reserved keys not stripped: %s", out)
 	}
 }
 

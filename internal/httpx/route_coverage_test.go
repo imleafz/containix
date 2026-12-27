@@ -19,12 +19,16 @@ func coverageAPI(permission string, scope MetaScope, auth MetaAuth) RouteMeta {
 func TestValidateRouteCoverageAcceptsCanonicalRoutes(t *testing.T) {
 	sse := validMeta(MetaSurfaceSSE)
 	sse.Permission = "container:list"
+	wsMachine := validMeta(MetaSurfaceWS)
+	wsMachine.ID, wsMachine.OperationID, wsMachine.Path = "api.test.tunnel", "tunnelTest", "/api/v1/agent/tunnel"
+	wsMachine.Auth = MetaAuthMachineToken
 	routes := []RouteMeta{
 		validMeta(MetaSurfacePage),
 		validMeta(MetaSurfaceFragment),
 		coverageAPI("settings:read", MetaScopePlatform, MetaAuthSessionOrAPIKey),
 		sse,
 		validMeta(MetaSurfaceWS),
+		wsMachine,
 		validMeta(MetaSurfaceMachine),
 		validMeta(MetaSurfaceInternal),
 		validMeta(MetaSurfaceProbe),
@@ -118,6 +122,68 @@ func TestValidateRouteCoverageRejectsGapsAndStaleExceptions(t *testing.T) {
 				ID: "api.test.coverage", Auth: MetaAuthSession, Surface: MetaSurfaceAPI, Scope: MetaScopePlatform, Reason: "mismatch",
 			}},
 			want: "permission exception metadata mismatch",
+		},
+		{
+			name:   "empty route metadata",
+			routes: []RouteMeta{{}},
+			want:   "id must match",
+		},
+		{
+			name: "api route missing operation_id",
+			routes: []RouteMeta{func() RouteMeta {
+				m := coverageAPI("settings:read", MetaScopePlatform, MetaAuthSessionOrAPIKey)
+				m.OperationID = ""
+				return m
+			}()},
+			want: "operation_id is required",
+		},
+		{
+			name: "probe metadata drifted",
+			routes: []RouteMeta{func() RouteMeta {
+				m := validMeta(MetaSurfaceProbe)
+				m.OperationID = "getWrongHealth"
+				return m
+			}()},
+			want: "probe metadata does not match fixed operations baseline",
+		},
+		{
+			name: "ws machine token with permission",
+			routes: []RouteMeta{func() RouteMeta {
+				m := validMeta(MetaSurfaceWS)
+				m.ID, m.OperationID, m.Path = "api.test.tunnel", "tunnelTest", "/api/v1/agent/tunnel"
+				m.Auth = MetaAuthMachineToken
+				m.Permission = "container:list"
+				return m
+			}()},
+			want: "ws machine_token route must not declare catalog permission",
+		},
+		{
+			name: "ws machine token with platform scope",
+			routes: []RouteMeta{func() RouteMeta {
+				m := validMeta(MetaSurfaceWS)
+				m.ID, m.OperationID, m.Path = "api.test.tunnel", "tunnelTest", "/api/v1/agent/tunnel"
+				m.Auth = MetaAuthMachineToken
+				m.Scope = MetaScopePlatform
+				return m
+			}()},
+			want: "ws machine_token route requires scope=none",
+		},
+		{
+			name:   "duplicate exception",
+			routes: []RouteMeta{noPermMeta("api.test.coverage", MetaAuthSessionOrAPIKey, MetaScopePlatform, "/api/v1/test-coverage")},
+			exceptions: []RoutePermissionException{
+				{ID: "api.test.coverage", Auth: MetaAuthSessionOrAPIKey, Surface: MetaSurfaceAPI, Scope: MetaScopePlatform, Reason: "first"},
+				{ID: "api.test.coverage", Auth: MetaAuthSessionOrAPIKey, Surface: MetaSurfaceAPI, Scope: MetaScopePlatform, Reason: "second"},
+			},
+			want: "duplicate entry",
+		},
+		{
+			name:   "exception missing reason",
+			routes: []RouteMeta{noPermMeta("api.test.coverage", MetaAuthSessionOrAPIKey, MetaScopePlatform, "/api/v1/test-coverage")},
+			exceptions: []RoutePermissionException{
+				{ID: "api.test.coverage", Auth: MetaAuthSessionOrAPIKey, Surface: MetaSurfaceAPI, Scope: MetaScopePlatform, Reason: ""},
+			},
+			want: "reason must be documented",
 		},
 		{
 			name: "duplicate route id",
