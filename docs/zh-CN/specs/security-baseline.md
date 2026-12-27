@@ -6,7 +6,7 @@
 >
 > 关系：产品范围见[产品规格](../spec.md)，功能面与路由见[功能-页面-API 对齐矩阵](./feature-page-api-matrix.md)，非功能决策见[非功能能力决策表](./non-functional-decisions.md)，数据不变量见[数据模型](../data-model.md)，架构概览见[系统架构](../architecture.md)。实现由 #49/#50/#51/#52/#53/#54/#57/#58/#60/#69/#42/#43/#121/#122/#124 等承接；错误外壳、线级错误码全集、分页/并发/幂等与 htmx 响应约定由 #33 定稿（[API 契约规格](./api-contract.md)与 [ADR 0019](../adr/0019-api-contract-and-route-conventions.md)，草案，待评审），本文给出状态码与拒绝语义并与该契约保持一致。
 >
-> 当前落地状态（不改变草案状态与其余章节的规范效力）：#49 已落地本地认证/会话服务（`internal/identity`）、Argon2id 口令哈希（`internal/crypto`，锁定 `golang.org/x/crypto v0.62.0`）、AUTH-01 的注册/登录/me/登出/全部登出路由与 `httpx.Authenticator` session 模式；`verify-mfa`/TOTP 由 #51、完整 CSRF/Origin 会话中间件由 #50、限流由 #54 承接（见 [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md) 实现注记）。
+> 当前落地状态（不改变草案状态与其余章节的规范效力）：#49 已落地本地认证/会话服务（`internal/identity`）、Argon2id 口令哈希（`internal/crypto`，锁定 `golang.org/x/crypto v0.62.0`）、AUTH-01 的注册/登录/me/登出/全部登出路由与 `httpx.Authenticator` session 模式；#52 已落地 AUTH-03/AUTH-12 的个人资料（`PATCH /api/v1/profile`，无 `phone` 列）、自助改密（`POST /api/v1/profile/password`，TOTP 校验钩子未注入时 fail-closed）、头像上传/替换/删除与受控读取（`GET /files/avatars/{name}`），并扩展 `AuthUser` 可空 `avatar_key`/`avatar_url` 与强 ETag；`verify-mfa`/TOTP 由 #51、完整 CSRF/Origin 会话中间件由 #50、限流由 #54、审计持久化由 #66 承接（见 [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md) 实现注记）。
 
 ## 1. 令牌、哈希与凭据格式
 
@@ -268,6 +268,8 @@
 | 节点文件写 `PUT /api/v1/environments/{envId}/files/content` | 任意文件字节（受控写） | 64 MiB | 不适用 | 路径包含、拒绝符号链接、环境策略 `allow_node_file_write` 对平台管理员同样生效、`node_file:update` 平台专属、`modules.node_files_write` 门控、有效 break-glass；不 chmod/chown/递归/批量/重命名 |
 
 图像处理必须使用受限的 Go 标准库解码器并设置资源上限/并发信号量；不得调用外部 ImageMagick 等；拒绝解码错误、截断或超限文件（fail-closed）。
+
+- **#52 头像上传实现说明**：`POST /api/v1/profile/avatar` 接受原始 PNG/JPEG 请求体（`image/png`/`image/jpeg`/`application/octet-stream`，请求体上限 1 MiB；超过 1 MiB 返回 413 `PAYLOAD_TOO_LARGE`，格式/尺寸/像素/APNG 等校验失败返回 422 `VALIDATION_ERROR` 字段 `avatar`）；服务端按魔数与完整解码判定真实格式并重编码，不信任请求 `Content-Type`；`/files/avatars/{name}` 仅已认证会话可读并按 `users.avatar_key` 数据库引用查找，未知查询参数 422 `unknown_parameter`、弱 `If-None-Match: W/"..."` 按 RFC 9110 弱比较返回 304，401/404/422 统一 API 错误外壳与 `CSPNonHTML` 非 HTML CSP 且不泄露路径。`users` 表无 `phone` 列，v0.1.0 的 `PATCH /api/v1/profile` 仅接受 `display_name`/`email`，`phone` 等未知字段返回 422 `unknown_field`；`display_name` 共享校验拒绝 NUL/C0/C1/DEL 控制字符（422 `invalid_format`，SQLite/PostgreSQL 一致）。并发登录/管理员重置与自助改密通过口令凭据快照在签发事务内严格比对防止旧口令签发有效会话；失败审计在事务回滚后经外部 `AuditSink` 写入。
 
 ### 7.3 路径安全
 

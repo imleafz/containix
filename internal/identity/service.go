@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -32,6 +33,8 @@ type serviceConfig struct {
 	audit          AuditSink
 	random         func(int) ([]byte, error)
 	kdfConcurrency int
+	avatar         AvatarStore
+	totp           TOTPVerifier
 }
 
 // Option 配置 Service。
@@ -91,6 +94,26 @@ func WithKDFConcurrency(n int) Option {
 	}
 }
 
+// WithAvatarStore 注入共享存储实现（生产组合根注入 internal/storage.Store）。
+// 未注入时所有头像写入/删除/读取按 503 fail-closed，资料读写与自助改密不依赖头像存储。
+func WithAvatarStore(s AvatarStore) Option {
+	return func(c *serviceConfig) {
+		if s != nil {
+			c.avatar = s
+		}
+	}
+}
+
+// WithTOTPVerifier 注入 TOTP 校验实现（#51 TOTP 服务落地后由组合根注入）。
+// 未注入且 security.otp_enabled=true 且用户已启用 TOTP 时，自助改密按 503 fail-closed。
+func WithTOTPVerifier(v TOTPVerifier) Option {
+	return func(c *serviceConfig) {
+		if v != nil {
+			c.totp = v
+		}
+	}
+}
+
 // Service 是本地认证与不透明会话服务，同时实现 httpx.Authenticator（session 模式）、
 // httpx.SessionCookieCleaner 与 /api/v1/auth/* 所需的 CSRF/审计辅助。
 type Service struct {
@@ -103,6 +126,8 @@ type Service struct {
 	random   func(int) ([]byte, error)
 	kdfSem   chan struct{}
 	dummy    string
+	avatar   AvatarStore
+	totp     TOTPVerifier
 }
 
 var (
@@ -152,6 +177,8 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		audit:    cfg.audit,
 		random:   cfg.random,
 		kdfSem:   make(chan struct{}, cfg.kdfConcurrency),
+		avatar:   cfg.avatar,
+		totp:     cfg.totp,
 	}
 	dummy, err := cfg.hasher.Hash([]byte(dummyPasswordPlaintext))
 	if err != nil {
@@ -185,6 +212,51 @@ func errServiceUnavailable(cause error) *core.Error {
 
 func invalidCredentialsError() *core.Error {
 	return core.New(core.CodeUnauthenticated)
+}
+
+// credentialSnapshot 记录口令验证通过时的用户口令/代际快照。签发会话或 MFA 挑战前
+// 必须在同一事务内锁定用户行并重新读取比对：任何并发改密、管理员重置、停用或
+// TOTP 变化都会使快照失效（回滚并返回 UNAUTHENTICATED），避免旧口令验证结果
+// 在改密提交之后被用于签发仍有效的新会话。
+type credentialSnapshot struct {
+	passwordHash      string
+	passwordChangedAt core.Millis
+	sessionGeneration int64
+}
+
+func (s *Service) verifyCredentialSnapshotTx(ctx context.Context, tx store.Tx, userID string, expected *credentialSnapshot) *core.Error {
+	if expected == nil {
+		return nil
+	}
+	suffix := ""
+	if s.db.Dialect() == store.DialectPostgres {
+		suffix = " FOR UPDATE"
+	}
+	var (
+		hash       string
+		changedAt  core.Millis
+		generation int64
+	)
+	err := tx.QueryRow(ctx,
+		"SELECT password_hash, password_changed_at, session_generation FROM users WHERE id = ? AND is_active = 1 AND deleted_at IS NULL"+suffix,
+		userID).Scan(&hash, &changedAt, &generation)
+	if errors.Is(err, store.ErrNoRows) {
+		return invalidCredentialsError()
+	}
+	if err != nil {
+		return errInternal(err)
+	}
+	if hash != expected.passwordHash || changedAt != expected.passwordChangedAt || generation != expected.sessionGeneration {
+		return invalidCredentialsError()
+	}
+	return nil
+}
+
+func (s *Service) recordLoginFailure(ctx context.Context) {
+	s.recordAudit(ctx, AuditEvent{
+		Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
+		Details: map[string]any{"reason": "invalid_credentials"},
+	})
 }
 
 func registrationDisabledError() *core.Error {
@@ -473,10 +545,7 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 		if appErr := s.verifyDummyPassword(ctx, []byte(password)); appErr != nil {
 			return LoginResult{}, appErr
 		}
-		s.recordAudit(ctx, AuditEvent{
-			Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
-			Details: map[string]any{"reason": "invalid_credentials"},
-		})
+		s.recordLoginFailure(ctx)
 		return LoginResult{}, invalidCredentialsError()
 	}
 
@@ -485,18 +554,25 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 		return LoginResult{}, appErr
 	}
 	if !ok {
-		s.recordAudit(ctx, AuditEvent{
-			Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
-			Details: map[string]any{"reason": "invalid_credentials"},
-		})
+		s.recordLoginFailure(ctx)
 		return LoginResult{}, invalidCredentialsError()
+	}
+	expected := &credentialSnapshot{
+		passwordHash:      rec.PasswordHash,
+		passwordChangedAt: rec.PasswordChangedAt,
+		sessionGeneration: rec.SessionGeneration,
 	}
 	if needsRehash {
 		if newHash, hErr := s.hashPassword(ctx, password); hErr == nil {
 			if nowMS, nowErr := s.currentMillis(ctx, s.db); nowErr == nil {
-				_, _ = s.db.Exec(ctx,
+				res, execErr := s.db.Exec(ctx,
 					"UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ? AND deleted_at IS NULL",
 					newHash, nowMS, rec.ID, rec.PasswordHash)
+				if execErr == nil {
+					if affected, affErr := res.RowsAffected(); affErr == nil && affected == 1 {
+						expected.passwordHash = newHash
+					}
+				}
 			}
 		}
 	}
@@ -507,8 +583,12 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 			return LoginResult{}, errServiceUnavailable(err)
 		}
 		if requiresMFA {
-			token, expiresAt, appErr := s.issueMFAChallenge(ctx, rec.ID)
+			token, expiresAt, appErr := s.issueMFAChallenge(ctx, rec.ID, expected)
 			if appErr != nil {
+				if appErr.Code == core.CodeUnauthenticated {
+					s.recordLoginFailure(ctx)
+					return LoginResult{}, invalidCredentialsError()
+				}
 				return LoginResult{}, appErr
 			}
 			s.recordAudit(ctx, AuditEvent{
@@ -522,8 +602,12 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 		}
 	}
 
-	session, appErr := s.createSessionForUser(ctx, rec.ID, settings.SingleSession, true)
+	session, appErr := s.createSessionForUser(ctx, rec.ID, settings.SingleSession, true, expected)
 	if appErr != nil {
+		if appErr.Code == core.CodeUnauthenticated {
+			s.recordLoginFailure(ctx)
+			return LoginResult{}, invalidCredentialsError()
+		}
 		return LoginResult{}, appErr
 	}
 	if refreshed, err := s.findUserByIDWith(ctx, s.db, rec.ID); err == nil {
@@ -536,7 +620,7 @@ func (s *Service) Login(ctx context.Context, rawEmail, password string) (LoginRe
 	return LoginResult{User: rec.public(), Session: &session}, nil
 }
 
-func (s *Service) issueMFAChallenge(ctx context.Context, userID string) (string, core.Millis, *core.Error) {
+func (s *Service) issueMFAChallenge(ctx context.Context, userID string, expected *credentialSnapshot) (string, core.Millis, *core.Error) {
 	token, tokenHash, err := s.randomToken(MFAChallengeTokenPrefix)
 	if err != nil {
 		return "", 0, errInternal(err)
@@ -558,6 +642,9 @@ func (s *Service) issueMFAChallenge(ctx context.Context, userID string) (string,
 			_ = tx.Rollback(ctx)
 		}
 	}()
+	if appErr := s.verifyCredentialSnapshotTx(ctx, tx, userID, expected); appErr != nil {
+		return "", 0, appErr
+	}
 	nowMS, err := s.currentMillis(ctx, tx)
 	if err != nil {
 		return "", 0, errInternal(err)
@@ -576,7 +663,7 @@ func (s *Service) issueMFAChallenge(ctx context.Context, userID string) (string,
 	return token, core.Millis(expiresAt), nil
 }
 
-func (s *Service) createSessionForUser(ctx context.Context, userID string, singleSession, updateLastLogin bool) (Session, *core.Error) {
+func (s *Service) createSessionForUser(ctx context.Context, userID string, singleSession, updateLastLogin bool, expected *credentialSnapshot) (Session, *core.Error) {
 	tx, err := s.db.Begin(ctx, nil)
 	if err != nil {
 		return Session{}, errInternal(err)
@@ -591,7 +678,7 @@ func (s *Service) createSessionForUser(ctx context.Context, userID string, singl
 	if err != nil {
 		return Session{}, errInternal(err)
 	}
-	session, appErr := s.issueSessionInTx(ctx, tx, userID, singleSession, updateLastLogin, nowMS)
+	session, appErr := s.issueSessionInTx(ctx, tx, userID, singleSession, updateLastLogin, nowMS, expected)
 	if appErr != nil {
 		return Session{}, appErr
 	}
@@ -602,7 +689,10 @@ func (s *Service) createSessionForUser(ctx context.Context, userID string, singl
 	return session, nil
 }
 
-func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID string, singleSession, updateLastLogin bool, nowMS int64) (Session, *core.Error) {
+func (s *Service) issueSessionInTx(ctx context.Context, tx store.Tx, userID string, singleSession, updateLastLogin bool, nowMS int64, expected *credentialSnapshot) (Session, *core.Error) {
+	if appErr := s.verifyCredentialSnapshotTx(ctx, tx, userID, expected); appErr != nil {
+		return Session{}, appErr
+	}
 	var generation, active int64
 	var deletedAt core.Millis
 	err := tx.QueryRow(ctx, "SELECT session_generation, is_active, deleted_at FROM users WHERE id = ?", userID).
@@ -663,7 +753,7 @@ func (s *Service) IssueSessionTx(ctx context.Context, tx store.Tx, userID string
 	if err != nil {
 		return Session{}, errInternal(err)
 	}
-	return s.issueSessionInTx(ctx, tx, userID, singleSession, true, nowMS)
+	return s.issueSessionInTx(ctx, tx, userID, singleSession, true, nowMS, nil)
 }
 
 // IssueSession 按当前 security.single_session 策略签发全新会话（SSO/外部认证完成后的本地会话建立入口）。
@@ -672,7 +762,7 @@ func (s *Service) IssueSession(ctx context.Context, userID string) (Session, *co
 	if appErr != nil {
 		return Session{}, appErr
 	}
-	session, appErr := s.createSessionForUser(ctx, userID, settings.SingleSession, true)
+	session, appErr := s.createSessionForUser(ctx, userID, settings.SingleSession, true, nil)
 	if appErr != nil {
 		return Session{}, appErr
 	}
@@ -694,7 +784,7 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 	nowExpr := s.nowExpr()
 	query := fmt.Sprintf(`SELECT s.id, s.user_id, s.generation, s.created_at, s.expires_at, s.last_seen_at,
 			s.revoked_at, COALESCE(s.revoked_reason, ''),
-			u.email, u.display_name, u.password_hash, u.session_generation, u.is_active,
+			u.email, u.display_name, u.password_hash, u.session_generation, u.is_active, u.avatar_key,
 			u.last_login_at, u.password_changed_at, u.created_at, u.updated_at, u.deleted_at,
 			%s AS now_ms
 		FROM user_sessions s JOIN users u ON u.id = s.user_id
@@ -710,12 +800,13 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 		uLastLogin, uPasswordChanged  core.Millis
 		uCreated, uUpdated, uDeleted  core.Millis
 		userActive                    int64
+		uAvatar                       sql.NullString
 		nowMS                         int64
 	)
 	err := s.db.QueryRow(ctx, query, HashToken(token)).Scan(
 		&sessionID, &userID, &sessionGen, &sCreated, &sExpires, &sLastSeen,
 		&sRevoked, &sRevokedReason,
-		&uEmail, &uDisplay, &uPassword, &userGen, &userActive,
+		&uEmail, &uDisplay, &uPassword, &userGen, &userActive, &uAvatar,
 		&uLastLogin, &uPasswordChanged, &uCreated, &uUpdated, &uDeleted,
 		&nowMS,
 	)
@@ -756,16 +847,20 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (SessionInf
 		}
 	}
 
-	user := User{
+	user := userRecord{
 		ID:                userID,
 		Email:             uEmail,
 		DisplayName:       uDisplay,
+		PasswordHash:      uPassword,
+		SessionGeneration: userGen,
 		IsActive:          userActive == 1,
+		AvatarKey:         nullStringValue(uAvatar),
 		LastLoginAt:       uLastLogin,
 		PasswordChangedAt: uPasswordChanged,
 		CreatedAt:         uCreated,
 		UpdatedAt:         uUpdated,
-	}
+		DeletedAt:         uDeleted,
+	}.public()
 	return SessionInfo{
 		SessionID: sessionID, UserID: userID, Generation: sessionGen,
 		CreatedAt: sCreated, ExpiresAt: sExpires, LastSeenAt: sLastSeen,
@@ -995,7 +1090,7 @@ func (s *Service) RotateSession(ctx context.Context, oldSessionID string, reason
 	if affected, err := res.RowsAffected(); err != nil || affected != 1 {
 		return Session{}, invalidCredentialsError()
 	}
-	session, appErr := s.issueSessionInTx(ctx, tx, userID, settings.SingleSession, false, nowMS)
+	session, appErr := s.issueSessionInTx(ctx, tx, userID, settings.SingleSession, false, nowMS, nil)
 	if appErr != nil {
 		return Session{}, appErr
 	}
@@ -1107,6 +1202,7 @@ type userRecord struct {
 	PasswordHash      string
 	SessionGeneration int64
 	IsActive          bool
+	AvatarKey         string
 	LastLoginAt       core.Millis
 	PasswordChangedAt core.Millis
 	CreatedAt         core.Millis
@@ -1114,35 +1210,24 @@ type userRecord struct {
 	DeletedAt         core.Millis
 }
 
-func (u userRecord) public() User {
-	return User{
-		ID:                u.ID,
-		Email:             u.Email,
-		DisplayName:       u.DisplayName,
-		IsActive:          u.IsActive,
-		LastLoginAt:       u.LastLoginAt,
-		PasswordChangedAt: u.PasswordChangedAt,
-		CreatedAt:         u.CreatedAt,
-		UpdatedAt:         u.UpdatedAt,
-	}
-}
-
 const userSelectColumns = `id, email, display_name, password_hash, session_generation, is_active,
-	last_login_at, password_changed_at, created_at, updated_at, deleted_at`
+	avatar_key, last_login_at, password_changed_at, created_at, updated_at, deleted_at`
 
 func scanUserRecord(row interface{ Scan(...any) error }) (userRecord, error) {
 	var (
 		rec    userRecord
 		active int64
+		avatar sql.NullString
 	)
 	err := row.Scan(
 		&rec.ID, &rec.Email, &rec.DisplayName, &rec.PasswordHash, &rec.SessionGeneration, &active,
-		&rec.LastLoginAt, &rec.PasswordChangedAt, &rec.CreatedAt, &rec.UpdatedAt, &rec.DeletedAt,
+		&avatar, &rec.LastLoginAt, &rec.PasswordChangedAt, &rec.CreatedAt, &rec.UpdatedAt, &rec.DeletedAt,
 	)
 	if err != nil {
 		return userRecord{}, err
 	}
 	rec.IsActive = active == 1
+	rec.AvatarKey = nullStringValue(avatar)
 	return rec, nil
 }
 

@@ -2,6 +2,7 @@ package identity
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/imleafz/containix/internal/core"
@@ -126,10 +127,17 @@ func isEmailLocalByte(c byte) bool {
 }
 
 func validateDisplayName(raw string) (string, []core.FieldError) {
-	name := strings.TrimSpace(raw)
-	if !utf8.ValidString(name) {
+	if !utf8.ValidString(raw) {
 		return "", []core.FieldError{{Field: "display_name", Code: core.FieldInvalidFormat, Message: "display_name must be valid UTF-8"}}
 	}
+	// 统一拒绝 NUL/C0/C1 等控制字符（SQLite 与 PostgreSQL 行为差异：PostgreSQL
+	// text 拒绝 NUL 并报错；在落库前共享校验中即 fail-closed，不依赖数据库方言）。
+	for _, rn := range raw {
+		if rn == 0 || unicode.IsControl(rn) {
+			return "", []core.FieldError{{Field: "display_name", Code: core.FieldInvalidFormat, Message: "display_name must not contain control characters"}}
+		}
+	}
+	name := strings.TrimSpace(raw)
 	if utf8.RuneCountInString(name) > MaxDisplayNameScalars {
 		return "", []core.FieldError{{Field: "display_name", Code: core.FieldTooLong,
 			Message: "display_name must contain at most 100 characters"}}

@@ -59,20 +59,29 @@ var AccessSurfaceRouteMeta = httpx.RouteMeta{
 	Idempotency: httpx.MetaIdempotencyNone,
 }
 
-// Register 把 API 路由注册到统一路由注册表（含元数据校验，失败返回错误由启动 fail-closed）。
-// 认证/设置路由以 nil 服务注册（handler 在无服务时 fail-closed 返回 503）；生产组合根使用
-// RegisterWithIdentity / RegisterWithServices 注入身份与设置服务。
+// Register 注册公开 OpenAPI 业务路由（不含非 /api/v1 的受控文件 fragment 路由）；
+// 认证/资料/设置路由以 nil 服务注册（handler 在无服务时 fail-closed 返回 503），
+// 生产组合根使用 RegisterWithIdentity / RegisterWithServices 注入服务。
 func Register(reg *httpx.Registry) error {
-	return RegisterWithServices(reg, nil, nil)
+	return registerPublicRoutes(reg, nil, nil)
 }
 
-// RegisterWithIdentity 注册全部 API 路由并注入本地认证服务（AUTH-01）。
+// RegisterWithIdentity 注册全部公开 API 路由并注入本地认证服务（AUTH-01/03），
+// 同时注册非 /api/v1 的受控头像读取 fragment 路由（GET /files/avatars/{name}）。
 func RegisterWithIdentity(reg *httpx.Registry, identitySvc *identity.Service) error {
 	return RegisterWithServices(reg, identitySvc, nil)
 }
 
-// RegisterWithServices 注册全部 API 路由并注入本地认证与系统设置服务。
+// RegisterWithServices 注册全部 API 路由并注入本地认证与系统设置服务，
+// 同时注册非 /api/v1 的受控头像读取 fragment 路由（生产组合根使用）。
 func RegisterWithServices(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
+	if err := registerPublicRoutes(reg, identitySvc, settingsSvc); err != nil {
+		return err
+	}
+	return RegisterFileAvatarRoute(reg, identitySvc)
+}
+
+func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
 	if err := reg.Register(VersionRouteMeta, versionHandler()); err != nil {
 		return err
 	}
@@ -82,10 +91,10 @@ func RegisterWithServices(reg *httpx.Registry, identitySvc *identity.Service, se
 	if err := registerAuthRoutes(reg, identitySvc); err != nil {
 		return err
 	}
-	if err := RegisterWithSettings(reg, settingsSvc); err != nil {
+	if err := registerProfileRoutes(reg, identitySvc); err != nil {
 		return err
 	}
-	return nil
+	return RegisterWithSettings(reg, settingsSvc)
 }
 
 func versionHandler() http.HandlerFunc {

@@ -124,7 +124,12 @@ const ClearSiteDataValue = `"cache", "cookies", "storage"`
 //   - 已认证会话：Cookie 与提交值都必须等于由当前会话明文令牌派生的 HMAC token；
 //   - 预认证公开表单：随机 32 字节 base64url double-submit，Cookie 与提交值常量时间相等。
 //
-// #50 落地完整会话/页面 CSRF 中间件后由组合根组合或替换；非认证路由返回 false。
+// Validate 实现 httpx.CSRFValidator，负责 /api/v1/auth/* 与 /api/v1/profile/*
+// 路由的 CSRF token 校验：
+//   - 已认证会话：Cookie 与提交值都必须等于由当前会话明文令牌派生的 HMAC token；
+//   - 预认证公开表单：随机 32 字节 base64url double-submit，Cookie 与提交值常量时间相等。
+//
+// #50 落地完整会话/页面 CSRF 中间件后由组合根组合或替换；其它路由返回 false（fail-closed）。
 type CSRFValidator struct{}
 
 // Validate 实现 httpx.CSRFValidator。
@@ -133,7 +138,7 @@ func (CSRFValidator) Validate(ctx context.Context, r *http.Request, principal ht
 		return false
 	}
 	meta, ok := httpx.RouteMetaFromContext(ctx)
-	if !ok || !strings.HasPrefix(meta.ID, "api.auth.") {
+	if !ok || (!strings.HasPrefix(meta.ID, "api.auth.") && !strings.HasPrefix(meta.ID, "api.profile.")) {
 		return false
 	}
 	cookie, err := r.Cookie(CSRFCookieName)

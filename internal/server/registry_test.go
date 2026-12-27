@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 18 {
-		t.Fatalf("registered routes = %d, want 18: %+v", len(metas), metas)
+	if len(metas) != 23 {
+		t.Fatalf("registered routes = %d, want 23: %+v", len(metas), metas)
 	}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}
@@ -155,6 +155,33 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		settingsPublic.RateLimit != httpx.MetaRateLimitAPIDefault || settingsPublic.Concurrency != httpx.MetaConcurrencyNone ||
 		len(settingsPublic.Audit) != 1 || settingsPublic.Audit[0] != httpx.AuditTokenNone || !settingsPublic.InOpenAPI() {
 		t.Errorf("settings public meta drifted: %+v", settingsPublic)
+	}
+	profileCases := []struct {
+		id, op, path string
+		method       string
+		surface      httpx.MetaSurface
+		csrf         httpx.MetaCSRF
+		rate         httpx.MetaRateLimit
+		concurrency  httpx.MetaConcurrency
+	}{
+		{api.RouteIDProfileUpdate, api.OperationProfileUpdate, "/api/v1/profile", "PATCH", httpx.MetaSurfaceAPI, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, httpx.MetaConcurrencyETagOptional},
+		{api.RouteIDProfilePassword, api.OperationProfilePassword, "/api/v1/profile/password", "POST", httpx.MetaSurfaceAPI, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, httpx.MetaConcurrencyNone},
+		{api.RouteIDProfileAvatarUpload, api.OperationProfileAvatarUpload, "/api/v1/profile/avatar", "POST", httpx.MetaSurfaceAPI, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, httpx.MetaConcurrencyNone},
+		{api.RouteIDProfileAvatarDelete, api.OperationProfileAvatarDelete, "/api/v1/profile/avatar", "DELETE", httpx.MetaSurfaceAPI, httpx.MetaCSRFRequired, httpx.MetaRateLimitAPIDefault, httpx.MetaConcurrencyETagOptional},
+		{api.RouteIDFileAvatarGet, "", "/files/avatars/{name}", "GET", httpx.MetaSurfaceFragment, httpx.MetaCSRFNone, httpx.MetaRateLimitExempt, httpx.MetaConcurrencyNone},
+	}
+	for _, tc := range profileCases {
+		meta, ok := byID[tc.id]
+		if !ok {
+			t.Fatalf("%s missing", tc.id)
+		}
+		if meta.OperationID != tc.op || meta.Method != tc.method || meta.Path != tc.path ||
+			meta.Surface != tc.surface || meta.Auth != httpx.MetaAuthSession || meta.Module != "" ||
+			meta.Permission != "" || meta.Scope != httpx.MetaScopeSelf || meta.CSRF != tc.csrf ||
+			meta.Elevation != httpx.MetaElevationNone || meta.RateLimit != tc.rate ||
+			meta.Concurrency != tc.concurrency || meta.Idempotency != httpx.MetaIdempotencyNone {
+			t.Errorf("profile route meta drifted: %+v", meta)
+		}
 	}
 	homeMeta, ok := byID["page.home"]
 	if !ok {

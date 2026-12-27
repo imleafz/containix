@@ -14,6 +14,7 @@ import (
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/settings"
+	filestore "github.com/imleafz/containix/internal/storage"
 	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/worker"
 )
@@ -26,6 +27,7 @@ type App struct {
 	cryptoSuite *crypto.Suite
 	identity    *identity.Service
 	settings    *settings.Service
+	avatarStore *filestore.Store
 	runtime     *runtimeState
 	ownsStore   bool
 	closeOnce   sync.Once
@@ -60,16 +62,36 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	if err != nil {
 		return nil, err
 	}
+	var avatarStore *filestore.Store
+	if cfg.Role.ServesUsers() {
+		opened, openErr := filestore.New(cfg.StorageDir)
+		if openErr != nil {
+			return nil, openErr
+		}
+		avatarStore = opened
+	}
+	closeAvatar := func() {
+		if avatarStore != nil {
+			_ = avatarStore.Close()
+		}
+	}
 	// #66 合入 internal/audit 后在此注入 settings.WithAuditRecorder(...)（同事务
 	// settings.update 强制审计），并保持 WithSettingsService/默认 ModuleGate 接线。
 	settingsSvc, err := settings.NewService(st)
 	if err != nil {
+		closeAvatar()
 		return nil, err
 	}
 	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
-	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）。
-	identitySvc, err := identity.New(st, cryptoSuite, identity.WithSecuritySettingsProvider(settingsSvc))
+	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）；头像存储未注入时
+	// 头像端点 503 fail-closed。
+	identityOpts := []identity.Option{identity.WithSecuritySettingsProvider(settingsSvc)}
+	if avatarStore != nil {
+		identityOpts = append(identityOpts, identity.WithAvatarStore(avatarStore))
+	}
+	identitySvc, err := identity.New(st, cryptoSuite, identityOpts...)
 	if err != nil {
+		closeAvatar()
 		return nil, err
 	}
 	srvOpts := append([]server.Option{
@@ -79,15 +101,17 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
 	if err != nil {
+		closeAvatar()
 		return nil, err
 	}
 	rt, err := newRuntimeState(cfg, log, st, srv.Metrics())
 	if err != nil {
+		closeAvatar()
 		return nil, err
 	}
 	return &App{
 		cfg: cfg, log: log, srv: srv, cryptoSuite: cryptoSuite,
-		identity: identitySvc, settings: settingsSvc,
+		identity: identitySvc, settings: settingsSvc, avatarStore: avatarStore,
 		runtime: rt, ownsStore: true,
 	}, nil
 }
@@ -258,6 +282,11 @@ func (a *App) closeResources() {
 		if a.ownsStore && a.runtime != nil && a.runtime.store != nil {
 			if err := a.runtime.store.Close(); err != nil {
 				a.log.Warn("release store failed", "event", "store.close_error", "error", err)
+			}
+		}
+		if a.avatarStore != nil {
+			if err := a.avatarStore.Close(); err != nil {
+				a.log.Warn("release avatar storage failed", "event", "storage.close_error", "error", err)
 			}
 		}
 		if err := a.cfg.Close(); err != nil {
