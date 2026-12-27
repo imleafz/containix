@@ -190,7 +190,7 @@ func buildOperation(d OperationDescriptor, meta httpx.RouteMeta) (OperationSpec,
 	if successResp.Description == "" {
 		successResp.Description = http.StatusText(status)
 	}
-	if len(successResp.Content) == 0 {
+	if len(successResp.Content) == 0 && !bodylessResponse(d.Method, status) {
 		successResp.Content = EnvelopeContent("")
 	}
 	responses[fmt.Sprintf("%d", status)] = successResp
@@ -249,6 +249,20 @@ func buildOperation(d OperationDescriptor, meta httpx.RouteMeta) (OperationSpec,
 		XBatch:        string(d.Batch),
 		XMaxBodyBytes: MaxBodyBytesOf(d),
 	}, nil
+}
+
+// bodylessResponse 报告该成功响应按 HTTP 语义无响应体（204/304/101/HEAD），
+// 生成器不得为其补默认 EnvelopeContent。
+func bodylessResponse(method string, status int) bool {
+	if method == http.MethodHead {
+		return true
+	}
+	switch status {
+	case http.StatusNoContent, http.StatusNotModified, http.StatusSwitchingProtocols:
+		return true
+	default:
+		return false
+	}
 }
 
 func pathParamNames(path string) []string {

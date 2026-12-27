@@ -373,8 +373,8 @@ func TestDescriptorCoverageFailClosed(t *testing.T) {
 	}
 	reg := contract.NewRegistry()
 	problems := reg.CheckRouteCoverage(routes)
-	if len(problems) != 2 {
-		t.Fatalf("expected 2 missing descriptors, got %v", problems)
+	if len(problems) != len(routes) {
+		t.Fatalf("expected %d missing descriptors, got %v", len(routes), problems)
 	}
 	reg.MustRegister(contract.OperationDescriptor{
 		Method: "GET", Path: "/api/v1/ghost",

@@ -161,6 +161,16 @@ type authLoginRequest struct {
 	Password string `json:"password"`
 }
 
+// authLoginDataDTO 是 POST /api/v1/auth/login 的成功 data：
+// 普通登录返回 user；MFA 分支返回 challenge_token/challenge_expires_at（不返回 user，
+// 也不创建会话）。条件字段使用 omitempty，与契约 DTO 的可选字段一致。
+type authLoginDataDTO struct {
+	MFARequired        bool           `json:"mfa_required"`
+	User               *identity.User `json:"user,omitempty"`
+	ChallengeToken     string         `json:"challenge_token,omitempty"`
+	ChallengeExpiresAt *core.Millis   `json:"challenge_expires_at,omitempty"`
+}
+
 func authRegisterHandler(svc *identity.Service) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if appErr := rejectUnknownAuthQuery(r); appErr != nil {
@@ -209,12 +219,9 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 		}
 		if result.MFARequired {
 			identity.SetPreAuthCookie(w, result.ChallengeToken)
-			writeAuthSuccess(w, r, http.StatusOK, struct {
-				MFARequired        bool        `json:"mfa_required"`
-				ChallengeToken     string      `json:"challenge_token"`
-				ChallengeExpiresAt core.Millis `json:"challenge_expires_at"`
-			}{
-				MFARequired: true, ChallengeToken: result.ChallengeToken, ChallengeExpiresAt: result.ChallengeExpiresAt,
+			expiresAt := result.ChallengeExpiresAt
+			writeAuthSuccess(w, r, http.StatusOK, authLoginDataDTO{
+				MFARequired: true, ChallengeToken: result.ChallengeToken, ChallengeExpiresAt: &expiresAt,
 			}, "")
 			return
 		}
@@ -223,10 +230,8 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 			return
 		}
 		identity.SetSessionCookies(w, result.Session.Token)
-		writeAuthSuccess(w, r, http.StatusOK, struct {
-			MFARequired bool          `json:"mfa_required"`
-			User        identity.User `json:"user"`
-		}{MFARequired: false, User: result.User}, "")
+		user := result.User
+		writeAuthSuccess(w, r, http.StatusOK, authLoginDataDTO{MFARequired: false, User: &user}, "")
 	})
 }
 

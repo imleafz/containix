@@ -62,6 +62,7 @@ type authTestServer struct {
 	st      *store.Store
 	svc     *identity.Service
 	handler http.Handler
+	reg     *httpx.Registry
 	audit   *auditRecorder
 }
 
@@ -89,7 +90,7 @@ func newAuthTestServer(t *testing.T) *authTestServer {
 		t.Fatalf("api.RegisterWithIdentity: %v", err)
 	}
 	h := httpx.New(httpx.Options{LogSampleRate: 0}).Wrap(reg)
-	return &authTestServer{t: t, st: st, svc: svc, handler: h, audit: audit}
+	return &authTestServer{t: t, st: st, svc: svc, handler: h, reg: reg, audit: audit}
 }
 
 func (s *authTestServer) writeSettings(doc string) {
