@@ -257,7 +257,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 
 	var routes http.Handler = reg
 	if cfg.Role.ServesUsers() {
-		if err := api.Register(reg); err != nil {
+		if err := RegisterAPIRoutes(reg); err != nil {
 			return nil, err
 		}
 		if err := registerUIRoutes(reg, uiDeps, log); err != nil {
@@ -303,6 +303,13 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		metrics:  baseline,
 		registry: reg,
 	}, nil
+}
+
+// RegisterAPIRoutes 注册全部进入公开 OpenAPI 契约的业务路由（api/sse/ws/machine）。
+// newRuntime 与 #62 的 tools/openapigen、tools/openapicheck 共用这一入口，避免维护
+// 第二份路由清单；下游新增 API 路由须同时调用 contract.MustRegister 注册契约描述符。
+func RegisterAPIRoutes(reg *httpx.Registry) error {
+	return api.Register(reg)
 }
 
 type discardWriter struct{}

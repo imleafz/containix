@@ -14,9 +14,12 @@
 | 漏洞检查 | `mise run vulncheck` | 固定版本 govulncheck（nightly） |
 | 人工界面 | OpenChamber Web | 可选/边缘页面；截图放 `.tmp/` |
 | 文档 | `mise run docs-check` | 双语镜像、链接与索引 |
-| 总门禁 | `mise run verify` | 格式、静态检查、测试与文档 |
+| OpenAPI 生成/校验 | `mise run openapi-generate` / `mise run openapi-check` | 从 Go 描述符生成确定性 `docs/openapi/openapi-v1.json`；检查漂移、OpenAPI 3.2 结构、路由/描述符双向一致、元数据扩展、通用错误组件与 handler 依赖边界 |
+| 总门禁 | `mise run verify` | 格式、静态检查、OpenAPI 契约检查、测试与文档 |
 
 验收代码 `U`/`DB`/`IT`/`E2E`/`C` 与测试位置的对应关系见[非功能能力决策表](../specs/non-functional-decisions.md)第 4 节；本地运行 PostgreSQL 用例前先 `mise run db-up`，并设置 `CONTAINIX_TEST_POSTGRES_DSN=postgres://containix:containix@127.0.0.1:55432/containix_test?sslmode=disable`（也可使用临时容器）；未设置时 PostgreSQL 子测试显式跳过，CI 的 `go`/nightly `test` job 会提供服务。`mise run test-store` 仅运行 `internal/schemashape`、`internal/store` 与 `tools/schemacheck`；`mise run db-reset` 重建开发 PostgreSQL 并删除默认 `.tmp/data` 下的 SQLite 开发库（须先停服）。
+
+OpenAPI 契约测试（#62，已落地）：`internal/contract` 提供通用响应外壳/错误码/分页/批量及 409 `VERSION_CONFLICT`/`IDEMPOTENCY_KEY_REUSED`、412 `PRECONDITION_FAILED`、428 `PRECONDITION_REQUIRED` 等并发错误码黄金向量、最小响应校验器（必填字段/类型/枚举/错误码/响应头/按码要求 `Retry-After`/SSE `itemSchema`/`BATCH_PARTIAL_FAILURE` 摘要）、顶层与嵌套 DTO 未知响应字段容忍（仅显式 `DisallowAdditional` 禁止嵌套字段）及 `AccessSurfaceData` 必填可空字段测试、DTO `reflect` 绑定、SCIM 列表/详情/写 `bearerScim` 与冲突覆盖 fail-closed、`SCIMErrorResponses()` 默认覆盖全部通用错误码（含 428/502/507）并经 `CheckDocument` 通过的测试、handler 依赖边界 AST 扫描；`tools/openapicheck` 对 §7.2 全部失败条件（含通用错误组件本体篡改与 SCIM 错误映射）做负向单测并断言重复生成字节一致；`internal/api/contract_test.go` 将 `/api/v1/version`、`/api/v1/access-surface` 的实际响应（200/401/404/405/422）对照生成文档校验。上述黄金向量固化线级错误码/外壳语义，真实 ETag/If-Match 事务判定、幂等指纹与批量执行语义仍由对应领域路由/服务测试覆盖。新增 API/SSE/WS/machine 路由须按[API 契约规格](../specs/api-contract.md)§7.1 在 route owner 包注册 `contract.OperationDescriptor` 并运行 `mise run openapi-generate`，否则 `mise run openapi-check` 失败；详见[门禁](./gates.md)。
 
 `tools/schemacheck` 随 `mise run test` 运行，校验 `schema/sqlite.sql` 与 `schema/pg.sql` 的表/列类型族、可空性、默认值、CHECK、主键、唯一约束、外键与索引形状，并检查外键/唯一约束引用、禁止的明文秘密列与必需表列契约；形状规则见[门禁](./gates.md)与[数据模型](../data-model.md)。解析/归一化/指纹逻辑统一在 `internal/schemashape`（`tools/schemacheck` 为薄 CLI），与 `internal/store` 共享；`schema` 包通过 `//go:embed` 内嵌两份 DDL 并有测试校验与仓库文件一致。`internal/store` 测试覆盖 `Initialize`/`VerifySchema`、结构指纹比对、`schema_meta` 校验与错误归一化，SQLite 临时文件库的 PRAGMA/单连接/单写事务/进程锁与 #38 配置锁交接，PostgreSQL 连接池/超时与 DSN 脱敏错误；PostgreSQL 每个测试在独立随机 schema 内运行并在清理时 `DROP SCHEMA ... CASCADE`，不依赖共享表状态。
 

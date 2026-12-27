@@ -107,7 +107,7 @@ func (r *Registry) register(meta RouteMeta, enabled func(*http.Request) bool, ha
 	}
 	// 同一方法 + 归一化路径形状（{id} 与 {itemId} 视为同一路径模板）冲突拒绝；
 	// 字面段与参数段形状不同，允许共存并优先匹配更具体的字面路径。
-	shapeKey := metaCopy.Method + " " + normalizedPathTemplate(metaCopy.Path)
+	shapeKey := metaCopy.Method + " " + NormalizePathTemplate(metaCopy.Path)
 	if _, exists := r.byMethodShape[shapeKey]; exists {
 		return fmt.Errorf("%w: duplicate or conflicting method+path template %q", ErrDuplicateRouteMeta, shapeKey)
 	}
@@ -128,7 +128,9 @@ func (r *Registry) register(meta RouteMeta, enabled func(*http.Request) bool, ha
 	return nil
 }
 
-func normalizedPathTemplate(path string) string {
+// NormalizePathTemplate 将路径模板中的参数段归一化为 {}，用于冲突检测与
+// OpenAPI 操作（method + 归一化路径模板）双向一致性校验（API 契约 §7.2 条件 3）。
+func NormalizePathTemplate(path string) string {
 	if path == "/" || path == "/debug/pprof/" {
 		return path
 	}

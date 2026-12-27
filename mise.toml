@@ -100,13 +100,21 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./..."
 description = "Validate bilingual docs and links"
 run = "go run ./tools/docscheck"
 
+[tasks.openapi-generate]
+description = "Generate deterministic OpenAPI 3.2.1 contract from Go descriptors"
+run = "go run ./tools/openapigen -write docs/openapi/openapi-v1.json"
+
+[tasks.openapi-check]
+description = "Verify OpenAPI 3.2.1 drift, structure, route coverage and handler boundaries"
+run = "go run ./tools/openapicheck"
+
 [tasks.crypto-check]
 description = "Verify public repository and build configs contain no SM/private crypto implementation"
 run = "go run ./tools/cryptocheck"
 
 [tasks.verify]
 description = "Pre-merge gate"
-run = ["mise run fmt-check", "mise run lint", "mise run crypto-check", "mise run test", "mise run docs-check"]
+run = ["mise run fmt-check", "mise run lint", "mise run crypto-check", "mise run openapi-check", "mise run test", "mise run docs-check"]
 
 [tasks.db-up]
 description = "Start development PostgreSQL"

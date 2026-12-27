@@ -11,7 +11,7 @@
 ### 1.1 版本前缀
 
 - 所有 JSON API、SSE 与机器 API 使用路径前缀 `/api/v1`，不使用请求头版本协商、查询参数版本或 `Accept` 媒体类型版本；版本只由路径段决定。
-- 旧实现与当前骨架均没有根 `/version`；不新增根 `/version`。现有 `GET /api/v1/version` 保留为**匿名只读**接口，按本文外壳返回 `data: {version: string}`（`version` 为构建版本字符串），路由元数据见第 8.4 节；统一外壳与元数据已由 #43 落地，OpenAPI 生成由 #62 承接。
+- 旧实现与当前骨架均没有根 `/version`；不新增根 `/version`。现有 `GET /api/v1/version` 保留为**匿名只读**接口，按本文外壳返回 `data: {version: string}`（`version` 为构建版本字符串），路由元数据见第 8.4 节；统一外壳与元数据已由 #43 落地，OpenAPI 描述符、生成物与门禁由 #62 落地。
 - 无尾斜杠规范：除静态资源前缀与仅限 `surface=probe` 且 `auth=ops_token` 的 `/debug/pprof/` 固定前缀例外外，路由路径不以 `/` 结尾；`/api/v1/foo/` 返回 `404 NOT_FOUND`，不做重定向，避免改变方法语义。
 - OpenAPI `info.version` 表示契约版本（`/api/v1` 为 `1.0.0`），与 `GET /api/v1/version` 的运行构建版本相互独立；`openapi` 字段固定为 `"3.2.1"`。
 
@@ -308,21 +308,22 @@
 
 ### 7.1 事实源与产物
 
-- **事实源是 Go 代码**：`internal/contract`（#62 实现）定义响应外壳、错误模型、分页/批量 schema、路由契约描述符与 DTO 注册；`internal/httpx` 路由注册表（#43）持有 `RouteMeta`；请求/响应 DTO 与其 schema 元数据位于 API 包并由 `internal/contract` 通过类型注册（`reflect` + 显式约束描述，如最小/最大/枚举/格式/必填）。描述符与路由使用同一 Go 类型/常量，不维护第二份手写 YAML/JSON 事实源。
+- **事实源是 Go 代码**：`internal/contract`（#62 已落地）定义响应外壳、错误模型、分页/批量 schema、路由契约描述符与 DTO 注册；`internal/httpx` 路由注册表（#43）持有 `RouteMeta`；请求/响应 DTO 与其 schema 元数据位于 API 包并由 `internal/contract` 通过类型注册（`reflect` + 显式约束描述，如最小/最大/枚举/格式/必填）。描述符与路由使用同一 Go 类型/常量，不维护第二份手写 YAML/JSON 事实源。
+- **后续路由 owner 的契约注册方式**：新增 `api`/`sse`/`ws`/`machine` 路由时，(1) 在 `internal/server.RegisterAPIRoutes` 经 `httpx.Registry.Register` 声明完整 `RouteMeta`；(2) 在 route owner 包 `init()`（或显式初始化函数）中调用 `contract.MustRegisterDTO` 绑定响应 DTO 并调用 `contract.MustRegister(contract.OperationDescriptor{...})` 声明参数、请求体、成功响应 `data` Schema、分页/批量与请求体上限；(3) 运行 `mise run openapi-generate` 更新 `docs/openapi/openapi-v1.json`。`tools/openapicheck` 要求注册表公开面与描述符双向一一对应，因此**未提供描述符的 API 路由或孤立描述符都会使检查失败**（fail-closed），无需集中修改生成器或检查器。DTO 响应 Schema 默认 `additionalProperties: true`（零值即允许未知响应字段，仅显式 `DisallowAdditional` 时禁止）；SCIM `bearerScim` 按路径前缀 `/api/v1/scim/v2/` 统一判定（与分页模式无关），`OperationDescriptor.Security` 覆盖不得与路由认证/SCIM 规则冲突，SCIM 错误体可使用 `contract.SCIMErrorResponses` 辅助生成。当前已登记 `GET /api/v1/version`（`VersionData`）与 `GET /api/v1/access-surface`（`AccessSurfaceData`/`AccessSurfaceMenuItem`）。
 - **生成产物**：`docs/openapi/openapi-v1.json`（提交入库的只读生成物，禁止手改）。生成器必须输出确定性 JSON（字段顺序固定、schema 名称稳定排序、两空格缩进 + 末尾换行、UTF-8、无时间戳），便于 diff 审查。
 - 顶层字段：`openapi: "3.2.1"`、`info: {title: "Containix API", version: "1.0.0"}`、`jsonSchemaDialect: "https://spec.openapis.org/oas/3.2/dialect/2026-02-26"`、`servers: [{url: "/"}]`、`paths` 使用完整路径（含 `/api/v1` 前缀）。Schema 使用 JSON Schema Draft 2020-12（OpenAPI 3.2 Schema Object 基线）：可空用 `type: ["string","null"]`，不使用 OAS 3.0 的 `nullable`；`$ref` 仅使用文档内 `#/components/...`（不依赖外部文件/网络）。
 - 组件：`components.schemas` 至少包含 `SuccessEnvelope`、`ErrorEnvelope`、`FieldError`、`ValidationErrorData`、`OffsetPagination`、`CursorPagination`、`BatchItemResult`、`BatchResult`、SCIM RFC 7644 Error schema 与各资源 DTO；`components.responses` 包含通用错误响应（400/401/403/404/405/409/412/413/415/422/428/429/500/502/503/507）；`components.headers` 包含 `X-Request-Id`、`Retry-After`、`ETag`、`Location`、`Idempotent-Replayed`；`components.securitySchemes` 包含 `cookieSession`（`apiKey` in `cookie`，`__Host-containix_session`）、`bearerApiKey`（`http` bearer）、`bearerMachine`（Agent 节点凭据）、`bearerScim`（SCIM token）；`security` 按路由元数据 `auth` 映射：`public` → `[]`、`session` → `cookieSession`、`api_key` → `bearerApiKey`、`session_or_api_key` → 两者可选、`machine_token` → `bearerMachine`（SCIM 为 `bearerScim`）、`internal_token`/`ops_token`/`none` 不进公开契约（`surface=probe` 路由同理不进入公开 OpenAPI）。
 - SSE 端点 `GET /api/v1/events/stream` 使用 OpenAPI 3.2 顺序媒体类型：`content: {"text/event-stream": {itemSchema: {$ref: "#/components/schemas/StreamEvent"}}}`（`itemSchema` 描述每个解析后的 SSE 事件）；WebSocket 握手端点以 `101` 响应描述并注明帧协议由 [Agent 与隧道协议 v1](./agent-tunnel-protocol-v1.md) 第 8 节定义（子协议 `containix.exec.binary.v1` 与旧文本兼容）；SCIM 使用 `application/scim+json` 与 RFC 7644 schema（成功资源/ListResponse 与 Error 均按 RFC 7644，错误响应引用 SCIM Error schema 而非 `ErrorEnvelope`）。
 - 路由元数据无法表达的约束通过 Operation/Object 级规范扩展记录（`x-` 扩展，OpenAPI 3.2 允许）：`x-containix-route-id`、`x-containix-operation-id`、`x-containix-surface`、`x-containix-module`、`x-containix-permission`、`x-containix-scope`、`x-containix-csrf`、`x-containix-elevation`、`x-containix-audit`（数组）、`x-containix-rate-limit`、`x-containix-concurrency`、`x-containix-idempotency`、`x-containix-pagination`（`none`/`offset`/`cursor`/`scim`；SCIM 列表必须声明 `scim`）、`x-containix-batch`（`none`/`atomic`/`best_effort`）、`x-containix-max-body-bytes`。检查器要求这些扩展与 Go 路由元数据/契约描述符逐字段一致。
 
-### 7.2 生成器、检查器与命令（#62 落地，当前为规范）
+### 7.2 生成器、检查器与命令（#62 已落地）
 
-| 工具/任务 | 计划命令 | 职责 |
+| 工具/任务 | 命令 | 职责 |
 | --- | --- | --- |
-| 生成器 | `go run ./tools/openapigen -write docs/openapi/openapi-v1.json` | 从 `internal/contract` + 路由元数据生成确定性 OpenAPI 3.2.1 JSON |
-| 契约检查器 | `go run ./tools/openapicheck` | 漂移比对 + 静态校验 + 契约/注册表双向一致 + 元数据扩展一致 + 版本/破坏性变更规则检查 |
-| 任务 | `mise run openapi-generate` / `mise run openapi-check` | #62 增加到 `mise.toml`；`mise run openapi-check` 纳入 `mise run verify` 任务数组 |
-| 测试 | `go test ./...`（`tools/openapicheck`、`internal/contract`、`internal/httpx`、`internal/api`） | 检查器单测、路由元数据覆盖与中间件顺序、外壳/错误码/分页/并发黄金测试 |
+| 生成器 | `go run ./tools/openapigen -write docs/openapi/openapi-v1.json` | 从 `internal/contract` + 路由元数据生成确定性 OpenAPI 3.2.1 JSON（两空格缩进、末尾换行、无时间戳） |
+| 契约检查器 | `go run ./tools/openapicheck` | 漂移比对 + 静态校验 + 契约/注册表双向一致 + 元数据扩展一致 + 通用错误组件与 handler 依赖边界检查 |
+| 任务 | `mise run openapi-generate` / `mise run openapi-check` | 已增加到 `mise.toml`；`mise run openapi-check` 纳入 `mise run verify` 任务数组 |
+| 测试 | `go test ./...`（`tools/openapicheck`、`internal/contract`、`internal/httpx`、`internal/api`） | 检查器失败条件单测、路由元数据覆盖与中间件顺序、外壳/错误码/分页/批量黄金测试、handler 依赖边界检查与已注册端点的响应契约校验 |
 
 检查器必须失败（非零退出并输出可定位差异）当且仅当：
 
@@ -336,9 +337,9 @@
 
 ### 7.3 CI 门禁与实现对比
 
-- 本地与 CI 门禁：`mise run verify` 必须包含 `openapi-check`（#62 将其加入 `mise.toml` `verify` 数组）；CI `go` job 在带 Go 工具链的路径（`internal/contract`、`internal/api`、`internal/httpx`、`tools/openapigen*`、`tools/openapicheck*`、`docs/openapi/`）运行 `mise run openapi-check`；路径矩阵由 #62 更新 `ci.yml` 并确保 `ci-ok` 汇总纳入。
+- 本地与 CI 门禁：`mise run verify` 包含 `openapi-check`（#62 已加入 `mise.toml` `verify` 数组）；CI `go` job 运行 `mise run openapi-check`，且 `ci.yml` `changes` 的 `go` 路径矩阵已纳入 `docs/openapi/`，由 `ci-ok` 的 `go` 汇总覆盖（#62 已落地）。
 - 运行时一致性：#43 提供 `httpx.Registry` 作为唯一注册入口（生产代码不得直接调用 `http.ServeMux.Handle*` 注册业务路由）；`RouteMeta.Validate()` 在注册时同步校验，非法/重复/缺字段立即失败（启动 fail-closed），测试遍历注册表断言覆盖与元数据完整。
-- 响应契约测试：#62 编写通用契约断言辅助（将实际响应 JSON 对照生成 schema 的必填字段/类型/枚举/错误码/头校验，使用纯 Go 最小校验器或按 schema 生成的断言，不依赖网络）；#62 对通用外壳、分页、错误码、批量、并发做表驱动单测；#47/#81 集成测试对代表性端点（至少每个错误家族与分页/批量/幂等/并发）校验实际响应与契约一致；除 SCIM RFC 7644 错误体外，任何 `success=false` 响应必须能通过 `ErrorEnvelope` schema，`2xx` 有体响应必须通过对应成功 schema。
+- 响应契约测试：#62 编写通用契约断言辅助（将实际响应 JSON 对照生成 schema 的必填字段/类型/枚举/错误码/头校验，使用纯 Go 最小校验器，不依赖网络）；#62 对通用外壳、分页、错误码、批量及 409/412/428 并发错误码做表驱动黄金单测（真实 ETag/If-Match 事务判定、幂等指纹与批量执行语义仍由对应领域路由/服务测试覆盖）；#47/#81 集成测试对代表性端点（至少每个错误家族与分页/批量/幂等/并发）校验实际响应与契约一致；除 SCIM RFC 7644 错误体外，任何 `success=false` 响应必须能通过 `ErrorEnvelope` schema，`2xx` 有体响应必须通过对应成功 schema。
 - 服务层共用校验：#43/#60 的覆盖测试断言页面/片段/API 路由调用同一 service 接口/授权判定与审计路径；`internal/api`、`internal/web` handler 包不得直接导入 `database/sql`/驱动/`internal/store` 具体实现或复制 SQL/授权规则（测试或 `go list` 依赖检查 + 代码评审）。静态检查失败时门禁失败。
 
 ### 7.4 版本化、兼容与破坏性变更规则
@@ -468,14 +469,14 @@
 | htmx 页面/片段 | 422 使用 `hx-status:422` 交换到错误容器且保持 422 状态、非 JSON；`<hx-partial>` 纯片段不主交换；服务端**非 2xx 响应不得携带 `HX-Trigger`**（htmx 4.0.2 实际在 finally 处理存在的 `HX-Trigger`，仅 3xx 不处理头）；`HX-Redirect`/`HX-Location` 仅 2xx（401 登录跳转例外）且目标同源相对路径；401 htmx 片段跳转登录（携带 `HX-Redirect`）；非 htmx 表单 303 PRG；整页/片段按 `HX-Request-Type: full|partial` 区分（`HX-Request` 仅判断 htmx），`full`/缺失/未知按整页；422/401 及双表示响应带 `Vary: HX-Request, HX-Request-Type`（使用 `HX-Boosted` 等时追加）；CSP/安全头与 `no-store` | #34/#45/#150/#151 |
 | 共用 service 边界 | 页面/片段/API 共用 service/授权/审计路径；handler 包无 SQL/存储驱动/授权复制；校验错误在 API 与片段一致字段集合；`/api/v1/version` 匿名外壳响应 | #43/#60/#62 |
 
-- 实现顺序与依赖：#38 配置/组合根承载中间件装配；#39 提供 UUIDv7/UTC 毫秒/错误类型/字段错误/信封原语；#43 已落地 `internal/httpx` 的 `RouteMeta`/`Registry`/固定网关顺序、探针/首页/版本/访问面注册与 `/api/v1/version` 外壳迁移及 `/api/v1/access-surface`（认证/授权/限流/CSRF/审计真实实现仍由 #49/#54/#57/#58/#66 注入；未注入时认证/授权/模块门控/CSRF fail-closed，限流器缺省不计数）；#62 实现 `internal/contract`、`tools/openapigen`、`tools/openapicheck`、`mise run openapi-generate|openapi-check`、CI/`verify` 接入、分页/校验/幂等/并发/批量公共组件与契约测试；#49/#54/#57/#58/#60 等按本文码表与响应约定实现领域错误。
+- 实现顺序与依赖：#38 配置/组合根承载中间件装配；#39 提供 UUIDv7/UTC 毫秒/错误类型/字段错误/信封原语；#43 已落地 `internal/httpx` 的 `RouteMeta`/`Registry`/固定网关顺序、探针/首页/版本/访问面注册与 `/api/v1/version` 外壳迁移及 `/api/v1/access-surface`（认证/授权/限流/CSRF/审计真实实现仍由 #49/#54/#57/#58/#66 注入；未注入时认证/授权/模块门控/CSRF fail-closed，限流器缺省不计数）；#62 已落地 `internal/contract`、`tools/openapigen`、`tools/openapicheck`、`docs/openapi/openapi-v1.json`、`mise run openapi-generate|openapi-check`、CI/`verify` 接入、通用响应/错误/分页/批量契约组件与黄金/边界测试；#49/#54/#57/#58/#60 等按本文码表与响应约定实现领域错误。
 - 文档同步：本文变更必须同步中英镜像、[ADR 0019](../adr/0019-api-contract-and-route-conventions.md)、[规格索引](./README.md)与受影响矩阵/安全基线/数据模型/架构；`mise run docs-check` 必须通过。
 
 ## 10. 未决、边界与风险
 
 - 本文状态为草案（待评审）；评审通过前不得标记为已采纳或已实现。评审需确认：错误码覆盖与命名、分页/字段选择细节、幂等键指纹规范化/JCS 黄金向量与 `tasks.payload._containix_idempotency` 保留成员、游标签名密钥配置（#36/#38 汇总变量）、ETag 计算与并发事务实现、OpenAPI 扩展字段名及 SCIM 分页/错误体例外。
-- `GET /api/v1/version` 已由 #43 迁移为统一外壳并登记匿名只读元数据；OpenAPI 生成与契约门禁仍由 #62 承接。
-- OpenAPI 3.2.1 为 2026-09-10 发布的较新规范；部分第三方工具可能只支持 3.1/3.0，因此门禁采用纯 Go 自实现检查器，不以外部 linter 作为唯一校验。
+- `GET /api/v1/version` 与 `GET /api/v1/access-surface` 已由 #43 登记元数据、由 #62 登记契约描述符并生成 `docs/openapi/openapi-v1.json`；下游新增 API/SSE/WS/machine 路由必须按 §7.1 同步注册描述符，否则 `openapi-check` 失败。
+- OpenAPI 3.2.1 为 2026-09-10 发布的较新规范；部分第三方工具可能只支持 3.1/3.0，因此门禁采用纯 Go 自实现检查器，不以外部 linter 作为唯一校验；#62 的最小响应校验器覆盖必填字段/类型/枚举/错误码/头，未实现完整 JSON Schema 关键字全集（如 `oneOf`/`not`），复杂 DTO 由检查器与单元测试补充断言。
 - ETag 计算成本与一致性依赖各领域 service 在事务内基于持久化状态求值；若个别资源无法安全计算强 ETag，必须在端点 OpenAPI 与本文评审中显式改为 `concurrency=none` 并记录理由，不得伪称并发保护。
 - 事件/审计名与路由 `audit` token 的映射由 #66 定稿；若 #66 增加/调整元数据 token，必须同步本文与 ADR 0019 并更新测试。
 - htmx 4.0.2 的 `hx-status:422`、`HX-Redirect` 在 401 上的行为、纯 `<hx-partial>` 响应及 `HX-Request-Type` 整页/片段语义需由 #34/#45 在真实浏览器中验证；`HX-Trigger` 在所有响应 finally 处理（仅 3xx 不处理响应头）与 `HX-Request-Type`/`HX-*` 提取逻辑已按 4.0.2 源码核对。若发现版本差异，以升级/锁定 htmx 版本或补充 ADR 解决，不静默偏离本文约定。

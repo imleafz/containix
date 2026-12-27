@@ -47,7 +47,7 @@ jobs:
           actions=false
           e2e=false
 
-          if grep -Eq '^(cmd/|internal/|tools/|e2e/|schema/|deploy/|Dockerfile$|go\.(mod|sum)$|web/|mise\.(toml|lock)$|\.github/workflows/)' <<< "$changed"; then
+          if grep -Eq '^(cmd/|internal/|tools/|e2e/|schema/|deploy/|docs/openapi/|Dockerfile$|go\.(mod|sum)$|web/|mise\.(toml|lock)$|\.github/workflows/)' <<< "$changed"; then
             go=true
           fi
           if grep -Eq '^(web/|mise\.(toml|lock)$|\.github/workflows/)' <<< "$changed"; then
@@ -164,6 +164,8 @@ jobs:
         run: pnpm -C web install --frozen-lockfile && mise run assets
       - name: 格式与静态检查
         run: mise run fmt-check && mise run lint && mise run crypto-check
+      - name: OpenAPI 契约门禁
+        run: mise run openapi-check
       - name: 单元测试
         run: mise run test
       - name: 构建二进制
