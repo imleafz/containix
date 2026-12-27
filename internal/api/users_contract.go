@@ -177,7 +177,7 @@ func registerUserContracts() {
 		Summary: "创建用户",
 		Description: "平台 user:create（会话 + CSRF）。邮箱归一化小写唯一（冲突 409）、口令策略、显示名校验；可选平台角色须存在且为平台作用域" +
 			"并校验角色定义完整性（内置模板精确权限、自定义平台角色拒绝 * /未知表达式/复用内置模板键，损坏角色 422 并写 invalid_role_definition 拒绝审计）、" +
-			"执行防提权（不得授予超出操作者有效权限的角色，platform_admin 需操作者具备 *）；成功 201 + Location 与用户详情，强制审计 user.created。",
+			"执行防提权（不得授予超出操作者有效权限的角色，platform_admin 需操作者具备 *）；成功 201 + Location、强 ETag 与用户详情，强制审计 user.created。",
 		Tags: []string{"users"},
 		RequestBody: &contract.RequestBodySpec{
 			Description: "创建用户请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
@@ -191,6 +191,7 @@ func registerUserContracts() {
 			Description: "Created",
 			Headers: map[string]any{
 				"Location": map[string]any{"$ref": "#/components/headers/Location"},
+				"ETag":     map[string]any{"$ref": "#/components/headers/ETag"},
 			},
 			Content: contract.EnvelopeContent("AdminUserDetail"),
 		},

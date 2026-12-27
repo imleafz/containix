@@ -153,6 +153,14 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		closeAvatar()
 		return nil, err
 	}
+	// #64 核心只读审计查询服务与页面共用同一 internal/audit.Service；密钥环配置了
+	// cursor 主用密钥时使用密钥环（跨副本/重启稳定验签），否则退化为进程内临时密钥。
+	auditCursorSigner, err := newAuditCursorSigner(cfg, cryptoSuite)
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
+	auditQuerySvc := &audit.Service{DB: st, CursorSigner: auditCursorSigner}
 	srvOpts := append([]server.Option{
 		server.WithDB(st),
 		server.WithMetrics(baseline),
@@ -161,6 +169,7 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		server.WithSettingsService(settingsSvc),
 		server.WithAuthorizer(authzSvc),
 		server.WithAuditSink(auditSink),
+		server.WithAuditService(auditQuerySvc),
 		server.WithAuthzAdminService(authzAdminSvc),
 	}, opts...)
 	srv, err := server.New(cfg, log, srvOpts...)
@@ -178,6 +187,19 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		identity: identitySvc, settings: settingsSvc, avatarStore: avatarStore,
 		runtime: rt, ownsStore: true,
 	}, nil
+}
+
+// newAuditCursorSigner 为审计查询游标选择签名密钥：密钥环包含 cursor 用途 primary
+// 密钥时复用该密钥（支持跨副本/重启验签），否则使用进程内临时 32 字节随机密钥。
+func newAuditCursorSigner(cfg config.Config, suite *crypto.Suite) (*audit.CursorSigner, error) {
+	if cfg.KeyringFile != "" && suite != nil {
+		for _, status := range suite.KeyStatus() {
+			if status.Purpose == crypto.PurposeCursor && status.State == crypto.KeyStatePrimary {
+				return audit.NewCursorSigner(suite)
+			}
+		}
+	}
+	return audit.NewCursorSigner(nil)
 }
 
 // Settings 返回组合根构造的系统设置 service（未注入 Store 时为 nil）。

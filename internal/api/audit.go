@@ -45,6 +45,10 @@ func auditListHandler(svc AuditService) http.HandlerFunc {
 			httpx.WriteError(w, r, core.ValidationError(fieldErrs...), httpx.RequestID(r.Context()))
 			return
 		}
+		if svc == nil {
+			httpx.WriteError(w, r, core.New(core.CodeServiceUnavailable), httpx.RequestID(r.Context()))
+			return
+		}
 		data, appErr := svc.List(r.Context(), filter, principal)
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
@@ -58,6 +62,10 @@ func auditGetHandler(svc AuditService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := httpx.PrincipalFromContext(r.Context()); !ok {
 			httpx.WriteError(w, r, core.New(core.CodeUnauthenticated), httpx.RequestID(r.Context()))
+			return
+		}
+		if svc == nil {
+			httpx.WriteError(w, r, core.New(core.CodeServiceUnavailable), httpx.RequestID(r.Context()))
 			return
 		}
 		data, appErr := svc.Get(r.Context(), r.PathValue("id"))
@@ -75,6 +83,10 @@ func auditActionsHandler(svc AuditService) http.HandlerFunc {
 			httpx.WriteError(w, r, core.New(core.CodeUnauthenticated), httpx.RequestID(r.Context()))
 			return
 		}
+		if svc == nil {
+			httpx.WriteError(w, r, core.New(core.CodeServiceUnavailable), httpx.RequestID(r.Context()))
+			return
+		}
 		writeEnvelope(w, r, svc.Actions())
 	}
 }
@@ -83,6 +95,10 @@ func auditResourceTypesHandler(svc AuditService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := httpx.PrincipalFromContext(r.Context()); !ok {
 			httpx.WriteError(w, r, core.New(core.CodeUnauthenticated), httpx.RequestID(r.Context()))
+			return
+		}
+		if svc == nil {
+			httpx.WriteError(w, r, core.New(core.CodeServiceUnavailable), httpx.RequestID(r.Context()))
 			return
 		}
 		writeEnvelope(w, r, svc.ResourceTypes())
@@ -104,6 +120,10 @@ func auditExportHandler(svc AuditService) http.HandlerFunc {
 		fieldErrs = append(fieldErrs, formatErrs...)
 		if len(fieldErrs) > 0 {
 			httpx.WriteError(w, r, core.ValidationError(fieldErrs...), httpx.RequestID(r.Context()))
+			return
+		}
+		if svc == nil {
+			httpx.WriteError(w, r, core.New(core.CodeServiceUnavailable), httpx.RequestID(r.Context()))
 			return
 		}
 		result, appErr := svc.Export(r.Context(), filter, format)
