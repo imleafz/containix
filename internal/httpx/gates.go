@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode"
 
@@ -36,6 +37,10 @@ func (p Principal) Authenticated() bool { return p.Method != "" }
 // ErrUnauthenticated 供 Authenticator 表示凭据缺失/无效/过期/混合等认证失败；
 // 网关将其统一映射为 401 UNAUTHENTICATED，不向客户端泄露原因。
 var ErrUnauthenticated = errors.New("httpx: unauthenticated")
+
+// errMixedCredentials 表示同一请求同时携带会话 Cookie 与其他凭据载体；网关一律
+// 返回 401（包括整页 HTML GET，禁止 303 登录跳转），不调用 Authenticator。
+var errMixedCredentials = errors.New("httpx: mixed credentials")
 
 // Authenticator 解析路由声明的凭据种类（#49/#57/#63 等后续实现）。
 // mode 为实际要求解析的凭据模式；返回的 Principal.Method 必须与 mode 一致。
@@ -80,7 +85,8 @@ type CSRFValidator interface {
 
 // AuditEvent 是路由层拒绝/认证失败的可选审计钩子事件（#66 落库/映射）。
 // Reason 只使用固定分类，不包含秘密或内部错误文案；ClientIP 为可信代理解析后的规范 IP。
-// CredentialKind 仅为凭据类别枚举（api_key/machine_token/session/internal_token），
+// CredentialKind 仅为凭据类别枚举（api_key/machine_token/session/internal_token）；
+// 不受支持的旧 X-API-Key 混合凭据按 mixed_credentials 审计但该字段留空。
 // TokenPrefix 仅允许展示前 12 字符（cnx_ + 8），绝不携带完整令牌或哈希。
 type AuditEvent struct {
 	RequestID      string
@@ -165,6 +171,7 @@ type Elevation struct {
 const (
 	sessionCookieName      = "__Host-containix_session"
 	internalTokenHeader    = "X-Containix-Internal-Token"
+	legacyAPIKeyHeader     = "X-API-Key"
 	elevationReasonHeader  = "X-Containix-Elevation-Reason"
 	elevationSecondsHeader = "X-Containix-Elevation-Seconds"
 	defaultElevationSecs   = 300
@@ -307,6 +314,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	// 3. 认证（混合凭据/缺失/无效一律 401；HTML 整页 GET 可 303 登录）。
 	principal, appErr := g.authenticate(r, meta)
 	if appErr != nil {
+		mixed := errors.Is(appErr, errMixedCredentials)
 		g.clearInvalidSessionCookie(w, r, meta)
 		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
@@ -318,7 +326,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 				}
 			}
 		}
-		g.writeUnauthenticated(w, r, meta)
+		g.writeUnauthenticated(w, r, meta, mixed)
 		return
 	}
 	if principal.Authenticated() {
@@ -351,6 +359,32 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 				g.writeGateError(w, r, csrfErr, "denied")
 				return
 			}
+		}
+	}
+
+	// 4b. SSE/WS 握手语义：仅同源 Cookie 会话（WS 机器端点例外不要求 Origin）；
+	// 在认证与 CSRF/Origin 之后、授权之前校验，失败 401/403 不进入授权/handler。
+	if meta.Surface == MetaSurfaceSSE || meta.Surface == MetaSurfaceWS {
+		var streamErr *core.Error
+		var reason string
+		if meta.Surface == MetaSurfaceSSE {
+			streamErr, reason = validateSSEHandshake(r, meta, principal)
+		} else {
+			streamErr, reason = validateWSHandshake(r, meta, principal)
+		}
+		if streamErr != nil {
+			if meta.HasAuditToken(AuditTokenDenial) {
+				if auditErr := g.audit(r, meta, principal, "denied", reason, Elevation{}, "", ""); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
+			}
+			outcome := "denied"
+			if streamErr.Code == core.CodeUnauthenticated {
+				outcome = "auth_failed"
+			}
+			g.writeGateError(w, r, streamErr, outcome)
+			return
 		}
 	}
 
@@ -441,7 +475,7 @@ func stageTwoRateLimitApplies(meta RouteMeta) bool {
 
 func (g *gateEnv) authenticate(r *http.Request, meta RouteMeta) (Principal, error) {
 	if hasMixedCredentials(r) {
-		return Principal{}, ErrUnauthenticated
+		return Principal{}, errMixedCredentials
 	}
 	switch meta.Auth {
 	case MetaAuthNone:
@@ -561,13 +595,17 @@ func hasMixedCredentials(r *http.Request) bool {
 	if hasAuthorizationHeader(r) {
 		return true
 	}
-	return len(r.Header.Values(internalTokenHeader)) > 0
+	if len(r.Header.Values(internalTokenHeader)) > 0 {
+		return true
+	}
+	// X-API-Key 不是受支持的凭据载体，但与会话 Cookie 同时出现时同样按混合凭据拒绝。
+	return len(r.Header.Values(legacyAPIKeyHeader)) > 0
 }
 
-func (g *gateEnv) writeUnauthenticated(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
+func (g *gateEnv) writeUnauthenticated(w http.ResponseWriter, r *http.Request, meta RouteMeta, mixed bool) {
 	state := StateFromContext(r.Context())
 	if meta.Surface == MetaSurfacePage {
-		if r.Method == http.MethodGet && !isHTMXRequest(r) {
+		if r.Method == http.MethodGet && !isHTMXRequest(r) && !mixed {
 			// 非 htmx 整页 GET 未认证：303 到同源登录页（return_to 严格校验）。
 			if state != nil {
 				state.SetOutcome("auth_failed")
@@ -600,11 +638,21 @@ func bearerAcceptsChallenge(meta RouteMeta) bool {
 }
 
 func (g *gateEnv) checkCSRFOrigin(r *http.Request, principal Principal) (*core.Error, string) {
+	expected := g.origin.ExpectedOrigin(r)
 	if g.origin.Check(r) == OriginMismatch {
 		return core.New(core.CodeCSRFailed), "origin_mismatch"
 	}
+	// Fetch Metadata 显式拒绝 cross-site/same-site（不因配置公开源受信而豁免）。
+	if !FetchMetadataSameOrigin(r) {
+		return core.New(core.CodeCSRFailed), "fetch_metadata_cross_origin"
+	}
 	if g.crossOrigin != nil {
-		if err := g.crossOrigin.Check(r); err != nil {
+		// 标准库 CrossOriginProtection 作为 Fetch Metadata/Origin 附加层。期望源已由
+		// OriginPolicy 严格校验（含 PublicOrigin/可信代理解析）；旧版浏览器或无 Origin
+		// 场景下其 Host 比较可能因默认端口/可信代理 Host 差异误报，因此以已校验的
+		// 期望源构造检查请求，确保附加层只拒绝 cross-site/mismatched Origin 而不误伤
+		// 受信代理后的合法同源请求。
+		if err := g.crossOrigin.Check(crossOriginCheckRequest(r, expected)); err != nil {
 			return core.New(core.CodeCSRFailed), "origin_mismatch"
 		}
 	}
@@ -615,6 +663,27 @@ func (g *gateEnv) checkCSRFOrigin(r *http.Request, principal Principal) (*core.E
 		return core.New(core.CodeCSRFailed), "csrf_invalid"
 	}
 	return nil, ""
+}
+
+// crossOriginCheckRequest 返回用于标准库 CrossOriginProtection 的请求视图：
+// 保留原始 Sec-Fetch-Site/其他头部；当期望源可解析时把 Host/Origin 对齐到
+// 已严格校验的规范化期望源（仅用于附加层，不改变上游请求与该层之外的 Origin 校验）。
+func crossOriginCheckRequest(r *http.Request, expected string) *http.Request {
+	if r == nil || expected == "" {
+		return r
+	}
+	u, err := url.Parse(expected)
+	if err != nil || u.Host == "" {
+		return r
+	}
+	clone := new(http.Request)
+	*clone = *r
+	clone.Header = r.Header.Clone()
+	clone.Host = u.Host
+	if r.Header.Values("Origin") != nil {
+		clone.Header.Set("Origin", expected)
+	}
+	return clone
 }
 
 func (g *gateEnv) checkPreAuthRateLimit(r *http.Request, meta RouteMeta) *core.Error {
@@ -719,9 +788,10 @@ func authFailureAuditReason(r *http.Request, meta RouteMeta) (reason, credKind, 
 	if r == nil {
 		return "", "", "", false
 	}
-	// 混合凭据：按安全基线 §4 区分合法 API Key 与其它格式合法凭据；
-	// 畸形 Bearer/缺失凭据不写逐次审计。
-	if hasSessionCookie(r) && (hasAuthorizationHeader(r) || len(r.Header.Values(internalTokenHeader)) > 0) {
+	// 混合凭据（含会话 Cookie 与 Authorization/内部令牌/X-API-Key 同时出现）：
+	// 按安全基线 §4 区分凭据类别与展示前缀；仅格式合法的 Bearer API Key 记 api_key，
+	// 机器/内部令牌映射到对应类别，畸形/空载体不写逐次审计，绝不误记 invalid_session。
+	if hasMixedCredentials(r) {
 		if token, ok := ParseBearerToken(r); ok {
 			switch {
 			case IsValidAPIKeyToken(token):
@@ -732,6 +802,9 @@ func authFailureAuditReason(r *http.Request, meta RouteMeta) (reason, credKind, 
 		}
 		if _, ok := SingleHeaderNonEmpty(r, internalTokenHeader); ok {
 			return "mixed_credentials", "internal_token", "", true
+		}
+		if _, ok := SingleHeaderNonEmpty(r, legacyAPIKeyHeader); ok {
+			return "mixed_credentials", "", "", true
 		}
 		return "", "", "", false
 	}

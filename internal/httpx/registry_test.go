@@ -1631,6 +1631,8 @@ func TestAuthFailureAuditReasonCredentialClassification(t *testing.T) {
 		{"mixed_api_key", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + apiKey}, "bad-session"), "mixed_credentials", "api_key", apiKey[:12], true},
 		{"mixed_machine", metaAPIKey, req(map[string]string{"Authorization": "Bearer " + machine}, "bad-session"), "mixed_credentials", "machine_token", "", true},
 		{"mixed_internal", metaAPIKey, req(map[string]string{internalTokenHeader: testInternalToken()}, "bad-session"), "mixed_credentials", "internal_token", "", true},
+		{"mixed_legacy_x_api_key", metaAPIKey, req(map[string]string{legacyAPIKeyHeader: "legacy-key"}, "bad-session"), "mixed_credentials", "", "", true},
+		{"mixed_empty_x_api_key", metaAPIKey, req(map[string]string{legacyAPIKeyHeader: "  "}, "bad-session"), "", "", "", false},
 		{"missing", metaAPIKey, req(nil), "", "", "", false},
 		{"malformed_bearer", metaAPIKey, req(map[string]string{"Authorization": "Bearer cnx_short"}), "", "", "", false},
 		{"mixed_malformed", metaAPIKey, req(map[string]string{"Authorization": "Bearer cnx_short"}, "bad-session"), "", "", "", false},

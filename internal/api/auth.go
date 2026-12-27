@@ -21,12 +21,14 @@ import (
 const (
 	RouteIDAuthRegister  = "api.auth.register"
 	RouteIDAuthLogin     = "api.auth.login"
+	RouteIDAuthCSRF      = "api.auth.csrf"
 	RouteIDAuthMe        = "api.auth.me"
 	RouteIDAuthLogout    = "api.auth.logout"
 	RouteIDAuthLogoutAll = "api.auth.logout_all"
 
 	OperationAuthRegister  = "register"
 	OperationAuthLogin     = "login"
+	OperationAuthCSRF      = "getAuthCSRF"
 	OperationAuthMe        = "getMe"
 	OperationAuthLogout    = "logout"
 	OperationAuthLogoutAll = "logoutAll"
@@ -68,6 +70,27 @@ var AuthLoginRouteMeta = httpx.RouteMeta{
 	CSRF:        httpx.MetaCSRFRequired,
 	Elevation:   httpx.MetaElevationNone,
 	Audit:       []string{httpx.AuditTokenAuth},
+	RateLimit:   httpx.MetaRateLimitAuth,
+	Concurrency: httpx.MetaConcurrencyNone,
+	Idempotency: httpx.MetaIdempotencyNone,
+}
+
+// AuthCSRFRouteMeta 是 GET /api/v1/auth/csrf 的路由元数据（公开预认证 CSRF 令牌获取；
+// 返回 32 字节随机 double-submit token 并初始化/刷新 __Host-containix_csrf Cookie；
+// 已认证会话请求返回会话派生 HMAC token，不泄露会话明文令牌）。
+var AuthCSRFRouteMeta = httpx.RouteMeta{
+	ID:          RouteIDAuthCSRF,
+	OperationID: OperationAuthCSRF,
+	Method:      http.MethodGet,
+	Path:        "/api/v1/auth/csrf",
+	Surface:     httpx.MetaSurfaceAPI,
+	Auth:        httpx.MetaAuthPublic,
+	Module:      "",
+	Permission:  "",
+	Scope:       httpx.MetaScopeSelf,
+	CSRF:        httpx.MetaCSRFNone,
+	Elevation:   httpx.MetaElevationNone,
+	Audit:       []string{httpx.AuditTokenNone},
 	RateLimit:   httpx.MetaRateLimitAuth,
 	Concurrency: httpx.MetaConcurrencyNone,
 	Idempotency: httpx.MetaIdempotencyNone,
@@ -138,6 +161,7 @@ func registerAuthRoutes(reg *httpx.Registry, svc *identity.Service) error {
 	}{
 		{AuthRegisterRouteMeta, authRegisterHandler(svc)},
 		{AuthLoginRouteMeta, authLoginHandler(svc)},
+		{AuthCSRFRouteMeta, authCSRFHandler(svc)},
 		{AuthMeRouteMeta, authMeHandler(svc)},
 		{AuthLogoutRouteMeta, authLogoutHandler(svc)},
 		{AuthLogoutAllRouteMeta, authLogoutAllHandler(svc)},
@@ -159,6 +183,12 @@ type authRegisterRequest struct {
 type authLoginRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
+}
+
+// authCSRFDataDTO 是 GET /api/v1/auth/csrf 的成功 data：返回当前可提交的 CSRF token
+// （预认证为随机 double-submit 值；已认证会话为会话派生 HMAC 值），同时写入对应 Cookie。
+type authCSRFDataDTO struct {
+	CSRFToken string `json:"csrf_token"`
 }
 
 // authLoginDataDTO 是 POST /api/v1/auth/login 的成功 data：
@@ -218,7 +248,17 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 			return
 		}
 		if result.MFARequired {
+			// 认证状态变化（签发预认证挑战）：清除已有会话 Cookie，避免后续公开表单
+			// （如 verify-mfa）被旧会话按会话派生 HMAC 校验；轮换预认证 CSRF Cookie，
+			// 随机源失败 pop 500 且不写任何认证 Cookie。
+			csrfToken, csrfErr := svc.PreAuthCSRFToken()
+			if csrfErr != nil {
+				writeAuthError(w, r, core.New(core.CodeInternalError), "error")
+				return
+			}
+			identity.ClearCookie(w, identity.SessionCookieName, true)
 			identity.SetPreAuthCookie(w, result.ChallengeToken)
+			identity.SetCSRFCookie(w, csrfToken)
 			expiresAt := result.ChallengeExpiresAt
 			writeAuthSuccess(w, r, http.StatusOK, authLoginDataDTO{
 				MFARequired: true, ChallengeToken: result.ChallengeToken, ChallengeExpiresAt: &expiresAt,
@@ -229,9 +269,35 @@ func authLoginHandler(svc *identity.Service) http.Handler {
 			writeAuthError(w, r, core.New(core.CodeInternalError), "error")
 			return
 		}
+		identity.ClearPreAuthCookieIfPresent(w, r)
 		identity.SetSessionCookies(w, result.Session.Token)
 		user := result.User
 		writeAuthSuccess(w, r, http.StatusOK, authLoginDataDTO{MFARequired: false, User: &user}, "")
+	})
+}
+
+// authCSRFHandler 提供公开的预认证 CSRF 预令牌获取入口，确保公开登录/注册表单与
+// htmx 请求可先取得 double-submit token（同源读取 Cookie 值或响应字段）；随机源
+// 统一经 identity.Service 的 CryptoSuite，失败返回 500 且不写 Cookie。
+func authCSRFHandler(svc *identity.Service) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if appErr := rejectUnknownAuthQuery(r); appErr != nil {
+			writeAuthError(w, r, appErr, "")
+			return
+		}
+		if svc == nil {
+			writeAuthError(w, r, core.New(core.CodeServiceUnavailable), "")
+			return
+		}
+		token := svc.ResolveCSRFToken(r)
+		if token == "" {
+			writeAuthError(w, r, core.New(core.CodeInternalError), "error")
+			return
+		}
+		// 始终显式写 Cookie：即使请求携带失效会话被网关清理，也确保响应中的 token
+		// 与浏览器最终 Cookie 一致（覆盖同响应中的删除指令）。
+		identity.SetCSRFCookie(w, token)
+		writeAuthSuccess(w, r, http.StatusOK, authCSRFDataDTO{CSRFToken: token}, "")
 	})
 }
 

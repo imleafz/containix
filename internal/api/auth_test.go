@@ -1,12 +1,15 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imleafz/containix/internal/api"
 	"github.com/imleafz/containix/internal/core"
@@ -34,6 +37,7 @@ func TestAuthRouteMetadata(t *testing.T) {
 	}{
 		{api.RouteIDAuthRegister, api.OperationAuthRegister, http.MethodPost, "/api/v1/auth/register", httpx.MetaAuthPublic, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
 		{api.RouteIDAuthLogin, api.OperationAuthLogin, http.MethodPost, "/api/v1/auth/login", httpx.MetaAuthPublic, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
+		{api.RouteIDAuthCSRF, api.OperationAuthCSRF, http.MethodGet, "/api/v1/auth/csrf", httpx.MetaAuthPublic, httpx.MetaCSRFNone, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenNone}},
 		{api.RouteIDAuthMe, api.OperationAuthMe, http.MethodGet, "/api/v1/auth/me", httpx.MetaAuthSession, httpx.MetaCSRFNone, httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenAuth}},
 		{api.RouteIDAuthLogout, api.OperationAuthLogout, http.MethodPost, "/api/v1/auth/logout", httpx.MetaAuthPublic, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
 		{api.RouteIDAuthLogoutAll, api.OperationAuthLogoutAll, http.MethodPost, "/api/v1/auth/logout-all", httpx.MetaAuthPublic, httpx.MetaCSRFRequired, httpx.MetaRateLimitAuth, []string{httpx.AuditTokenAuth}},
@@ -66,7 +70,7 @@ type authTestServer struct {
 	audit   *auditRecorder
 }
 
-func newAuthTestServer(t *testing.T) *authTestServer {
+func newAuthTestServer(t *testing.T, opts ...identity.Option) *authTestServer {
 	t.Helper()
 	db := testdb.SQLite(t)
 	st := db.Open(t)
@@ -74,7 +78,7 @@ func newAuthTestServer(t *testing.T) *authTestServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := identity.New(st, suite)
+	svc, err := identity.New(st, suite, opts...)
 	if err != nil {
 		t.Fatalf("identity.New: %v", err)
 	}
@@ -148,6 +152,14 @@ func cookiesFrom(rec *httptest.ResponseRecorder) map[string]*http.Cookie {
 		out[c.Name] = c
 	}
 	return out
+}
+
+func assertClearedSessionCookie(t *testing.T, c *http.Cookie) {
+	t.Helper()
+	if c == nil || c.Value != "" || c.MaxAge >= 0 || c.Expires.IsZero() || !c.Expires.Before(time.Now()) ||
+		!c.Secure || c.Path != "/" || c.Domain != "" || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("session cookie not cleared with persistent-fallback semantics: %+v", c)
+	}
 }
 
 func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
@@ -398,6 +410,26 @@ func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("session revoked by CSRF failure: %d", rec.Code)
 	}
+	// 有效会话登出跨源/错误 Referer 同样 403 且不吊销会话。
+	for _, opts := range []authRequestOptions{
+		{cookies: sessionCookies, csrfHeader: csrfCookie.Value, origin: "https://evil.example"},
+		{cookies: sessionCookies, csrfHeader: csrfCookie.Value, header: map[string]string{"Referer": "https://evil.example/page"}},
+		{cookies: sessionCookies, csrfHeader: csrfCookie.Value, header: map[string]string{"Sec-Fetch-Site": "cross-site"}},
+	} {
+		rec = s.do(http.MethodPost, "/api/v1/auth/logout", opts)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("logout cross-origin/csrf failure = %d body=%s", rec.Code, rec.Body.String())
+		}
+		if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeCSRFailed {
+			t.Fatalf("logout cross-origin envelope = %+v", env)
+		}
+		rec = s.do(http.MethodGet, "/api/v1/auth/me", authRequestOptions{
+			cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: sessionCookie.Value}},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("session revoked by failed cross-origin logout: %d", rec.Code)
+		}
+	}
 	rec = s.do(http.MethodPost, "/api/v1/auth/logout", authRequestOptions{
 		cookies: sessionCookies, csrfHeader: csrfCookie.Value,
 	})
@@ -483,13 +515,315 @@ func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
 		t.Fatalf("mfa login data = %s err=%v", mfaEnv.Data, err)
 	}
 	mfaCookies := cookiesFrom(rec)
-	if mfaCookies[identity.SessionCookieName] != nil {
-		t.Fatalf("mfa login unexpectedly set session cookie: %v", mfaCookies)
-	}
+	assertClearedSessionCookie(t, mfaCookies[identity.SessionCookieName])
 	pre := mfaCookies[identity.PreAuthCookieName]
 	if pre == nil || pre.Value != mfaData.ChallengeToken || !pre.HttpOnly || !pre.Secure ||
 		pre.SameSite != http.SameSiteLaxMode || pre.Path != "/" || pre.MaxAge != 300 {
 		t.Fatalf("preauth cookie attrs = %+v", pre)
+	}
+}
+
+func TestAuthCSRFTokenEndpointAndRotation(t *testing.T) {
+	s := newAuthTestServer(t)
+
+	// 公开预令牌端点：返回 43 字符随机 token 并设置 __Host- CSRF Cookie。
+	rec := s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET auth/csrf = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("auth/csrf headers = %v", rec.Header())
+	}
+	env := decodeAPIEnvelope(t, rec)
+	var data struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatalf("decode csrf data: %v data=%s", err, env.Data)
+	}
+	if !identity.ValidCSRFTokenFormat(data.CSRFToken) || len(data.CSRFToken) != 43 {
+		t.Fatalf("invalid csrf_token %q", data.CSRFToken)
+	}
+	cookies := cookiesFrom(rec)
+	csrfCookie := cookies[identity.CSRFCookieName]
+	if csrfCookie == nil || csrfCookie.Value != data.CSRFToken || !csrfCookie.Secure || csrfCookie.HttpOnly ||
+		csrfCookie.SameSite != http.SameSiteLaxMode || csrfCookie.Path != "/" || csrfCookie.Domain != "" || csrfCookie.MaxAge != 0 {
+		t.Fatalf("csrf cookie = %+v", csrfCookie)
+	}
+	preCookies := []*http.Cookie{{Name: identity.CSRFCookieName, Value: data.CSRFToken}}
+	origin := "http://app.example.com"
+
+	// 使用预令牌完成首次注册与登录。
+	rec = s.do(http.MethodPost, "/api/v1/auth/register", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"csrf@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookies, csrfHeader: data.CSRFToken, origin: origin,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register with pre-token = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = s.do(http.MethodPost, "/api/v1/auth/login", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"csrf@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookies, csrfHeader: data.CSRFToken, origin: origin,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login with pre-token = %d body=%s", rec.Code, rec.Body.String())
+	}
+	loginCookies := cookiesFrom(rec)
+	session := loginCookies[identity.SessionCookieName]
+	sessionCSRF := loginCookies[identity.CSRFCookieName]
+	if session == nil || sessionCSRF == nil {
+		t.Fatalf("login cookies missing: %v", loginCookies)
+	}
+	if sessionCSRF.Value == data.CSRFToken {
+		t.Fatal("login did not rotate CSRF token from pre-auth token")
+	}
+	wantDerived := identity.SessionCSRFToken(session.Value)
+	if sessionCSRF.Value != wantDerived {
+		t.Fatalf("login csrf cookie = %q, want derived %q", sessionCSRF.Value, wantDerived)
+	}
+
+	// 已认证会话访问 /auth/csrf 返回会话派生 token（不返回会话明文）；缺 Cookie 时补齐 Cookie。
+	rec = s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: session.Value}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated auth/csrf = %d body=%s", rec.Code, rec.Body.String())
+	}
+	env = decodeAPIEnvelope(t, rec)
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.CSRFToken != wantDerived {
+		t.Fatalf("authenticated csrf_token = %q, want %q", data.CSRFToken, wantDerived)
+	}
+	if strings.Contains(rec.Body.String(), session.Value) {
+		t.Fatal("auth/csrf leaked session token")
+	}
+	if c := cookiesFrom(rec)[identity.CSRFCookieName]; c == nil || c.Value != wantDerived {
+		t.Fatalf("auth/csrf did not set derived csrf cookie: %v", cookiesFrom(rec))
+	}
+	// 未知查询参数 422。
+	rec = s.do(http.MethodGet, "/api/v1/auth/csrf?foo=1", authRequestOptions{})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("auth/csrf unknown query = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// MFA 登录分支：签发预认证 Cookie 并轮换预认证 CSRF Cookie，不设置会话 Cookie。
+	rec = s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{})
+	env = decodeAPIEnvelope(t, rec)
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	preCSRF := data.CSRFToken
+	preCookie := []*http.Cookie{{Name: identity.CSRFCookieName, Value: preCSRF}}
+	var userID string
+	if err := s.st.QueryRow(context.Background(), "SELECT id FROM users WHERE email = 'csrf@example.com'").Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.st.Exec(context.Background(), "INSERT INTO user_totp (user_id, secret_encrypted, enabled, confirmed_at, last_used_at, created_at, updated_at) VALUES (?, '{\"v\":1}', 1, 1, NULL, 1, 1)", userID); err != nil {
+		t.Fatal(err)
+	}
+	s.writeSettings(`{"security":{"otp_enabled":true}}`)
+	rec = s.do(http.MethodPost, "/api/v1/auth/login", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"csrf@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookie, csrfHeader: preCSRF, origin: origin,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mfa login = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var mfaData struct {
+		MFARequired bool `json:"mfa_required"`
+	}
+	env = decodeAPIEnvelope(t, rec)
+	if err := json.Unmarshal(env.Data, &mfaData); err != nil || !mfaData.MFARequired {
+		t.Fatalf("mfa login data = %s err=%v", env.Data, err)
+	}
+	mfaCookies := cookiesFrom(rec)
+	assertClearedSessionCookie(t, mfaCookies[identity.SessionCookieName])
+	if mfaCookies[identity.PreAuthCookieName] == nil {
+		t.Fatalf("mfa login missing preauth cookie: %v", mfaCookies)
+	}
+	if c := mfaCookies[identity.CSRFCookieName]; c == nil || c.Value == preCSRF || !identity.ValidCSRFTokenFormat(c.Value) {
+		t.Fatalf("mfa login did not rotate preauth csrf cookie: %+v", c)
+	}
+}
+
+func TestAuthCSRFOriginMatrix(t *testing.T) {
+	s := newAuthTestServer(t)
+	rec := s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET auth/csrf = %d", rec.Code)
+	}
+	env := decodeAPIEnvelope(t, rec)
+	var data struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	csrf := data.CSRFToken
+	preCookies := []*http.Cookie{{Name: identity.CSRFCookieName, Value: csrf}}
+	invalidBody := `{"email":"bad","password":"short"}`
+
+	cases := []struct {
+		name       string
+		headers    map[string]string
+		origin     string
+		csrfHeader string
+		cookies    []*http.Cookie
+		wantStatus int
+	}{
+		{"matching origin passes to handler validation", map[string]string{}, "http://app.example.com", csrf, preCookies, http.StatusUnprocessableEntity},
+		{"matching origin default port normalized", map[string]string{}, "http://app.example.com:80", csrf, preCookies, http.StatusUnprocessableEntity},
+		{"matching referer fallback", map[string]string{"Referer": "http://app.example.com/login"}, "", csrf, preCookies, http.StatusUnprocessableEntity},
+		{"both origin and referer absent accepted with csrf", map[string]string{}, "", csrf, preCookies, http.StatusUnprocessableEntity},
+		{"cross origin rejected", map[string]string{}, "https://evil.example", csrf, preCookies, http.StatusForbidden},
+		{"null origin rejected", map[string]string{}, "null", csrf, preCookies, http.StatusForbidden},
+		{"origin suffix rejected", map[string]string{}, "http://app.example.com.evil.example", csrf, preCookies, http.StatusForbidden},
+		{"origin prefix rejected", map[string]string{}, "http://evil-app.example.com", csrf, preCookies, http.StatusForbidden},
+		{"wrong scheme rejected", map[string]string{}, "https://app.example.com", csrf, preCookies, http.StatusForbidden},
+		{"cross origin takes precedence over good referer", map[string]string{"Referer": "http://app.example.com/login"}, "https://evil.example", csrf, preCookies, http.StatusForbidden},
+		{"bad referer rejected", map[string]string{"Referer": "https://evil.example/login"}, "", csrf, preCookies, http.StatusForbidden},
+		{"both absent invalid csrf rejected", map[string]string{}, "", "wrong", preCookies, http.StatusForbidden},
+		{"fetch metadata same-origin accepted", map[string]string{"Sec-Fetch-Site": "same-origin"}, "", csrf, preCookies, http.StatusUnprocessableEntity},
+		{"fetch metadata none accepted", map[string]string{"Sec-Fetch-Site": "none"}, "", csrf, preCookies, http.StatusUnprocessableEntity},
+		{"fetch metadata cross-site rejected", map[string]string{"Sec-Fetch-Site": "cross-site"}, "http://app.example.com", csrf, preCookies, http.StatusForbidden},
+		{"fetch metadata cross-site rejected with matching origin", map[string]string{"Sec-Fetch-Site": "cross-site"}, "http://app.example.com", csrf, preCookies, http.StatusForbidden},
+		{"fetch metadata same-site rejected", map[string]string{"Sec-Fetch-Site": "same-site"}, "http://app.example.com", csrf, preCookies, http.StatusForbidden},
+		{"good origin but invalid csrf rejected", map[string]string{}, "http://app.example.com", "wrong", preCookies, http.StatusForbidden},
+		{"missing csrf cookie rejected", map[string]string{}, "http://app.example.com", csrf, nil, http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := s.do(http.MethodPost, "/api/v1/auth/register", authRequestOptions{
+				contentType: "application/json", body: invalidBody,
+				cookies: tc.cookies, csrfHeader: tc.csrfHeader, origin: tc.origin, header: tc.headers,
+			})
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusForbidden {
+				if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeCSRFailed {
+					t.Fatalf("envelope = %+v", env)
+				}
+			}
+		})
+	}
+	// 多 Origin 头拒绝。
+	req := httptest.NewRequest(http.MethodPost, "http://app.example.com/api/v1/auth/register", strings.NewReader(invalidBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Add("Origin", "http://app.example.com")
+	req.Header.Add("Origin", "https://evil.example")
+	req.Header.Set(identity.CSRFHeaderName, csrf)
+	req.AddCookie(preCookies[0])
+	multiRec := httptest.NewRecorder()
+	s.handler.ServeHTTP(multiRec, req)
+	if multiRec.Code != http.StatusForbidden {
+		t.Fatalf("multiple Origin headers = %d body=%s", multiRec.Code, multiRec.Body.String())
+	}
+
+	// 表单字段 _csrf 同样被接受（公开表单路径）：通过 CSRF 后因非 JSON Content-Type 返回 415。
+	formReq := httptest.NewRequest(http.MethodPost, "http://app.example.com/api/v1/auth/register",
+		strings.NewReader("_csrf="+csrf+"&email=bad&password=short"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formReq.Header.Set("Origin", "http://app.example.com")
+	formReq.AddCookie(preCookies[0])
+	formRec := httptest.NewRecorder()
+	s.handler.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("form _csrf token = %d body=%s", formRec.Code, formRec.Body.String())
+	}
+	// 表单缺少 token -> 403。
+	badForm := strings.NewReader("email=bad&password=short")
+	formReq = httptest.NewRequest(http.MethodPost, "http://app.example.com/api/v1/auth/register", badForm)
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formReq.Header.Set("Origin", "http://app.example.com")
+	formReq.AddCookie(preCookies[0])
+	formRec = httptest.NewRecorder()
+	s.handler.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusForbidden {
+		t.Fatalf("form missing token = %d body=%s", formRec.Code, formRec.Body.String())
+	}
+}
+
+func TestAuthCSRFTokenRandomSourceFailureFailsClosed(t *testing.T) {
+	s := newAuthTestServer(t, identity.WithRandomBytes(func(int) ([]byte, error) {
+		return nil, errors.New("rng unavailable")
+	}))
+	rec := s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET auth/csrf with failing random = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeInternalError {
+		t.Fatalf("failing random envelope = %+v", env)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("failing random wrote cookies: %v", rec.Result().Cookies())
+	}
+	// 已存在合法 CSRF Cookie 时无需随机源，可直接复用并返回 200。
+	existing := preAuthCSRF()
+	rec = s.do(http.MethodGet, "/api/v1/auth/csrf", authRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.CSRFCookieName, Value: existing}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("existing cookie reuse = %d body=%s", rec.Code, rec.Body.String())
+	}
+	env := decodeAPIEnvelope(t, rec)
+	var data struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil || data.CSRFToken != existing {
+		t.Fatalf("existing cookie reuse data = %s err=%v", env.Data, err)
+	}
+}
+
+func TestAuthMFALoginRandomSourceFailureWritesNoCookies(t *testing.T) {
+	var calls int
+	s := newAuthTestServer(t, identity.WithRandomBytes(func(n int) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return bytes.Repeat([]byte{1}, 32), nil
+		}
+		return nil, errors.New("rng failed")
+	}))
+	csrf := preAuthCSRF()
+	preCookies := []*http.Cookie{{Name: identity.CSRFCookieName, Value: csrf}}
+	origin := "http://app.example.com"
+	rec := s.do(http.MethodPost, "/api/v1/auth/register", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"mfa-rng@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookies, csrfHeader: csrf, origin: origin,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var userID string
+	if err := s.st.QueryRow(context.Background(), "SELECT id FROM users WHERE email = 'mfa-rng@example.com'").Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.st.Exec(context.Background(), "INSERT INTO user_totp (user_id, secret_encrypted, enabled, confirmed_at, last_used_at, created_at, updated_at) VALUES (?, '{\"v\":1}', 1, 1, NULL, 1, 1)", userID); err != nil {
+		t.Fatal(err)
+	}
+	s.writeSettings(`{"security":{"otp_enabled":true}}`)
+	rec = s.do(http.MethodPost, "/api/v1/auth/login", authRequestOptions{
+		contentType: "application/json",
+		body:        `{"email":"mfa-rng@example.com","password":"correct horse battery staple"}`,
+		cookies:     preCookies, csrfHeader: csrf, origin: origin,
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("mfa login with failing random = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if env := decodeAPIEnvelope(t, rec); env.Code != core.CodeInternalError {
+		t.Fatalf("mfa login failing random envelope = %+v", env)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("mfa login failing random wrote cookies: %v", rec.Result().Cookies())
+	}
+	if calls != 2 {
+		t.Fatalf("random source calls = %d, want 2 (challenge token + preauth csrf)", calls)
 	}
 }
 

@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 28 {
-		t.Fatalf("registered routes = %d, want 28: %+v", len(metas), metas)
+	if len(metas) != 29 {
+		t.Fatalf("registered routes = %d, want 29: %+v", len(metas), metas)
 	}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}
@@ -182,6 +182,19 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 			meta.Concurrency != tc.concurrency || meta.Idempotency != httpx.MetaIdempotencyNone {
 			t.Errorf("profile route meta drifted: %+v", meta)
 		}
+	}
+	authCSRFMeta, ok := byID[api.RouteIDAuthCSRF]
+	if !ok {
+		t.Fatal("api.auth.csrf missing")
+	}
+	if authCSRFMeta.OperationID != api.OperationAuthCSRF || authCSRFMeta.Method != "GET" || authCSRFMeta.Path != "/api/v1/auth/csrf" ||
+		authCSRFMeta.Surface != httpx.MetaSurfaceAPI || authCSRFMeta.Auth != httpx.MetaAuthPublic ||
+		authCSRFMeta.Module != "" || authCSRFMeta.Permission != "" || authCSRFMeta.Scope != httpx.MetaScopeSelf ||
+		authCSRFMeta.CSRF != httpx.MetaCSRFNone || authCSRFMeta.Elevation != httpx.MetaElevationNone ||
+		authCSRFMeta.RateLimit != httpx.MetaRateLimitAuth || len(authCSRFMeta.Audit) != 1 || authCSRFMeta.Audit[0] != httpx.AuditTokenNone ||
+		authCSRFMeta.Concurrency != httpx.MetaConcurrencyNone || authCSRFMeta.Idempotency != httpx.MetaIdempotencyNone ||
+		!authCSRFMeta.InOpenAPI() {
+		t.Errorf("auth csrf meta drifted: %+v", authCSRFMeta)
 	}
 	homeMeta, ok := byID["page.home"]
 	if !ok {
@@ -445,6 +458,7 @@ func TestProbeMixedCredentialsAlwaysRejected(t *testing.T) {
 		{"cookie+wrong bearer token", map[string]string{"Authorization": "Bearer wrong-token"}},
 		{"cookie+lowercase bearer", map[string]string{"Authorization": "bearer " + token32}},
 		{"cookie+internal token", map[string]string{"X-Containix-Internal-Token": token32}},
+		{"cookie+x-api-key", map[string]string{"X-API-Key": "legacy-key"}},
 	}
 	for _, path := range []string{"/health", "/metrics", "/debug/pprof/"} {
 		for _, tc := range authHeaders {

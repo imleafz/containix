@@ -33,7 +33,6 @@ import (
 	"github.com/imleafz/containix/internal/opsbaseline"
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/ui"
-	"github.com/imleafz/containix/internal/ui/csrf"
 	"github.com/imleafz/containix/internal/ui/layout"
 	"github.com/imleafz/containix/internal/version"
 )
@@ -230,10 +229,10 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		gateServices.Authenticator = so.identity
 	}
 	gateServices.Authenticator = serverAuthenticator{cfg: cfg, next: gateServices.Authenticator}
-	// 认证域 CSRF（会话派生 HMAC / 预认证 double-submit）与 #45 过渡期页面表单校验组合；
-	// #50 落地完整会话/页面 CSRF 中间件后可替换/简化。
+	// 完整 CSRF 校验器（#50）：会话派生 HMAC 与预认证 double-submit 统一覆盖
+	// /api/v1 认证路由、受保护 API 与页面/htmx 表单请求（替换 #45 过渡校验器）。
 	if gateServices.CSRFValidator == nil {
-		gateServices.CSRFValidator = compositeCSRFValidator{identity.CSRFValidator{}, csrf.Validator{}}
+		gateServices.CSRFValidator = identity.CSRFValidator{}
 	}
 	assets := ui.Assets{}
 	if so.assets != nil {
@@ -248,9 +247,23 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		}
 		assets = loaded
 	}
+	var csrfResolver *identity.CSRFResolver
+	if so.identity != nil {
+		csrfResolver = so.identity.CSRFResolver()
+	}
+	if csrfResolver == nil {
+		// 未注入 identity.Service 的装配/测试路径使用标准 CryptoSuite 随机源；
+		// 生产组合根（app.NewWithStore）始终注入 identity.Service 并共享其 CryptoSuite。
+		resolver, err := identity.NewDefaultCSRFResolver()
+		if err != nil {
+			return nil, fmt.Errorf("server: csrf resolver: %w", err)
+		}
+		csrfResolver = resolver
+	}
 	uiDeps := uiDeps{
-		brand:  layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
-		assets: assets,
+		brand:        layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
+		assets:       assets,
+		csrfResolver: csrfResolver,
 	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
@@ -658,18 +671,6 @@ func requireOpsToken(w http.ResponseWriter, r *http.Request, token config.Secret
 func unauthorized(w http.ResponseWriter, r *http.Request) {
 	appErr := core.New(core.CodeUnauthenticated, core.WithBearerChallenge())
 	httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
-}
-
-// compositeCSRFValidator 依次尝试多个校验器；任一返回 true 即通过（fail-closed 默认拒绝）。
-type compositeCSRFValidator []httpx.CSRFValidator
-
-func (c compositeCSRFValidator) Validate(ctx context.Context, r *http.Request, principal httpx.Principal) bool {
-	for _, validator := range c {
-		if validator != nil && validator.Validate(ctx, r, principal) {
-			return true
-		}
-	}
-	return false
 }
 
 // serverAuthenticator 在内置探针/内部令牌认证之上委托下游认证实现（#49/#57/#63）。

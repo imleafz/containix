@@ -10,6 +10,7 @@ import (
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/ui"
 	uicsrf "github.com/imleafz/containix/internal/ui/csrf"
 	"github.com/imleafz/containix/internal/ui/errorpage"
@@ -21,8 +22,9 @@ import (
 
 // uiDeps 收集基础 UI 页面与错误页渲染所需的纯展示依赖（无 DB/业务服务）。
 type uiDeps struct {
-	brand  layout.BrandProps
-	assets ui.Assets
+	brand        layout.BrandProps
+	assets       ui.Assets
+	csrfResolver *identity.CSRFResolver
 }
 
 func (d uiDeps) locale(r *http.Request) string {
@@ -53,7 +55,7 @@ func (d uiDeps) theme(r *http.Request) layout.Theme {
 }
 
 func (d uiDeps) csrf(w http.ResponseWriter, r *http.Request) string {
-	return uicsrf.Ensure(w, r)
+	return uicsrf.Ensure(d.csrfResolver, w, r)
 }
 
 func (d uiDeps) errorRenderer() httpx.HTMLErrorRenderer {
@@ -83,6 +85,7 @@ func (d uiDeps) navSections(locale, currentPath string) []layout.NavSection {
 }
 
 func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title string) layout.ShellProps {
+	currentPath := currentRelativePath(r)
 	return layout.ShellProps{
 		Nonce:       httpx.CSPNonce(r.Context()),
 		Title:       title,
@@ -91,8 +94,8 @@ func (d uiDeps) shellFor(w http.ResponseWriter, r *http.Request, locale, title s
 		Brand:       d.brand,
 		CSRF:        d.csrf(w, r),
 		Assets:      d.assets,
-		CurrentPath: currentRelativePath(r),
-		NavSections: d.navSections(locale, currentRelativePath(r)),
+		CurrentPath: currentPath,
+		NavSections: d.navSections(locale, currentPath),
 		Breadcrumbs: []layout.BreadcrumbItem{
 			{Label: i18n.TFor(locale, "nav.home"), Href: "/"},
 			{Label: i18n.TFor(locale, "system.breadcrumb_current")},
@@ -169,12 +172,18 @@ func uiHomeHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 		locale := d.locale(r)
 		ctx := i18n.WithLocale(r.Context(), locale)
 		ctx = i18n.WithDefaultLocale(ctx, d.brand.DefaultLocale)
+		shell := d.shellFor(w, r.WithContext(ctx), locale, i18n.TFor(locale, "system.title"))
+		if shell.CSRF == "" {
+			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
+			return
+		}
+		query := r.URL.Query()
 		vm := page.BuildSystemViewModel(page.SystemInput{
-			Shell:       d.shellFor(w, r.WithContext(ctx), locale, i18n.TFor(locale, "system.title")),
+			Shell:       shell,
 			Version:     version.Version,
-			FilterQuery: r.URL.Query().Get("q"),
-			Offset:      atoiNonNeg(r.URL.Query().Get("offset")),
-			Limit:       atoiNonNeg(r.URL.Query().Get("limit")),
+			FilterQuery: query.Get("q"),
+			Offset:      atoiNonNeg(query.Get("offset")),
+			Limit:       atoiNonNeg(query.Get("limit")),
 		})
 		comp := page.SystemPage(vm)
 		if htmxresp.IsPartial(r) {
@@ -252,8 +261,13 @@ func uiDemoFormHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 				}
 				return
 			}
+			shell := d.shellFor(w, r.WithContext(ctx), locale, i18n.TFor(locale, "system.title"))
+			if shell.CSRF == "" {
+				httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
+				return
+			}
 			vm := page.BuildSystemViewModel(page.SystemInput{
-				Shell:       d.shellFor(w, r.WithContext(ctx), locale, i18n.TFor(locale, "system.title")),
+				Shell:       shell,
 				Version:     version.Version,
 				DisplayName: name, // 仅回显非秘密字段，templ 自动转义
 				FieldErrors: fields,
@@ -272,6 +286,11 @@ func uiDemoFormHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 		}
 		result := i18n.T(ctx, "system.demo_success", i18n.Vars{"name": name})
 		toastMsg := i18n.T(ctx, "system.demo_toast")
+		csrfToken := d.csrf(w, r)
+		if csrfToken == "" {
+			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
+			return
+		}
 		// HX-Trigger 仅在 2xx 发送，且必须在 WriteHeader 之前设置（真实 net/http 会冻结响应头）。
 		if err := htmxresp.SetTrigger(w, http.StatusOK, map[string]any{
 			"containix-toast": map[string]any{"level": "success", "message": toastMsg},
@@ -282,7 +301,7 @@ func uiDemoFormHandler(d uiDeps, log *slog.Logger) http.HandlerFunc {
 		err := htmxresp.WritePartials(ctx, w, http.StatusOK, nil, []htmxresp.Partial{
 			{Target: "#demo-result", Swap: "outerHTML", Content: page.DemoResultFragment(result)},
 			{Target: "#demo-last-submission", Swap: "outerHTML", Content: page.DemoLastSubmissionFragment(result)},
-			{Target: "#demo-form", Swap: "outerHTML", Content: page.DemoFormFragment(d.csrf(w, r), locale)},
+			{Target: "#demo-form", Swap: "outerHTML", Content: page.DemoFormFragment(csrfToken, locale)},
 		})
 		if err != nil {
 			w.Header().Del("HX-Trigger")

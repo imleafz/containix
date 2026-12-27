@@ -223,6 +223,32 @@ func init() {
 			},
 		},
 	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "AuthCSRFData",
+		GoType:      reflect.TypeOf(authCSRFDataDTO{}),
+		Description: "CSRF 预令牌响应 data：csrf_token 为 43 字符 32 字节无填充 base64url（预认证随机 double-submit 或已认证会话派生 HMAC），同时写入 __Host-containix_csrf Cookie；绝不返回会话明文令牌。",
+		Fields: []contract.DTOField{
+			{
+				Name: "csrf_token", Type: "string",
+				Constraint: contract.Constraint{
+					Required: true, MinLength: intPtr(43), MaxLength: intPtr(43),
+					Pattern: `^[A-Za-z0-9_-]{43}$`,
+				},
+			},
+		},
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/csrf",
+		Summary:     "获取预认证 CSRF 令牌",
+		Description: "公开只读（同源）获取 CSRF token 并初始化/刷新 __Host-containix_csrf Cookie：匿名请求为 32 字节随机 double-submit token；已认证会话（有效会话 Cookie）返回由会话令牌派生的 HMAC token。用于公开登录/注册/MFA/登出及 htmx 表单的 CSRF 预令牌获取。",
+		Tags:        []string{"auth"},
+		Success: contract.ResponseSpec{
+			Content: contract.EnvelopeContent("AuthCSRFData"),
+		},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
 	contract.MustRegister(contract.OperationDescriptor{
 		Method:      http.MethodPost,
 		Path:        "/api/v1/auth/register",
