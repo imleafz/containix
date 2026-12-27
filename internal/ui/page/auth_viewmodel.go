@@ -61,6 +61,7 @@ type ProfileUserView struct {
 type ProfileView struct {
 	CSRF          string
 	User          ProfileUserView
+	APIKeys       APIKeySectionView
 	Alert         *primitive.AlertProps
 	Notice        string
 	TOTPState     string

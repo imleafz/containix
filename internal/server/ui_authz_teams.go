@@ -34,6 +34,10 @@ var (
 		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
 	teamMembersRemoveRouteMeta = authzUIRouteMeta(RouteIDTeamMembersRemove, http.MethodPost, page.TeamsPath+"/{id}/members/{userId}/delete",
 		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
+	teamAPIKeysCreateRouteMeta = authzUIRouteMeta(RouteIDTeamAPIKeysCreate, http.MethodPost, page.TeamsPath+"/{id}/api-keys",
+		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
+	teamAPIKeysRevokeRouteMeta = authzUIRouteMeta(RouteIDTeamAPIKeysRevoke, http.MethodPost, page.TeamsPath+"/{id}/api-keys/{keyId}/revoke",
+		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
 )
 
 func registerTeamsUIRoutes(reg *httpx.Registry, d uiDeps, svc *authzadmin.Service, log *slog.Logger) error {
@@ -49,6 +53,8 @@ func registerTeamsUIRoutes(reg *httpx.Registry, d uiDeps, svc *authzadmin.Servic
 		{teamMembersAddRouteMeta, uiTeamMembersAddHandler(d, svc, log)},
 		{teamMembersUpdateRouteMeta, uiTeamMembersUpdateHandler(d, svc, log)},
 		{teamMembersRemoveRouteMeta, uiTeamMembersRemoveHandler(d, svc, log)},
+		{teamAPIKeysCreateRouteMeta, uiTeamAPIKeysCreateHandler(d, svc, log)},
+		{teamAPIKeysRevokeRouteMeta, uiTeamAPIKeysRevokeHandler(d, svc, log)},
 	}
 	for _, rt := range routes {
 		if err := reg.Register(rt.meta, rt.handler); err != nil {
@@ -184,7 +190,7 @@ func (p *authzPage) buildTeamDetailVM(w http.ResponseWriter, r *http.Request, id
 	for _, role := range roleRows {
 		roleOptions = append(roleOptions, primitive.SelectOption{Value: role.ID, Label: role.Name})
 	}
-	return page.TeamDetailViewModel{
+	vm := page.TeamDetailViewModel{
 		Shell:            teamsShell(p, w, r, i18n.TFor(p.locale, "teams.detail.title"), detail.Name),
 		TeamRoleOptions:  roleOptions,
 		Team:             authzadmin.Team{ID: detail.ID, Name: detail.Name, Description: detail.Description, CreatedAt: detail.CreatedAt, UpdatedAt: detail.UpdatedAt, DeletedAt: detail.DeletedAt},
@@ -194,9 +200,18 @@ func (p *authzPage) buildTeamDetailVM(w http.ResponseWriter, r *http.Request, id
 		CanEdit:          allowed[RouteIDTeamsUpdate],
 		CanDelete:        allowed[RouteIDTeamsDelete],
 		CanManageMembers: allowed[RouteIDTeamMembersAdd],
+		CanManageAPIKeys: allowed[RouteIDTeamAPIKeysCreate],
 		EditName:         detail.Name,
 		EditDesc:         detail.Description,
-	}, nil
+	}
+	if vm.CanManageAPIKeys {
+		section, ok := p.d.webDeps.TeamAPIKeysSection(p.ctx, p.csrf, p.locale, id, p.principal.ActorID, nil, "", nil, "", nil)
+		if !ok {
+			return page.TeamDetailViewModel{}, core.New(core.CodeInternalError)
+		}
+		vm.APIKeys = section
+	}
+	return vm, nil
 }
 
 func uiTeamsDetailHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) http.HandlerFunc {

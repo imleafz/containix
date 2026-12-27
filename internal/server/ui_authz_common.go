@@ -17,6 +17,7 @@ import (
 	"github.com/imleafz/containix/internal/ui/htmxresp"
 	"github.com/imleafz/containix/internal/ui/page"
 	"github.com/imleafz/containix/internal/ui/primitive"
+	"github.com/imleafz/containix/internal/web"
 )
 
 // #61 页面/片段路由元数据 id（页面与片段不进入公开 OpenAPI，但必须完整登记并进入访问面）。
@@ -29,6 +30,8 @@ const (
 	RouteIDTeamMembersAdd    = "page.admin.teams.members.add"
 	RouteIDTeamMembersUpdate = "page.admin.teams.members.update"
 	RouteIDTeamMembersRemove = "page.admin.teams.members.remove"
+	RouteIDTeamAPIKeysCreate = web.RouteIDTeamAPIKeysCreate
+	RouteIDTeamAPIKeysRevoke = web.RouteIDTeamAPIKeysRevoke
 
 	RouteIDRolesList   = "page.admin.roles.list"
 	RouteIDRolesCreate = "page.admin.roles.create"

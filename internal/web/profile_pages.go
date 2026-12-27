@@ -46,6 +46,11 @@ func (d Deps) profileView(w http.ResponseWriter, r *http.Request, locale string,
 		if sec, appErr := d.Identity.SecuritySettings(r.Context()); appErr == nil {
 			vm.ShowTOTP = sec.OTPEnabled
 		}
+		section, ok := d.PersonalAPIKeysSection(r.Context(), shell.CSRF, locale, user.ID, nil, "", nil, "", nil)
+		if !ok {
+			return page.ProfileView{}, false
+		}
+		vm.APIKeys = section
 	}
 	return vm, true
 }

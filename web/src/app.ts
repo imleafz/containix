@@ -47,6 +47,40 @@ export function setupDialogs(root: ParentNode): void {
   });
 }
 
+// 一次性 API Key 明文展示面板：复制按钮与隐藏按钮，无内联脚本/样式，不缓存秘密。
+export function setupTokenCopy(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>("[data-copy-token]").forEach((button) => {
+    if (button.dataset.copyReady === "true") return;
+    button.dataset.copyReady = "true";
+    button.addEventListener("click", async () => {
+      const panel = button.closest<HTMLElement>("[data-token-panel]");
+      const token = panel?.querySelector<HTMLElement>("[data-token-value]")?.textContent || "";
+      const status = panel?.querySelector<HTMLElement>("[data-copy-status]");
+      if (!token) return;
+      try {
+        await navigator.clipboard.writeText(token);
+        button.textContent = button.dataset.copiedLabel || "";
+        if (status) status.textContent = button.dataset.copiedLabel || "";
+      } catch {
+        if (status) status.textContent = button.dataset.copyFailedLabel || "";
+      }
+    });
+  });
+
+  root.querySelectorAll<HTMLElement>("[data-dismiss-token]").forEach((button) => {
+    if (button.dataset.dismissReady === "true") return;
+    button.dataset.dismissReady = "true";
+    button.addEventListener("click", () => {
+      const panel = button.closest<HTMLElement>("[data-token-panel]");
+      if (!panel) return;
+      const section = panel.closest("section");
+      const heading = section?.querySelector<HTMLElement>('h2[tabindex="-1"]');
+      panel.remove();
+      heading?.focus({ preventScroll: true });
+    });
+  });
+}
+
 export function setupPrefForms(root: ParentNode): void {
   root.querySelectorAll<HTMLFormElement>("[data-pref-form]").forEach((form) => {
     if (form.dataset.prefReady === "true") return;
@@ -133,6 +167,7 @@ export function setupToastListener(): void {
 
 function init(root: ParentNode, afterSwap = false): void {
   setupDialogs(root);
+  setupTokenCopy(root);
   setupPrefForms(root);
   applyValidationFocus(root, afterSwap);
 }

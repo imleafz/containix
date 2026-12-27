@@ -20,6 +20,7 @@ import (
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/testutil/testdb"
 	"github.com/imleafz/containix/internal/version"
+	"github.com/imleafz/containix/internal/web"
 )
 
 func serverTestConfig(role config.Role) config.Config {
@@ -43,8 +44,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 166 {
-		t.Fatalf("registered routes = %d, want 166: %+v", len(metas), metas)
+	if len(metas) != 170 {
+		t.Fatalf("registered routes = %d, want 170: %+v", len(metas), metas)
 	}
 	if problems := httpx.ValidateRouteCoverage(metas, server.DocumentedRoutePermissionExceptions()); len(problems) != 0 {
 		t.Fatalf("registered route coverage problems: %v", problems)
@@ -420,6 +421,34 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 			meta.Concurrency != httpx.MetaConcurrencyNone || meta.Idempotency != httpx.MetaIdempotencyNone ||
 			meta.InOpenAPI() || strings.Join(meta.Audit, ",") != strings.Join(tc.audit, ",") {
 			t.Errorf("admin users route %s meta drifted: %+v", tc.id, meta)
+		}
+	}
+
+	// #65 个人与团队 API Key 页面写路由：仅用户会话、不入 OpenAPI、完整 RouteMeta。
+	apiKeyPages := []struct {
+		id         string
+		path       string
+		permission string
+		scope      httpx.MetaScope
+	}{
+		{web.RouteIDProfileAPIKeysCreate, "/profile/api-keys", "", httpx.MetaScopeSelf},
+		{web.RouteIDProfileAPIKeysRevoke, "/profile/api-keys/{id}/revoke", "", httpx.MetaScopeSelf},
+		{server.RouteIDTeamAPIKeysCreate, "/admin/teams/{id}/api-keys", "membership:manage", httpx.MetaScopeTeam},
+		{server.RouteIDTeamAPIKeysRevoke, "/admin/teams/{id}/api-keys/{keyId}/revoke", "membership:manage", httpx.MetaScopeTeam},
+	}
+	for _, want := range apiKeyPages {
+		meta, ok := byID[want.id]
+		if !ok {
+			t.Errorf("missing #65 route %q", want.id)
+			continue
+		}
+		if meta.Method != http.MethodPost || meta.Path != want.path || meta.Permission != want.permission ||
+			meta.Scope != want.scope || meta.Surface != httpx.MetaSurfacePage || meta.Auth != httpx.MetaAuthSession ||
+			meta.Module != "" || meta.CSRF != httpx.MetaCSRFRequired || meta.Elevation != httpx.MetaElevationNone ||
+			meta.RateLimit != httpx.MetaRateLimitAPIDefault || meta.Concurrency != httpx.MetaConcurrencyNone ||
+			meta.Idempotency != httpx.MetaIdempotencyNone ||
+			strings.Join(meta.Audit, ",") != httpx.AuditTokenSuccess+","+httpx.AuditTokenDenial || meta.InOpenAPI() {
+			t.Errorf("#65 route %q meta drifted: %+v", want.id, meta)
 		}
 	}
 

@@ -307,7 +307,7 @@ func TestAuthzUITeamsMembersAndLastOwnerConflict(t *testing.T) {
 	}
 	detailPath := page.TeamsAction(teamID)
 	detail := authzUIDo(f.h, http.MethodGet, detailPath, f.admin, nil, false, nil)
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "Platform Team") || !strings.Contains(detail.Body.String(), "Team API keys") {
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "Platform Team") || !strings.Contains(detail.Body.String(), "Team API Keys") {
 		t.Fatalf("team detail = %d body=%s", detail.Code, detail.Body.String())
 	}
 	// 团队成员治理：添加成员（422 非法 UUIDv7 → 成功）。

@@ -1,0 +1,240 @@
+package page
+
+import (
+	"context"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+// PersonalAPIKeysFragment 是 /profile 页面的个人 API Key 区块（稳定根 id=api-keys）。
+templ PersonalAPIKeysFragment(vm APIKeySectionView) {
+	@APIKeySection(vm)
+}
+
+// TeamAPIKeysFragment 是 /admin/teams/{id} 页面的团队 API Key 区块（稳定根 id=team-apikeys）。
+templ TeamAPIKeysFragment(vm APIKeySectionView) {
+	@APIKeySection(vm)
+}
+
+templ APIKeySection(vm APIKeySectionView) {
+	<section id={ vm.SectionID } class="cx-panel" aria-labelledby={ vm.SectionID + "-title" }>
+		<h2 id={ vm.SectionID + "-title" } tabindex="-1">{ vm.Title }</h2>
+		if vm.SectionHint != "" {
+			<p class="cx-muted">{ vm.SectionHint }</p>
+		}
+		if vm.Notice != "" {
+			<p class="cx-muted" role="status" aria-live="polite">{ vm.Notice }</p>
+		}
+		if vm.Created != nil {
+			@APIKeyCreatedPanel(*vm.Created)
+		}
+		if vm.CanManage {
+			@primitive.Form(primitive.FormProps{
+				ID:        vm.FormID,
+				Action:    vm.Action,
+				CSRF:      vm.CSRF,
+				Status4xx: apiKeyErrorsTarget(vm.FormID),
+				Errors:    vm.Errors,
+			}, apiKeyFormFields(vm))
+		}
+		@APIKeyTable(vm)
+	</section>
+}
+
+// APIKeyCreatedPanel 仅在创建成功的单次响应中渲染明文令牌；刷新或再次进入不会包含此片段。
+templ APIKeyCreatedPanel(vm APIKeyCreatedView) {
+	<div id={ vm.PanelID } class="cx-alert cx-alert-warning" role="status" aria-live="polite" data-token-panel>
+		<div>
+			<p><strong>{ vm.Notice }</strong></p>
+			<p class="cx-muted">{ vm.Name }</p>
+			<p><code data-token-value>{ vm.Token }</code></p>
+			<p class="cx-muted">{ vm.ExpiresText }</p>
+			<div class="cx-form-actions">
+				<button type="button" class="cx-btn cx-btn-secondary" data-copy-token data-copied-label={ vm.CopiedLabel } data-copy-failed-label={ vm.CopyFailedLabel }>{ vm.CopyLabel }</button>
+				<button type="button" class="cx-btn cx-btn-ghost" data-dismiss-token>{ vm.DismissLabel }</button>
+				<span class="cx-sr-only" data-copy-status aria-live="polite"></span>
+			</div>
+		</div>
+	</div>
+}
+
+templ apiKeyFormFields(vm APIKeySectionView) {
+	if vm.Scope == "team" {
+		<input type="hidden" name="team_id" value={ vm.TeamID }/>
+	}
+	@primitive.InputField(primitive.InputProps{
+		ID:        vm.FormID + "-name",
+		Name:      "name",
+		Label:     i18n.T(ctx, "apikeys.field.name"),
+		Value:     vm.Name,
+		Required:  true,
+		MaxLength: 100,
+		Error:     apiKeyInlineError(vm.Errors, "name"),
+	})
+	<fieldset class="cx-field">
+		<legend class="cx-label">{ vm.PermissionLabel }</legend>
+		if vm.PermissionHint != "" {
+			<p id={ vm.FormID + "-permissions-help" } class="cx-help">{ vm.PermissionHint }</p>
+		}
+		<div class="cx-checkbox-grid">
+			for _, opt := range vm.PermissionOptions {
+				<label class="cx-checkbox-field" for={ apiKeyPermID(vm.FormID, opt.Expression) }>
+					<input
+						type="checkbox"
+						id={ apiKeyPermID(vm.FormID, opt.Expression) }
+						name="permissions"
+						value={ opt.Expression }
+						checked?={ opt.Checked }
+						disabled?={ opt.Disabled }
+						aria-describedby={ apiKeyPermDescribedBy(vm.FormID, vm.PermissionHint != "") }
+					/>
+					{ opt.Label }
+				</label>
+			}
+		</div>
+	</fieldset>
+	@primitive.InputField(primitive.InputProps{
+		ID:       vm.FormID + "-expires_at",
+		Name:     "expires_at",
+		Label:    i18n.T(ctx, "apikeys.field.expires_at"),
+		Type:     "datetime-local",
+		Value:    vm.ExpiresLocal,
+		Help:     vm.ExpiresHelp,
+		Error:    apiKeyInlineError(vm.Errors, "expires_at"),
+	})
+	<div class="cx-form-actions">
+		<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "apikeys.create_submit") }</button>
+	</div>
+}
+
+templ APIKeyTable(vm APIKeySectionView) {
+	@primitive.Table(primitive.TableProps{
+		ID:      vm.ListID,
+		Caption: vm.Title,
+		State:   apiKeyTableState(len(vm.Items)),
+		Columns: apiKeyColumns(ctx, vm.CanRevoke()),
+
+		Rows:    apiKeyRows(vm.Items, vm.CSRF),
+		Empty: &primitive.EmptyStateProps{
+			Title:       vm.EmptyTitle,
+			Description: vm.EmptyDesc,
+		},
+	})
+}
+
+templ apiKeyPrefixCell(prefix string) {
+	<code>{ prefix }</code>
+}
+
+templ apiKeyStatusCell(row APIKeyRowView) {
+	@primitive.Badge(primitive.BadgeProps{Label: row.StatusLabel, Tone: apiKeyBadgeTone(row.StatusKey)})
+	if row.StatusKey == "revoked" && row.RevokedText != "" {
+		<p class="cx-muted">{ row.RevokedText }</p>
+	}
+}
+
+templ apiKeyRevokeAction(row APIKeyRowView, csrf string) {
+	if row.CanRevoke {
+		@primitive.Button(primitive.ButtonProps{
+			ID:         row.RevokeDialogID + "-open",
+			Variant:    primitive.VariantDanger,
+			Label:      i18n.T(ctx, "apikeys.revoke_submit"),
+			Class:      "cx-btn-sm",
+			DialogOpen: row.RevokeDialogID,
+		})
+		@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
+			ID:          row.RevokeDialogID,
+			Title:       i18n.T(ctx, "apikeys.revoke_title"),
+			Description: i18n.T(ctx, "apikeys.revoke_desc", i18n.Vars{"name": row.Name}),
+			Action:      row.RevokeAction,
+			CSRF:        csrf,
+			SubmitLabel: i18n.T(ctx, "apikeys.revoke_submit"),
+			CancelLabel: i18n.T(ctx, "common.cancel"),
+			Status4xx:   "swap:outerHTML target:#" + row.RevokeDialogID + "-form-errors",
+		})
+	}
+}
+
+func (vm APIKeySectionView) CanRevoke() bool {
+	for _, row := range vm.Items {
+		if row.CanRevoke {
+			return true
+		}
+	}
+	return false
+}
+
+func apiKeyInlineError(errs *primitive.FormErrorsProps, field string) string {
+	if errs == nil {
+		return ""
+	}
+	return APIKeyFieldError(errs.Fields, field)
+}
+
+func apiKeyErrorsTarget(formID string) string {
+	return "swap:outerHTML target:#" + formID + "-errors"
+}
+
+func apiKeyPermID(formID, expr string) string {
+	return formID + "-perm-" + SanitizeID(expr)
+}
+
+func apiKeyPermDescribedBy(formID string, hasHelp bool) string {
+	if hasHelp {
+		return formID + "-permissions-help"
+	}
+	return ""
+}
+
+func apiKeyTableState(count int) primitive.ViewState {
+	if count == 0 {
+		return primitive.StateEmpty
+	}
+	return primitive.StateReady
+}
+
+func apiKeyColumns(ctx context.Context, canRevoke bool) []primitive.Column {
+	keys := []string{
+		"apikeys.column.name", "apikeys.column.token", "apikeys.column.permissions",
+		"apikeys.column.expires", "apikeys.column.last_used", "apikeys.column.status",
+	}
+	if canRevoke {
+		keys = append(keys, "apikeys.column.actions")
+	}
+	cols := make([]primitive.Column, 0, len(keys))
+	for _, key := range keys {
+		cols = append(cols, primitive.Column{Key: key, Label: i18n.T(ctx, key)})
+	}
+	return cols
+}
+
+func apiKeyRows(items []APIKeyRowView, csrf string) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(items))
+	for _, item := range items {
+		cells := []primitive.TableCell{
+			{Text: item.Name},
+			{Content: apiKeyPrefixCell(item.TokenPrefix)},
+			{Text: item.Permissions, Muted: true},
+			{Datetime: item.ExpiresAt, Text: item.ExpiresText},
+			{Datetime: item.LastUsedAt, Text: item.LastUsedText},
+			{Content: apiKeyStatusCell(item)},
+		}
+		if item.CanRevoke {
+			cells = append(cells, primitive.TableCell{Content: apiKeyRevokeAction(item, csrf)})
+		}
+		rows = append(rows, primitive.TableRow{ID: "apikey-row-" + SanitizeID(item.ID), Cells: cells})
+	}
+	return rows
+}
+
+func apiKeyBadgeTone(status string) primitive.BadgeTone {
+	switch status {
+	case "active":
+		return primitive.ToneSuccess
+	case "revoked":
+		return primitive.ToneDanger
+	default:
+		return primitive.ToneWarning
+	}
+}

@@ -214,10 +214,9 @@ templ TeamDetailPage(vm TeamDetailViewModel) {
 			})
 			@primitive.Button(primitive.ButtonProps{Href: RolesPath + "?team_id=" + vm.Team.ID, Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "teams.roles.link")})
 		</section>
-		<section id={ TeamAPIKeysID } class="cx-panel" aria-labelledby="team-apikeys-title">
-			<h2 id="team-apikeys-title">{ i18n.T(ctx, "teams.detail.apikeys_title") }</h2>
-			<p class="cx-muted">{ i18n.T(ctx, "teams.detail.apikeys_placeholder") }</p>
-		</section>
+		if vm.CanManageAPIKeys {
+			@TeamAPIKeysFragment(vm.APIKeys)
+		}
 	</div>
 }
 

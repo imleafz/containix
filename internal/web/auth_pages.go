@@ -37,6 +37,8 @@ func RegisterRoutes(reg *httpx.Registry, d Deps) error {
 		{TOTPSetupPostRouteMeta, totpSetupPostHandler(d)},
 		{TOTPEnablePostRouteMeta, totpEnablePostHandler(d)},
 		{TOTPDisablePostRouteMeta, totpDisablePostHandler(d)},
+		{ProfileAPIKeysCreateRouteMeta, personalAPIKeysCreateHandler(d)},
+		{ProfileAPIKeysRevokeRouteMeta, personalAPIKeysRevokeHandler(d)},
 	}
 	for _, rt := range routes {
 		if err := reg.Register(rt.meta, rt.handler); err != nil {

@@ -42,6 +42,7 @@ type ConfirmDialogProps struct {
 	CSRF        string
 	SubmitLabel string
 	CancelLabel string
+	Status4xx   string // 非空时为 4xx 错误片段声明定向交换目标（如 409 已吊销/404）
 }
 
 templ ConfirmDialog(p ConfirmDialogProps) {
@@ -54,8 +55,20 @@ templ emptyBody() {
 templ confirmFooter(p ConfirmDialogProps) {
 	if action := SafePath(p.Action); action != "" {
 		<form id={ p.ID + "-form" } method="post" action={ action } class="cx-inline-form"
-			hx-post={ action } hx-target={ "#" + p.ID } hx-swap="outerHTML">
+			hx-post={ action } hx-target={ "#" + p.ID } hx-swap="outerHTML"
+			if p.Status4xx != "" {
+				hx-status:4xx={ p.Status4xx }
+			}>
 			@HiddenCSRF(p.CSRF)
+			if p.Status4xx != "" {
+				<div
+					id={ p.ID + "-form-errors" }
+					class="cx-form-errors"
+					role="alert"
+					aria-live="assertive"
+					aria-atomic="true"
+				></div>
+			}
 			<button type="button" class="cx-btn cx-btn-secondary" data-dialog-close>{ p.CancelLabel }</button>
 			<button type="submit" class="cx-btn cx-btn-danger">{ p.SubmitLabel }</button>
 		</form>

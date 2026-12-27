@@ -1019,6 +1019,34 @@ func (s *Service) ValidateAPIKeyFromRequest(ctx context.Context, r *http.Request
 	return NewAPIKeyAuthenticator(s).Authenticate(ctx, r, httpx.RouteMeta{}, httpx.AuthMethodAPIKey)
 }
 
+// GrantableTeamAPIKeyPermissions 返回签发人在指定团队可授予团队 API Key 的权限集合：
+// 复用 CreateAPIKey 的团队授权与团队通道有效权限上限判定，并仅保留静态目录中
+// 允许团队持有的动作（排除 `*`/平台专属动作与 config:share、secret:share）。
+// 供 Web 页面渲染可勾选上限提示，不替代 service 创建时的逐次权限校验。
+func (s *Service) GrantableTeamAPIKeyPermissions(ctx context.Context, actorUserID, teamID string) ([]string, *core.Error) {
+	if s == nil || s.apiKeyAuthz == nil {
+		return nil, errServiceUnavailable(errors.New("identity: api key authorizer unavailable"))
+	}
+	principal := apiKeySessionPrincipal(actorUserID)
+	if err := s.apiKeyAuthz.AuthorizeTeamAction(ctx, principal, teamID, "membership:manage"); err != nil {
+		return nil, mapAPIKeyAuthzError(err)
+	}
+	issuerPerms, err := s.apiKeyAuthz.EffectiveTeamPermissions(ctx, principal, teamID)
+	if err != nil {
+		return nil, mapAPIKeyAuthzError(err)
+	}
+	out := make([]string, 0, len(issuerPerms))
+	for _, action := range authz.AllActions() {
+		if action.TeamForbidden {
+			continue
+		}
+		if authz.ValidatePermissionGrant(issuerPerms, []string{action.Expression()}) == nil {
+			out = append(out, action.Expression())
+		}
+	}
+	return out, nil
+}
+
 // APIKeyByID 返回单个 API Key 的安全元数据（不返回 token/hash）；不存在返回 404。
 // 供测试/管理工具使用；HTTP 列表不暴露单条目接口。
 func (s *Service) APIKeyByID(ctx context.Context, keyID string) (APIKey, *core.Error) {
