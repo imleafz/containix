@@ -655,7 +655,7 @@ type dbBackedAuditSink struct {
 	err error
 }
 
-func (s *dbBackedAuditSink) Record(ctx context.Context, event identity.AuditEvent) {
+func (s *dbBackedAuditSink) Record(ctx context.Context, event identity.AuditEvent) error {
 	raw, err := json.Marshal(event.Details)
 	if err == nil {
 		id, idErr := core.NewUUIDv7()
@@ -674,6 +674,7 @@ func (s *dbBackedAuditSink) Record(ctx context.Context, event identity.AuditEven
 		}
 		s.mu.Unlock()
 	}
+	return err
 }
 
 func (s *dbBackedAuditSink) Err() error {

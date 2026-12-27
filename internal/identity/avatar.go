@@ -126,7 +126,7 @@ func (s *Service) UpdateAvatar(ctx context.Context, userID string, data []byte) 
 	if oldKey != "" && oldKey != newKey {
 		_ = s.avatar.Delete(oldKey)
 	}
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionProfileAvatarUpload, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "user", ResourceID: userID,
 		Details: map[string]any{
@@ -134,7 +134,9 @@ func (s *Service) UpdateAvatar(ctx context.Context, userID string, data []byte) 
 			"size_bytes": validated.Size,
 			"replaced":   oldKey != "",
 		},
-	})
+	}); err != nil {
+		return User{}, errServiceUnavailable(err)
+	}
 	return updated.public(), nil
 }
 
@@ -199,10 +201,12 @@ func (s *Service) DeleteAvatar(ctx context.Context, userID string, ifMatch *stri
 	committed = true
 
 	_ = s.avatar.Delete(oldKey)
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionProfileAvatarDeleted, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "user", ResourceID: userID,
-	})
+	}); err != nil {
+		return User{}, errServiceUnavailable(err)
+	}
 	return updated.public(), nil
 }
 

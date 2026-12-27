@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	auditpkg "github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/identity"
@@ -24,7 +25,7 @@ type auditRecorder struct {
 	events []identity.AuditEvent
 }
 
-func (a *auditRecorder) Record(_ context.Context, event identity.AuditEvent) {
+func (a *auditRecorder) Record(_ context.Context, event identity.AuditEvent) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	details := make(map[string]any, len(event.Details))
@@ -33,6 +34,7 @@ func (a *auditRecorder) Record(_ context.Context, event identity.AuditEvent) {
 	}
 	event.Details = details
 	a.events = append(a.events, event)
+	return nil
 }
 
 func (a *auditRecorder) snapshot() []identity.AuditEvent {
@@ -232,15 +234,37 @@ func newTestEnv(t *testing.T, st *store.Store, opts ...identity.Option) *testEnv
 	}
 	fh := newFakeHasher()
 	audit := &auditRecorder{}
+	writer, err := auditpkg.NewWriter(st, auditpkg.WriterOptions{ReplicaID: "identity-test"})
+	if err != nil {
+		t.Fatalf("audit.NewWriter: %v", err)
+	}
 	allOpts := append([]identity.Option{
 		identity.WithPasswordHasher(fh),
 		identity.WithAuditSink(audit),
+		identity.WithAuditWriter(writer),
 	}, opts...)
 	svc, err := identity.New(st, suite, allOpts...)
 	if err != nil {
 		t.Fatalf("identity.New: %v", err)
 	}
 	return &testEnv{t: t, ctx: context.Background(), st: st, fh: fh, audit: audit, svc: svc}
+}
+
+func (e *testEnv) serviceWith(opts ...identity.Option) *identity.Service {
+	e.t.Helper()
+	suite, err := crypto.NewDefaultSuite("")
+	if err != nil {
+		e.t.Fatalf("NewDefaultSuite: %v", err)
+	}
+	base := []identity.Option{
+		identity.WithPasswordHasher(e.fh),
+		identity.WithAuditSink(e.audit),
+	}
+	svc, err := identity.New(e.st, suite, append(base, opts...)...)
+	if err != nil {
+		e.t.Fatalf("identity.New: %v", err)
+	}
+	return svc
 }
 
 func (e *testEnv) writeSettings(document string) {

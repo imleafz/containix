@@ -560,13 +560,15 @@ func (s *Service) EnableTOTP(ctx context.Context, userID, sessionID, code string
 		return TOTPSessionResult{}, errInternal(err)
 	}
 	committed = true
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionTOTPEnabled, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "user", ResourceID: userID,
 		Details: map[string]any{
 			"reason": string(RevokeReasonTOTPChanged), "revoked_sessions": revoked, "new_generation": newGeneration,
 		},
-	})
+	}); err != nil {
+		return TOTPSessionResult{}, errServiceUnavailable(err)
+	}
 	return TOTPSessionResult{Session: session, Enabled: true, ConfirmedAt: core.Millis(nowMS)}, nil
 }
 
@@ -682,13 +684,15 @@ func (s *Service) DisableTOTP(ctx context.Context, userID, sessionID, currentPas
 		return TOTPSessionResult{}, errInternal(err)
 	}
 	committed = true
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionTOTPDisabled, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "user", ResourceID: userID,
 		Details: map[string]any{
 			"reason": string(RevokeReasonTOTPChanged), "revoked_sessions": revoked, "new_generation": newGeneration,
 		},
-	})
+	}); err != nil {
+		return TOTPSessionResult{}, errServiceUnavailable(err)
+	}
 	return TOTPSessionResult{Session: session, Enabled: false}, nil
 }
 
@@ -766,14 +770,16 @@ func (s *Service) AdminUnbindTOTP(ctx context.Context, actorID, targetUserID str
 		return errInternal(err)
 	}
 	committed = true
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionTOTPAdminReset, Outcome: "success", ActorType: "user", ActorID: actorID,
 		ResourceType: "user", ResourceID: targetUserID,
 		Details: map[string]any{
 			"reason": string(RevokeReasonTOTPAdminReset), "revoked_sessions": revoked,
 			"new_generation": newGeneration, "was_enabled": row.enabled == 1,
 		},
-	})
+	}); err != nil {
+		return errServiceUnavailable(err)
+	}
 	return nil
 }
 
@@ -837,14 +843,14 @@ func (s *Service) VerifyTOTP(ctx context.Context, userID string, code string) (b
 
 var _ TOTPVerifier = (*Service)(nil)
 
-func (s *Service) recordMFAFailed(ctx context.Context, userID, reason string) {
+func (s *Service) recordMFAFailed(ctx context.Context, userID, reason string) error {
 	actorType, actorID := "anonymous", ""
 	resourceType, resourceID := "", ""
 	if userID != "" {
 		actorType, actorID = "user", userID
 		resourceType, resourceID = "user", userID
 	}
-	s.recordAudit(ctx, AuditEvent{
+	return s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionMFAFailed, Outcome: "failure", ActorType: actorType, ActorID: actorID,
 		ResourceType: resourceType, ResourceID: resourceID,
 		Details: map[string]any{"reason": reason},
@@ -871,7 +877,9 @@ func (s *Service) VerifyMFA(ctx context.Context, in VerifyMFAInput) (VerifyMFARe
 		return VerifyMFAResult{}, core.ValidationError(fields...)
 	}
 	if !httpx.IsValidChallengeToken(in.ChallengeToken) {
-		s.recordMFAFailed(ctx, "", "invalid_challenge")
+		if err := s.recordMFAFailed(ctx, "", "invalid_challenge"); err != nil {
+			return VerifyMFAResult{}, errServiceUnavailable(err)
+		}
 		return VerifyMFAResult{}, core.New(core.CodeUnauthenticated)
 	}
 
@@ -887,7 +895,9 @@ func (s *Service) VerifyMFA(ctx context.Context, in VerifyMFAInput) (VerifyMFARe
 	}()
 	failRollback := func(userID, reason string) (VerifyMFAResult, *core.Error) {
 		_ = tx.Rollback(ctx)
-		s.recordMFAFailed(ctx, userID, reason)
+		if err := s.recordMFAFailed(ctx, userID, reason); err != nil {
+			return VerifyMFAResult{}, errServiceUnavailable(err)
+		}
 		return VerifyMFAResult{}, core.New(core.CodeUnauthenticated)
 	}
 
@@ -964,14 +974,18 @@ func (s *Service) VerifyMFA(ctx context.Context, in VerifyMFAInput) (VerifyMFARe
 		}
 		if affected, _ := res.RowsAffected(); affected != 1 {
 			_ = tx.Rollback(ctx)
-			s.recordMFAFailed(ctx, rec.ID, "challenge_invalid")
+			if err := s.recordMFAFailed(ctx, rec.ID, "challenge_invalid"); err != nil {
+				return VerifyMFAResult{}, errServiceUnavailable(err)
+			}
 			return VerifyMFAResult{}, core.New(core.CodeUnauthenticated)
 		}
 		if commitErr := tx.Commit(ctx); commitErr != nil {
 			return VerifyMFAResult{}, errInternal(commitErr)
 		}
 		committed = true
-		s.recordMFAFailed(ctx, rec.ID, reason)
+		if err := s.recordMFAFailed(ctx, rec.ID, reason); err != nil {
+			return VerifyMFAResult{}, errServiceUnavailable(err)
+		}
 		return VerifyMFAResult{}, core.New(core.CodeUnauthenticated)
 	}
 
@@ -1000,7 +1014,9 @@ func (s *Service) VerifyMFA(ctx context.Context, in VerifyMFAInput) (VerifyMFARe
 	}
 	if affected, _ := res.RowsAffected(); affected != 1 {
 		_ = tx.Rollback(ctx)
-		s.recordMFAFailed(ctx, rec.ID, "challenge_invalid")
+		if err := s.recordMFAFailed(ctx, rec.ID, "challenge_invalid"); err != nil {
+			return VerifyMFAResult{}, errServiceUnavailable(err)
+		}
 		return VerifyMFAResult{}, core.New(core.CodeUnauthenticated)
 	}
 	session, appErr := s.issueSessionInTx(ctx, tx, rec.ID, settings.SingleSession, true, nowMS, nil)
@@ -1018,10 +1034,12 @@ func (s *Service) VerifyMFA(ctx context.Context, in VerifyMFAInput) (VerifyMFARe
 	if refreshed, err := s.findUserByIDWith(ctx, s.db, rec.ID); err == nil {
 		rec = refreshed
 	}
-	s.recordAudit(ctx, AuditEvent{
+	if err := s.recordAudit(ctx, AuditEvent{
 		Action: AuditActionMFAVerified, Outcome: "success", ActorType: "user", ActorID: rec.ID,
 		ResourceType: "user", ResourceID: rec.ID,
 		Details: map[string]any{"reason": "totp_verified"},
-	})
+	}); err != nil {
+		return VerifyMFAResult{}, errServiceUnavailable(err)
+	}
 	return VerifyMFAResult{Session: session, User: rec.public()}, nil
 }

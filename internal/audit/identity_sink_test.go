@@ -21,26 +21,34 @@ func TestIdentityEventSinkPersistsClosedSetAndRedacts(t *testing.T) {
 	userID := "019bf3d0-7c8a-7b2e-9a41-000000000501"
 	keyID := "019bf3d0-7c8a-7b2e-9a41-000000000502"
 	token := "cnx_" + strings.Repeat("Q", 43)
-	sink.Record(ctx, identity.AuditEvent{
+	if err := sink.Record(ctx, identity.AuditEvent{
 		Action: identity.AuditActionAPIKeyCreated, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "api_key", ResourceID: keyID,
 		Details: map[string]any{
 			"scope": "personal", "token_prefix": token[:12], "token": token, "token_hash": identity.HashToken(token),
 			"team_id": nil,
 		},
-	})
-	sink.Record(ctx, identity.AuditEvent{
+	}); err != nil {
+		t.Fatalf("record created: %v", err)
+	}
+	if err := sink.Record(ctx, identity.AuditEvent{
 		Action: identity.AuditActionAPIKeyRevoked, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "api_key", ResourceID: keyID,
 		Details: map[string]any{"scope": "personal", "token_prefix": token[:12], "revoked_reason": identity.APIKeyRevokeReasonUser},
-	})
-	sink.Record(ctx, identity.AuditEvent{
+	}); err != nil {
+		t.Fatalf("record revoked: %v", err)
+	}
+	if err := sink.Record(ctx, identity.AuditEvent{
 		Action: identity.AuditActionAPIKeyBatchRevoked, Outcome: "success", ActorType: "user", ActorID: userID,
 		ResourceType: "api_key", ResourceID: keyID,
 		Details: map[string]any{"scope": "team", "team_id": "019bf3d0-7c8a-7b2e-9a41-000000000503", "token_prefix": token[:12], "revoked_reason": identity.APIKeyRevokeReasonTeamDeleted},
-	})
-	// 未映射旧事件名忽略且不报错。
-	sink.Record(ctx, identity.AuditEvent{Action: "auth.unknown.legacy", Outcome: "success"})
+	}); err != nil {
+		t.Fatalf("record batch revoked: %v", err)
+	}
+	// 未映射旧事件名（非 #66 闭集遥测）明确忽略并返回 nil。
+	if err := sink.Record(ctx, identity.AuditEvent{Action: "auth.unknown.legacy", Outcome: "success"}); err != nil {
+		t.Fatalf("unmapped legacy event returned error: %v", err)
+	}
 
 	var count int
 	if err := st.QueryRow(ctx, "SELECT COUNT(*) FROM audit_logs WHERE action IN (?,?,?)",
@@ -83,5 +91,35 @@ func TestIdentityEventSinkPersistsClosedSetAndRedacts(t *testing.T) {
 		if !seen[action] {
 			t.Fatalf("missing persisted action %s", action)
 		}
+	}
+}
+
+func TestIdentityEventSinkPropagatesWriterErrorAndRejectsNilWriter(t *testing.T) {
+	st := testdb.SQLite(t).Open(t)
+	writer, err := audit.NewWriter(st, audit.WriterOptions{ReplicaID: "identity-sink-error-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &identity.IdentityEventSink{Writer: writer}
+	ctx := context.Background()
+	// nil writer 不静默成功。
+	if err := (&identity.IdentityEventSink{}).Record(ctx, identity.AuditEvent{
+		Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
+	}); err == nil {
+		t.Fatal("nil writer IdentityEventSink.Record returned nil")
+	}
+	if _, err := st.Exec(ctx, `CREATE TRIGGER containix_fail_audit_insert BEFORE INSERT ON audit_logs
+		BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	// 已映射安全事件写入失败必须返回错误（由 service 传播为 503，不得静默成功）。
+	if err := sink.Record(ctx, identity.AuditEvent{
+		Action: "auth.login.failed", Outcome: "failure", ActorType: "anonymous",
+	}); err == nil {
+		t.Fatal("mapped event with failing writer returned nil")
+	}
+	// 未映射遥测事件不触发写入并明确返回 nil。
+	if err := sink.Record(ctx, identity.AuditEvent{Action: "auth.unknown.legacy", Outcome: "success"}); err != nil {
+		t.Fatalf("unmapped event with failing writer = %v, want nil", err)
 	}
 }

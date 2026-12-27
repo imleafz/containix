@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/imleafz/containix/internal/api"
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/contract"
 	"github.com/imleafz/containix/internal/core"
@@ -55,8 +56,15 @@ func newAPIKeyAPIServer(t *testing.T) *apiKeyAPIServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	audit := &profileAuditRecorder{}
-	svc, err := identity.New(st, suite, identity.WithAuditSink(audit))
+	auditRec := &profileAuditRecorder{}
+	writer, err := audit.NewWriter(st, audit.WriterOptions{ReplicaID: "api-apikey-test"})
+	if err != nil {
+		t.Fatalf("audit.NewWriter: %v", err)
+	}
+	svc, err := identity.New(st, suite,
+		identity.WithAuditSink(auditRec),
+		identity.WithAuditWriter(writer),
+	)
 	if err != nil {
 		t.Fatalf("identity.New: %v", err)
 	}
@@ -79,7 +87,7 @@ func newAPIKeyAPIServer(t *testing.T) *apiKeyAPIServer {
 		t.Fatalf("api.RegisterWithServices: %v", err)
 	}
 	h := httpx.New(httpx.Options{LogSampleRate: 0}).Wrap(reg)
-	return &apiKeyAPIServer{t: t, ctx: context.Background(), st: st, svc: svc, reg: reg, handler: h, audit: audit, gwAudit: gwAudit}
+	return &apiKeyAPIServer{t: t, ctx: context.Background(), st: st, svc: svc, reg: reg, handler: h, audit: auditRec, gwAudit: gwAudit}
 }
 
 func (s *apiKeyAPIServer) exec(query string, args ...any) {
@@ -446,16 +454,28 @@ func TestAPIKeyCreateListRevokeHTTPFlowAndContract(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"revoked_reason":"`+identity.APIKeyRevokeReasonUser+`"`) {
 		t.Fatalf("list revoked history = %d body=%s", rec.Code, rec.Body.String())
 	}
-	// 生命周期审计事件（recorder）：create/revoke，无明文/hash。
-	auditEvents := s.audit.snapshot()
+	// 生命周期审计事件同事务落库（audit_logs）：create/revoke，无明文/hash。
+	rows, err := s.st.Query(s.ctx,
+		`SELECT action, details FROM audit_logs WHERE action IN (?, ?)`,
+		identity.AuditActionAPIKeyCreated, identity.AuditActionAPIKeyRevoked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
 	actions := map[string]int{}
-	for _, ev := range auditEvents {
-		actions[ev.Action]++
-		raw, _ := json.Marshal(ev.Details)
-		if strings.Contains(string(raw), created.Token) || strings.Contains(string(raw), teamCreated.Token) ||
-			strings.Contains(string(raw), tokenHash) {
-			t.Fatalf("audit leaked secret: %s", raw)
+	for rows.Next() {
+		var action, details string
+		if err := rows.Scan(&action, &details); err != nil {
+			t.Fatal(err)
 		}
+		actions[action]++
+		if strings.Contains(details, created.Token) || strings.Contains(details, teamCreated.Token) ||
+			strings.Contains(details, tokenHash) {
+			t.Fatalf("audit leaked secret: %s", details)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	if actions[identity.AuditActionAPIKeyCreated] != 2 || actions[identity.AuditActionAPIKeyRevoked] != 1 {
 		t.Fatalf("audit actions = %v", actions)

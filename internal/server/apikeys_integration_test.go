@@ -61,7 +61,10 @@ func newAPIKeyServerFixture(t *testing.T, extraOpts ...server.Option) *apiKeySer
 		t.Fatalf("audit writer: %v", err)
 	}
 	sink := &audit.Sink{Writer: writer}
-	svc, err := identity.New(st, suite, identity.WithAuditSink(&identity.IdentityEventSink{Writer: writer}))
+	svc, err := identity.New(st, suite,
+		identity.WithAuditWriter(writer),
+		identity.WithAuditSink(&identity.IdentityEventSink{Writer: writer}),
+	)
 	if err != nil {
 		t.Fatalf("identity.New: %v", err)
 	}

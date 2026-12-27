@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/core"
@@ -254,12 +255,63 @@ func parseStoredAPIKeyPermissions(raw string) ([]string, error) {
 	return perms, nil
 }
 
+// apiKeyAuditActor 返回 API Key 生命周期审计的主体类型与 ID（空 actor 记为 system）。
+func apiKeyAuditActor(actorUserID string) (string, *string) {
+	if strings.TrimSpace(actorUserID) == "" {
+		return audit.ActorSystem, nil
+	}
+	id := actorUserID
+	return audit.ActorUser, &id
+}
+
+func apiKeyAuditEntry(ctx context.Context, action, actorUserID, keyID, teamID string, details map[string]any) audit.Entry {
+	actorType, actorID := apiKeyAuditActor(actorUserID)
+	entry := audit.Entry{
+		Action:       action,
+		Outcome:      audit.OutcomeSuccess,
+		ActorType:    actorType,
+		ActorID:      actorID,
+		ResourceType: string(audit.ResourceAPIKey),
+		ResourceID:   keyID,
+		Details:      details,
+		RequestID:    httpx.RequestID(ctx),
+	}
+	if teamID != "" {
+		t := teamID
+		entry.TeamID = &t
+	}
+	return entry
+}
+
+// appendAPIKeyAuditTx 将 API Key 强制生命周期审计追加到业务事务；配置了 audit.Writer 时
+// 写入失败返回 503 并回滚业务变更（fail-closed）。
+func (s *Service) appendAPIKeyAuditTx(ctx context.Context, tx store.Tx, entry audit.Entry) *core.Error {
+	if s.auditWriter == nil {
+		return nil
+	}
+	if _, err := s.auditWriter.AppendTx(ctx, tx, entry); err != nil {
+		return errServiceUnavailable(err)
+	}
+	return nil
+}
+
+func (s *Service) commitAPIKeyAuditTx(ctx context.Context, tx store.Tx, audited bool) error {
+	if s.auditWriter != nil && audited {
+		return s.auditWriter.Commit(ctx, tx)
+	}
+	return tx.Commit(ctx)
+}
+
 // CreateAPIKey 创建个人/团队 API Key。仅允许用户会话调用（由 API 路由与授权保证）。
 // 团队密钥需签发人在该团队具备 membership:manage，且 permissions 非空、均为团队可持有
-// 的静态目录动作并通过签发人当前团队权限上限；任何审计写入都在事务提交后执行。
+// 的静态目录动作并通过签发人当前团队权限上限；配置 audit.Writer 时审计
+// auth.api_key.created 与业务变更同事务追加（失败回滚并返回 503）。
 func (s *Service) CreateAPIKey(ctx context.Context, actorUserID string, in CreateAPIKeyInput) (APIKeyCreated, *core.Error) {
 	if s == nil || s.db == nil {
 		return APIKeyCreated{}, errServiceUnavailable(errors.New("identity: nil service"))
+	}
+	if s.auditWriter == nil {
+		return APIKeyCreated{}, errServiceUnavailable(errors.New("identity: audit writer not configured"))
 	}
 	if strings.TrimSpace(actorUserID) == "" {
 		return APIKeyCreated{}, core.New(core.CodeUnauthenticated)
@@ -441,14 +493,6 @@ func (s *Service) CreateAPIKey(ctx context.Context, actorUserID string, in Creat
 		}
 		return APIKeyCreated{}, errInternal(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		if errors.Is(err, store.ErrUniqueViolation) {
-			return APIKeyCreated{}, core.New(core.CodeConflict)
-		}
-		return APIKeyCreated{}, errInternal(err)
-	}
-	committed = true
-
 	details := map[string]any{
 		"scope":        string(scope),
 		"token_prefix": tokenPrefix,
@@ -458,10 +502,17 @@ func (s *Service) CreateAPIKey(ctx context.Context, actorUserID string, in Creat
 	} else {
 		details["team_id"] = nil
 	}
-	s.recordAudit(ctx, AuditEvent{
-		Action: AuditActionAPIKeyCreated, Outcome: "success", ActorType: "user", ActorID: actorUserID,
-		ResourceType: "api_key", ResourceID: keyID, Details: details,
-	})
+	entry := apiKeyAuditEntry(ctx, AuditActionAPIKeyCreated, actorUserID, keyID, teamID, details)
+	if appErr := s.appendAPIKeyAuditTx(ctx, tx, entry); appErr != nil {
+		return APIKeyCreated{}, appErr
+	}
+	if err := s.commitAPIKeyAuditTx(ctx, tx, true); err != nil {
+		if errors.Is(err, store.ErrUniqueViolation) {
+			return APIKeyCreated{}, core.New(core.CodeConflict)
+		}
+		return APIKeyCreated{}, errServiceUnavailable(err)
+	}
+	committed = true
 	return APIKeyCreated{
 		ID:            keyID,
 		Scope:         scope,
@@ -631,6 +682,9 @@ func (s *Service) RevokeAPIKey(ctx context.Context, actorUserID, keyID string) *
 	if s == nil || s.db == nil {
 		return errServiceUnavailable(errors.New("identity: nil service"))
 	}
+	if s.auditWriter == nil {
+		return errServiceUnavailable(errors.New("identity: audit writer not configured"))
+	}
 	if strings.TrimSpace(actorUserID) == "" {
 		return core.New(core.CodeUnauthenticated)
 	}
@@ -719,30 +773,33 @@ func (s *Service) RevokeAPIKey(ctx context.Context, actorUserID, keyID string) *
 	if affected, affErr := res.RowsAffected(); affErr != nil || affected != 1 {
 		return core.New(core.CodeConflict)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return errInternal(err)
-	}
-	committed = true
 	details := map[string]any{
 		"scope":          curScopeRaw,
 		"token_prefix":   curTokenPref,
 		"revoked_reason": APIKeyRevokeReasonUser,
 	}
+	auditTeamID := ""
 	if curTeamID.Valid && curTeamID.String != "" {
-		details["team_id"] = curTeamID.String
+		auditTeamID = curTeamID.String
+		details["team_id"] = auditTeamID
 	} else {
 		details["team_id"] = nil
 	}
-	s.recordAudit(ctx, AuditEvent{
-		Action: AuditActionAPIKeyRevoked, Outcome: "success", ActorType: "user", ActorID: actorUserID,
-		ResourceType: "api_key", ResourceID: keyID, Details: details,
-	})
+	entry := apiKeyAuditEntry(ctx, AuditActionAPIKeyRevoked, actorUserID, keyID, auditTeamID, details)
+	if appErr := s.appendAPIKeyAuditTx(ctx, tx, entry); appErr != nil {
+		return appErr
+	}
+	if err := s.commitAPIKeyAuditTx(ctx, tx, true); err != nil {
+		return errServiceUnavailable(err)
+	}
+	committed = true
 	return nil
 }
 
 // RevokeTeamAPIKeysTx 在调用方事务内吊销指定团队全部活跃团队密钥（revoked_reason=
-// team_deleted）并保留历史行；返回被吊销密钥元数据供调用方提交后写审计。
-// 不写审计（调用方提交后使用 RecordTeamKeysRevokedAudit），供 #59 团队删除同事务调用。
+// team_deleted）并保留历史行；仅完成吊销，不写审计。需要同事务批次审计的调用方
+// （#59 团队删除）应调用 RevokeTeamAPIKeysWithAuditTx，或随后在同一事务内调用
+// AppendTeamKeysRevokedAuditTx，再经 audit.Writer.Commit 提交以计入成功指标。
 func (s *Service) RevokeTeamAPIKeysTx(ctx context.Context, tx store.Tx, teamID string, nowMS int64) ([]APIKey, error) {
 	if tx == nil || teamID == "" {
 		return nil, errors.New("identity: invalid team key revocation input")
@@ -791,15 +848,15 @@ func (s *Service) RevokeTeamAPIKeysTx(ctx context.Context, tx store.Tx, teamID s
 	return revoked, nil
 }
 
-// RecordTeamKeysRevokedAudit 在团队删除事务提交后逐条写入 auth.api_key.batch_revoked
-// 审计（不含明文/hash）；供 #59 团队删除与 RevokeTeamKeys 复用。
-func (s *Service) RecordTeamKeysRevokedAudit(ctx context.Context, actorUserID, teamID string, keys []APIKey) {
+// AppendTeamKeysRevokedAuditTx 在调用方事务内逐条追加 auth.api_key.batch_revoked
+// 审计（不含明文/hash），与团队删除/密钥吊销同事务原子提交或回滚；审计写入失败
+// 返回错误（fail-closed）。要求已注入 audit.Writer。
+func (s *Service) AppendTeamKeysRevokedAuditTx(ctx context.Context, tx store.Tx, actorUserID, teamID string, keys []APIKey) error {
 	if len(keys) == 0 {
-		return
+		return nil
 	}
-	actorType := "user"
-	if strings.TrimSpace(actorUserID) == "" {
-		actorType = "system"
+	if s == nil || s.auditWriter == nil {
+		return errors.New("identity: audit writer unavailable")
 	}
 	for _, key := range keys {
 		details := map[string]any{
@@ -809,19 +866,37 @@ func (s *Service) RecordTeamKeysRevokedAudit(ctx context.Context, actorUserID, t
 			"revoked_reason": APIKeyRevokeReasonTeamDeleted,
 			"batch_size":     len(keys),
 		}
-		s.recordAudit(ctx, AuditEvent{
-			Action: AuditActionAPIKeyBatchRevoked, Outcome: "success", ActorType: actorType, ActorID: actorUserID,
-			ResourceType: "api_key", ResourceID: key.ID, Details: details,
-		})
+		entry := apiKeyAuditEntry(ctx, AuditActionAPIKeyBatchRevoked, actorUserID, key.ID, teamID, details)
+		if _, err := s.auditWriter.AppendTx(ctx, tx, entry); err != nil {
+			return fmt.Errorf("identity: append team key revocation audit: %w", err)
+		}
 	}
+	return nil
+}
+
+// RevokeTeamAPIKeysWithAuditTx 在单一调用方事务内完成团队全部活跃密钥吊销与逐条
+// batch_revoked 审计追加；任一审计写入失败返回错误，调用方必须回滚整个事务
+// （含团队删除），不得返回成功。供 #59 团队删除同事务复用。
+func (s *Service) RevokeTeamAPIKeysWithAuditTx(ctx context.Context, tx store.Tx, actorUserID, teamID string, nowMS int64) ([]APIKey, error) {
+	revoked, err := s.RevokeTeamAPIKeysTx(ctx, tx, teamID, nowMS)
+	if err != nil || len(revoked) == 0 {
+		return revoked, err
+	}
+	if err := s.AppendTeamKeysRevokedAuditTx(ctx, tx, actorUserID, teamID, revoked); err != nil {
+		return nil, err
+	}
+	return revoked, nil
 }
 
 // RevokeTeamKeys 以独立事务吊销指定团队全部活跃团队密钥并逐条写批量吊销审计；
-// 团队不存在返回 404。团队删除 service（#59）若需同事务原子性，应改用
-// RevokeTeamAPIKeysTx + 提交后 RecordTeamKeysRevokedAudit。
+// 团队不存在返回 404。要求已注入 audit.Writer：吊销与审计同事务提交，任一审计
+// 写入失败整体回滚并返回 503。
 func (s *Service) RevokeTeamKeys(ctx context.Context, actorUserID, teamID string) (int64, *core.Error) {
 	if s == nil || s.db == nil {
 		return 0, errServiceUnavailable(errors.New("identity: nil service"))
+	}
+	if s.auditWriter == nil {
+		return 0, errServiceUnavailable(errors.New("identity: audit writer not configured"))
 	}
 	if !core.ValidateUUIDv7(teamID) {
 		return 0, core.New(core.CodeNotFound)
@@ -852,11 +927,19 @@ func (s *Service) RevokeTeamKeys(ctx context.Context, actorUserID, teamID string
 	if err != nil {
 		return 0, errInternal(err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	audited := len(revoked) > 0
+	if audited {
+		if err := s.AppendTeamKeysRevokedAuditTx(ctx, tx, actorUserID, teamID, revoked); err != nil {
+			return 0, errServiceUnavailable(err)
+		}
+	}
+	if err := s.commitAPIKeyAuditTx(ctx, tx, audited); err != nil {
+		if audited {
+			return 0, errServiceUnavailable(err)
+		}
 		return 0, errInternal(err)
 	}
 	committed = true
-	s.RecordTeamKeysRevokedAudit(ctx, actorUserID, teamID, revoked)
 	return int64(len(revoked)), nil
 }
 

@@ -1122,7 +1122,8 @@ func TestAdminUsersAuditWriterFailClosedRollbackAndPersistence(t *testing.T) {
 		}
 		var action, outcome, resourceType, resourceID, details string
 		if err := env.st.QueryRow(env.ctx,
-			"SELECT action, outcome, resource_type, resource_id, details FROM audit_logs ORDER BY chain_seq DESC LIMIT 1").
+			"SELECT action, outcome, resource_type, resource_id, details FROM audit_logs WHERE action = ? ORDER BY occurred_at DESC, id DESC LIMIT 1",
+			identity.AuditActionUserPasswordReset).
 			Scan(&action, &outcome, &resourceType, &resourceID, &details); err != nil {
 			t.Fatalf("query audit row: %v", err)
 		}

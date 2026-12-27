@@ -7,22 +7,25 @@ import (
 )
 
 // IdentityEventSink 将 identity.AuditSink 事件适配为 #66 audit.Writer 独立事务写入。
-// 仅在业务事务提交/回滚之后由 identity service 调用（SQLite 单连接事务外同步边界），
-// 写入失败由 Writer 记录不可采样 ERROR 与 failure 指标；未知/未映射的旧事件名忽略。
+// API Key 生命周期强制审计由 apikey service 在业务事务内经 audit.Writer.AppendTx
+// 同事务写入（审计失败回滚业务并返回 503），不使用本适配器；本适配器仅承载其余
+// 已映射的认证/资料事件，必须在对应业务事务提交/回滚之后调用（SQLite 单连接
+// 事务外同步边界）。Writer.Record 失败返回错误（不静默吞掉），由 service 按
+// fail-closed 返回 503；未纳入 #66 闭集的旧事件/遥测事件名明确忽略并返回 nil。
 type IdentityEventSink struct {
 	Writer *audit.Writer
 }
 
 var _ AuditSink = (*IdentityEventSink)(nil)
 
-// Record 实现 identity.AuditSink。
-func (s *IdentityEventSink) Record(ctx context.Context, ev AuditEvent) {
+// Record 实现 identity.AuditSink；写入失败原样返回 Writer.Record 错误。
+func (s *IdentityEventSink) Record(ctx context.Context, ev AuditEvent) error {
 	if s == nil || s.Writer == nil {
-		return
+		return audit.ErrSinkUnavailable
 	}
 	action, ok := mapIdentityAuditAction(ev.Action)
 	if !ok || !audit.ValidAction(action) {
-		return
+		return nil
 	}
 	entry := audit.Entry{
 		Action:       action,
@@ -52,11 +55,14 @@ func (s *IdentityEventSink) Record(ctx context.Context, ev AuditEvent) {
 			entry.TeamID = &t
 		}
 	}
-	_, _ = s.Writer.Record(ctx, entry)
+	_, err := s.Writer.Record(ctx, entry)
+	return err
 }
 
-// mapIdentityAuditAction 将 identity 域事件名映射到 #66 审计闭集；API Key 生命周期事件
-// 使用闭集原名。旧认证/资料事件仅映射到有明确对应动作的事件，其余忽略。
+// mapIdentityAuditAction 将 identity 域事件名映射到 #66 审计闭集。生产路径的 API Key
+// 生命周期由 apikey service 同事务 AppendTx 落库，不经过本适配器（保留闭集原名映射以
+// 兼容直接使用 sink 的适配测试）；旧认证/资料事件仅映射到有明确对应动作的事件，
+// 其余未纳入闭集的遥测事件名明确忽略。
 func mapIdentityAuditAction(action string) (string, bool) {
 	switch action {
 	case string(audit.ActionAPIKeyCreated):

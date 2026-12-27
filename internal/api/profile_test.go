@@ -37,7 +37,7 @@ type profileAuditRecorder struct {
 	events []identity.AuditEvent
 }
 
-func (a *profileAuditRecorder) Record(_ context.Context, event identity.AuditEvent) {
+func (a *profileAuditRecorder) Record(_ context.Context, event identity.AuditEvent) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	details := make(map[string]any, len(event.Details))
@@ -46,6 +46,7 @@ func (a *profileAuditRecorder) Record(_ context.Context, event identity.AuditEve
 	}
 	event.Details = details
 	a.events = append(a.events, event)
+	return nil
 }
 
 func (a *profileAuditRecorder) snapshot() []identity.AuditEvent {

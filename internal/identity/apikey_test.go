@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/authzengine"
 	"github.com/imleafz/containix/internal/core"
@@ -182,22 +183,14 @@ func TestAPIKeyTokenFormatHashPrefixAndSecrecy(t *testing.T) {
 		if strings.Contains(string(rawSingle), created.Token) || strings.Contains(string(rawSingle), hash) || strings.Contains(string(rawSingle), "token_hash") {
 			t.Fatalf("detail leaked secret: %s", rawSingle)
 		}
-		// 审计事件含 token_prefix 而非明文/hash。
-		events := env.audit.snapshot()
-		if len(events) == 0 {
-			t.Fatal("missing create audit event")
-		}
-		last := events[len(events)-1]
-		if last.Action != identity.AuditActionAPIKeyCreated || last.ActorType != "user" || last.ActorID != admin.User.ID ||
-			last.ResourceType != "api_key" || last.ResourceID != created.ID {
-			t.Fatalf("create audit = %+v", last)
-		}
-		if last.Details["token_prefix"] != created.Token[:12] || last.Details["scope"] != "personal" {
-			t.Fatalf("create audit details = %+v", last.Details)
-		}
-		encoded, _ := json.Marshal(last.Details)
-		if strings.Contains(string(encoded), created.Token) || strings.Contains(string(encoded), hash) {
-			t.Fatalf("audit leaked secret: %s", encoded)
+		// 创建审计同事务落库，含 token_prefix 而非明文/hash。
+		if err := verifyAPIKeyAuditRow(t, env, identity.AuditActionAPIKeyCreated, created.ID, admin.User.ID, "",
+			map[string]any{
+				"scope":        "personal",
+				"token_prefix": created.Token[:12],
+				"team_id":      nil,
+			}, created.Token, hash); err != nil {
+			t.Fatalf("create audit: %v", err)
 		}
 	})
 }
@@ -271,7 +264,7 @@ func TestAPIKeyCreateValidationAndRandomFailure(t *testing.T) {
 			return nil, errors.New("csprng unavailable")
 		}))
 		before := env.queryInt("SELECT COUNT(*) FROM api_keys")
-		auditCount := len(env.audit.snapshot())
+		auditCount := env.queryInt("SELECT COUNT(*) FROM audit_logs WHERE action = ?", identity.AuditActionAPIKeyCreated)
 		_, appErr = failEnv.svc.CreateAPIKey(env.ctx, admin.User.ID, identity.CreateAPIKeyInput{Name: "random fail"})
 		if appErr == nil || appErr.Code != core.CodeInternalError {
 			t.Fatalf("random failure = %+v, want INTERNAL_ERROR", appErr)
@@ -279,8 +272,8 @@ func TestAPIKeyCreateValidationAndRandomFailure(t *testing.T) {
 		if got := env.queryInt("SELECT COUNT(*) FROM api_keys"); got != before {
 			t.Fatalf("random failure inserted row: before=%d after=%d", before, got)
 		}
-		if len(env.audit.snapshot()) != auditCount {
-			t.Fatal("random failure wrote create audit")
+		if got := env.queryInt("SELECT COUNT(*) FROM audit_logs WHERE action = ?", identity.AuditActionAPIKeyCreated); got != auditCount {
+			t.Fatalf("random failure wrote create audit: before=%d after=%d", auditCount, got)
 		}
 	})
 }
@@ -549,20 +542,18 @@ func TestAPIKeyLastUsedThrottleAndRevokeHistory(t *testing.T) {
 			listed.Items[0].RevokedReason == nil || *listed.Items[0].RevokedReason != identity.APIKeyRevokeReasonUser {
 			t.Fatalf("listed revoked key = %+v err=%v", listed, appErr)
 		}
-		events := env.audit.snapshot()
-		var revokedAudit []identity.AuditEvent
-		for _, ev := range events {
-			if ev.Action == identity.AuditActionAPIKeyRevoked {
-				revokedAudit = append(revokedAudit, ev)
-			}
+		if err := verifyAPIKeyAuditRow(t, env, identity.AuditActionAPIKeyRevoked, created.ID, owner.User.ID, "",
+			map[string]any{
+				"scope":          "personal",
+				"token_prefix":   created.TokenPrefix,
+				"revoked_reason": identity.APIKeyRevokeReasonUser,
+				"team_id":        nil,
+			}, created.Token, identity.HashToken(created.Token)); err != nil {
+			t.Fatalf("revoked audit: %v", err)
 		}
-		if len(revokedAudit) != 1 {
-			t.Fatalf("revoked audit count=%d (%+v)", len(revokedAudit), revokedAudit)
-		}
-		if revokedAudit[0].ActorID != owner.User.ID || revokedAudit[0].ResourceID != created.ID ||
-			revokedAudit[0].Details["revoked_reason"] != identity.APIKeyRevokeReasonUser ||
-			revokedAudit[0].Details["token_prefix"] != created.TokenPrefix {
-			t.Fatalf("revoked audit = %+v", revokedAudit[0])
+		if got := env.queryInt("SELECT COUNT(*) FROM audit_logs WHERE action = ? AND resource_id = ?",
+			identity.AuditActionAPIKeyRevoked, created.ID); got != 1 {
+			t.Fatalf("revoked audit count = %d, want 1", got)
 		}
 	})
 }
@@ -584,36 +575,42 @@ func TestAPIKeyTeamDeletionBulkRevocationAndAudit(t *testing.T) {
 		seed.assign(owner.User.ID, otherRole)
 		seed.member(otherTeam, owner.User.ID, "owner")
 
-		teamKey1, appErr := env.svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{
+		writer, err := audit.NewWriter(env.st, audit.WriterOptions{ReplicaID: "apikey-team-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := env.serviceWith(identity.WithAuditWriter(writer))
+
+		teamKey1, appErr := svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{
 			Name: "team-1", Scope: "team", TeamID: &teamID, Permissions: []string{"container:read"},
 		})
 		if appErr != nil {
 			t.Fatal(appErr)
 		}
-		teamKey2, appErr := env.svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{
+		teamKey2, appErr := svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{
 			Name: "team-2", Scope: "team", TeamID: &teamID, Permissions: []string{"container:list"},
 		})
 		if appErr != nil {
 			t.Fatal(appErr)
 		}
-		otherTeamKey, appErr := env.svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{
+		otherTeamKey, appErr := svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{
 			Name: "other-team", Scope: "team", TeamID: &otherTeam, Permissions: []string{"container:read"},
 		})
 		if appErr != nil {
 			t.Fatal(appErr)
 		}
-		personalKey, appErr := env.svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{Name: "personal"})
+		personalKey, appErr := svc.CreateAPIKey(env.ctx, owner.User.ID, identity.CreateAPIKeyInput{Name: "personal"})
 		if appErr != nil {
 			t.Fatal(appErr)
 		}
 
-		// 模拟 #59 团队删除同事务：先吊销团队密钥再软删除团队；提交后写批量吊销审计。
+		// 模拟 #59 团队删除同事务：吊销团队密钥 + 逐条批量吊销审计在同一事务提交。
 		now := env.nowMillis()
 		tx, err := env.st.Begin(env.ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		revoked, err := env.svc.RevokeTeamAPIKeysTx(env.ctx, tx, teamID, now)
+		revoked, err := svc.RevokeTeamAPIKeysWithAuditTx(env.ctx, tx, owner.User.ID, teamID, now)
 		if err != nil {
 			_ = tx.Rollback(env.ctx)
 			t.Fatal(err)
@@ -626,10 +623,9 @@ func TestAPIKeyTeamDeletionBulkRevocationAndAudit(t *testing.T) {
 			_ = tx.Rollback(env.ctx)
 			t.Fatal(err)
 		}
-		if err := tx.Commit(env.ctx); err != nil {
+		if err := writer.Commit(env.ctx, tx); err != nil {
 			t.Fatal(err)
 		}
-		env.svc.RecordTeamKeysRevokedAudit(env.ctx, owner.User.ID, teamID, revoked)
 		for _, key := range []identity.APIKeyCreated{teamKey1, teamKey2} {
 			if n := env.queryInt("SELECT COUNT(*) FROM api_keys WHERE id = ? AND revoked_reason = 'team_deleted' AND revoked_at IS NOT NULL", key.ID); n != 1 {
 				t.Fatalf("team key %s not revoked with team_deleted", key.ID)
@@ -640,42 +636,72 @@ func TestAPIKeyTeamDeletionBulkRevocationAndAudit(t *testing.T) {
 				t.Fatalf("unrelated key %s was revoked", key.ID)
 			}
 		}
-		events := env.audit.snapshot()
-		batch := make([]identity.AuditEvent, 0, 2)
-		for _, ev := range events {
-			if ev.Action == identity.AuditActionAPIKeyBatchRevoked {
-				batch = append(batch, ev)
+
+		type batchRow struct {
+			actorType, resourceType, teamID, details string
+			actorID, resourceID                      *string
+		}
+		rows, err := env.st.Query(env.ctx,
+			`SELECT actor_type, actor_id, resource_type, resource_id, team_id, details
+			 FROM audit_logs WHERE action = ? ORDER BY chain_seq`, identity.AuditActionAPIKeyBatchRevoked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		batch := make([]batchRow, 0, 2)
+		for rows.Next() {
+			var r batchRow
+			var teamColumn *string
+			if err := rows.Scan(&r.actorType, &r.actorID, &r.resourceType, &r.resourceID, &teamColumn, &r.details); err != nil {
+				t.Fatal(err)
 			}
+			if teamColumn != nil {
+				r.teamID = *teamColumn
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		if len(batch) != 2 {
 			t.Fatalf("batch_revoked audit count=%d (%+v)", len(batch), batch)
 		}
 		seen := map[string]bool{}
-		for _, ev := range batch {
-			if ev.ActorType != "user" || ev.ActorID != owner.User.ID || ev.ResourceType != "api_key" ||
-				ev.Details["team_id"] != teamID || ev.Details["revoked_reason"] != identity.APIKeyRevokeReasonTeamDeleted ||
-				ev.Details["scope"] != "team" {
-				t.Fatalf("batch audit = %+v", ev)
+		for _, r := range batch {
+			if r.actorType != "user" || r.actorID == nil || *r.actorID != owner.User.ID || r.resourceType != "api_key" ||
+				r.resourceID == nil || r.teamID != teamID {
+				t.Fatalf("batch audit row = %+v", r)
 			}
-			seen[ev.ResourceID] = true
-			raw, _ := json.Marshal(ev.Details)
-			if strings.Contains(string(raw), teamKey1.Token) || strings.Contains(string(raw), teamKey2.Token) {
-				t.Fatalf("batch audit leaked token: %s", raw)
+			var details map[string]any
+			if err := json.Unmarshal([]byte(r.details), &details); err != nil {
+				t.Fatal(err)
+			}
+			if details["team_id"] != teamID || details["revoked_reason"] != identity.APIKeyRevokeReasonTeamDeleted ||
+				details["scope"] != "team" || details["batch_size"] != float64(2) {
+				t.Fatalf("batch audit details = %s", r.details)
+			}
+			seen[*r.resourceID] = true
+			if strings.Contains(r.details, teamKey1.Token) || strings.Contains(r.details, teamKey2.Token) {
+				t.Fatalf("batch audit leaked token: %s", r.details)
 			}
 		}
 		if !seen[teamKey1.ID] || !seen[teamKey2.ID] {
 			t.Fatalf("batch audit resource ids = %v", seen)
 		}
 
-		// 独立 RevokeTeamKeys 入口同样吊销并写审计；团队不存在 404。
-		count, appErr := env.svc.RevokeTeamKeys(env.ctx, owner.User.ID, otherTeam)
+		// 独立 RevokeTeamKeys 入口同样吊销并同事务写审计；团队不存在 404。
+		count, appErr := svc.RevokeTeamKeys(env.ctx, owner.User.ID, otherTeam)
 		if appErr != nil || count != 1 {
 			t.Fatalf("RevokeTeamKeys = (%d,%v), want (1,nil)", count, appErr)
 		}
 		if n := env.queryInt("SELECT COUNT(*) FROM api_keys WHERE id = ? AND revoked_reason = 'team_deleted'", otherTeamKey.ID); n != 1 {
 			t.Fatal("otherTeamKey not revoked by RevokeTeamKeys")
 		}
-		if _, appErr := env.svc.RevokeTeamKeys(env.ctx, owner.User.ID, apiKeyTestUUID(99)); appErr == nil || appErr.Code != core.CodeNotFound {
+		if n := env.queryInt("SELECT COUNT(*) FROM audit_logs WHERE action = ? AND resource_id = ? AND actor_id = ?",
+			identity.AuditActionAPIKeyBatchRevoked, otherTeamKey.ID, owner.User.ID); n != 1 {
+			t.Fatalf("RevokeTeamKeys audit rows = %d, want 1", n)
+		}
+		if _, appErr := svc.RevokeTeamKeys(env.ctx, owner.User.ID, apiKeyTestUUID(99)); appErr == nil || appErr.Code != core.CodeNotFound {
 			t.Fatalf("RevokeTeamKeys missing = %+v, want 404", appErr)
 		}
 	})
