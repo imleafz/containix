@@ -84,8 +84,9 @@ var ErrSettingsMissing = errors.New("settings: system_settings row missing")
 type Option func(*serviceOptions)
 
 type serviceOptions struct {
-	now   func() time.Time
-	audit AuditRecorder
+	now    func() time.Time
+	audit  AuditRecorder
+	commit func(context.Context, store.Tx) error
 }
 
 // WithClock 注入时间源（测试使用；默认 time.Now）。
@@ -102,11 +103,18 @@ func WithAuditRecorder(rec AuditRecorder) Option {
 	return func(o *serviceOptions) { o.audit = rec }
 }
 
+// WithCommitHook 注入事务提交钩子，使外部审计/指标写入器可在真正提交成功后计数
+// （例如 audit.Writer.Commit）；nil 时直接调用 tx.Commit。
+func WithCommitHook(fn func(context.Context, store.Tx) error) Option {
+	return func(o *serviceOptions) { o.commit = fn }
+}
+
 // Service 是系统设置读取、版本化更新、公开投影与模块门控的统一 service。
 type Service struct {
-	db    store.DB
-	now   func() time.Time
-	audit AuditRecorder
+	db     store.DB
+	now    func() time.Time
+	audit  AuditRecorder
+	commit func(context.Context, store.Tx) error
 }
 
 // NewService 构造系统设置服务；db 为 nil 时构造失败（fail-closed）。
@@ -120,7 +128,7 @@ func NewService(db store.DB, opts ...Option) (*Service, error) {
 			opt(&o)
 		}
 	}
-	return &Service{db: db, now: o.now, audit: o.audit}, nil
+	return &Service{db: db, now: o.now, audit: o.audit, commit: o.commit}, nil
 }
 
 // New 是 NewService 的别名。
@@ -311,7 +319,11 @@ func (s *Service) Update(ctx context.Context, in UpdateInput) (View, *core.Error
 			return View{}, core.Wrap(core.CodeInternalError, auditErr)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
+	commit := s.commit
+	if commit == nil {
+		commit = func(ctx context.Context, tx store.Tx) error { return tx.Commit(ctx) }
+	}
+	if err := commit(ctx, tx); err != nil {
 		return View{}, core.Wrap(core.CodeInternalError, err)
 	}
 	committed = true

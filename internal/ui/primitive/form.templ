@@ -162,12 +162,13 @@ templ SelectField(p SelectProps) {
 
 // CheckboxProps 是复选框字段。
 type CheckboxProps struct {
-	ID      string
-	Name    string
-	Label   string
-	Checked bool
-	Help    string
-	Error   string
+	ID       string
+	Name     string
+	Label    string
+	Checked  bool
+	Help     string
+	Error    string
+	Disabled bool
 }
 
 templ CheckboxField(p CheckboxProps) {
@@ -178,6 +179,9 @@ templ CheckboxField(p CheckboxProps) {
 			type="checkbox"
 			value="true"
 			checked?={ p.Checked }
+			if p.Disabled {
+				disabled
+			}
 			if p.Error != "" {
 				aria-invalid="true"
 			}

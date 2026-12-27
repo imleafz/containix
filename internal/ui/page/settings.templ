@@ -19,10 +19,24 @@ templ settingsContent(vm SettingsViewModel) {
 	</div>
 }
 
+func conflictPanelClass(conflict *SettingsConflictView) string {
+	if conflict != nil {
+		return "cx-panel"
+	}
+	return ""
+}
+
+func noticePanelClass(notice string) string {
+	if notice != "" {
+		return "cx-panel"
+	}
+	return ""
+}
+
 templ settingsConflictContainer(conflict *SettingsConflictView) {
 	<div
 		id={ SettingsConflictID }
-		class="cx-panel"
+		class={ conflictPanelClass(conflict) }
 		role="alert"
 		aria-live="assertive"
 		aria-atomic="true"
@@ -77,16 +91,27 @@ templ settingsForm(vm SettingsViewModel) {
 	@primitive.Form(primitive.FormProps{
 		ID:        SettingsFormID,
 		Action:    SettingsAction,
-		CSRF:      vm.Shell.CSRF,
+		CSRF:      settingsCSRF(vm),
 		Errors:    vm.FormErrors,
 		Status409: "swap:outerHTML target:#" + SettingsConflictID,
 		Status428: "swap:outerHTML target:#" + SettingsConflictID,
 	}, settingsFormFields(vm))
 }
 
+func settingsCSRF(vm SettingsViewModel) string {
+	if !vm.CanUpdate {
+		return ""
+	}
+	return vm.Shell.CSRF
+}
+
 templ settingsFormFields(vm SettingsViewModel) {
-	<input type="hidden" name="version" value={ strconv.FormatInt(vm.Values.Version, 10) }/>
-	<div id={ SettingsNoticeID } class="cx-panel" role="status" aria-live="polite" tabindex="-1">
+	if vm.CanUpdate {
+		<input type="hidden" name="version" value={ strconv.FormatInt(vm.Values.Version, 10) }/>
+	} else {
+		<p id={ SettingsReadonlyID } class="cx-muted" role="status">{ i18n.T(ctx, "settings.readonly_notice") }</p>
+	}
+	<div id={ SettingsNoticeID } class={ noticePanelClass(vm.Notice) } role="status" aria-live="polite" tabindex="-1">
 		if vm.Notice != "" {
 			<p>{ vm.Notice }</p>
 		}
@@ -119,14 +144,16 @@ templ settingsFormFields(vm SettingsViewModel) {
 		{ i18n.T(ctx, "settings.version", i18n.Vars{"version": strconv.FormatInt(vm.Values.Version, 10)}) }
 		· { i18n.T(ctx, "settings.etag", i18n.Vars{"etag": vm.Values.ETag}) }
 	</p>
-	<div class="cx-gallery-row">
-		@primitive.Button(primitive.ButtonProps{
-			ID:      "settings-save",
-			Label:   i18n.T(ctx, "settings.save"),
-			Type:    "submit",
-			Variant: primitive.VariantPrimary,
-		})
-	</div>
+	if vm.CanUpdate {
+		<div class="cx-gallery-row">
+			@primitive.Button(primitive.ButtonProps{
+				ID:      "settings-save",
+				Label:   i18n.T(ctx, "settings.save"),
+				Type:    "submit",
+				Variant: primitive.VariantPrimary,
+			})
+		</div>
+	}
 }
 
 // settingsCheckbox 先渲染复选框再渲染同名隐藏 false 值：
@@ -140,6 +167,9 @@ templ settingsCheckbox(p primitive.CheckboxProps) {
 			type="checkbox"
 			value="true"
 			checked?={ p.Checked }
+			if p.Disabled {
+				disabled
+			}
 			if p.Error != "" {
 				aria-invalid="true"
 			}
@@ -147,7 +177,9 @@ templ settingsCheckbox(p primitive.CheckboxProps) {
 				aria-describedby={ settingsDescribedBy(p.ID, p.Help != "", p.Error != "") }
 			}
 		/>
-		<input type="hidden" name={ p.Name } value="false"/>
+		if !p.Disabled {
+			<input type="hidden" name={ p.Name } value="false"/>
+		}
 		<label class="cx-label" for={ p.ID }>{ p.Label }</label>
 		if p.Help != "" {
 			<p id={ p.ID + "-help" } class="cx-help">{ p.Help }</p>

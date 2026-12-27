@@ -212,7 +212,7 @@ func TestSettingsPageUnauthenticatedAndAuthorization(t *testing.T) {
 }
 
 func TestSettingsPageRenderAndNavigation(t *testing.T) {
-	env := newSettingsPageEnv(t, settingsPageAuthorizer{read: true, update: false})
+	env := newSettingsPageEnv(t, settingsPageAuthorizer{read: true, update: true})
 	rec := env.request(http.MethodGet, "/admin/settings", nil, nil, true)
 	body := rec.Body.String()
 	if rec.Code != http.StatusOK || !strings.Contains(body, "<!doctype html>") {
@@ -283,11 +283,118 @@ func TestSettingsPageRenderAndNavigation(t *testing.T) {
 		!strings.Contains(zhRec.Body.String(), "系统设置") || !strings.Contains(zhRec.Body.String(), "版本 2") {
 		t.Fatalf("zh-CN settings page wrong: code=%d", zhRec.Code)
 	}
-	// 未知查询参数 422。
-	badQuery := env.request(http.MethodGet, "/admin/settings?evil=1", nil, nil, true)
-	if badQuery.Code != 422 || badQuery.Header().Get("HX-Trigger") != "" {
-		t.Fatalf("unknown query = %d", badQuery.Code)
+	// 精确路径激活态：侧栏导航在设置页与首页均只有一个 aria-current="page"。
+	if n := strings.Count(sidebarHTML(body), `aria-current="page"`); n != 1 ||
+		!strings.Contains(sidebarHTML(body), `href="/admin/settings" class="cx-nav-link cx-nav-active" aria-current="page"`) {
+		t.Fatalf("settings sidebar aria-current count = %d, html=%s", n, sidebarHTML(body))
 	}
+	homeRec := env.request(http.MethodGet, "/", nil, nil, true)
+	if homeRec.Code != 200 || strings.Count(sidebarHTML(homeRec.Body.String()), `aria-current="page"`) != 1 ||
+		!strings.Contains(sidebarHTML(homeRec.Body.String()), `href="/" class="cx-nav-link cx-nav-active" aria-current="page"`) {
+		t.Fatalf("home sidebar aria-current wrong: %s", sidebarHTML(homeRec.Body.String()))
+	}
+	// 空状态容器不带 cx-panel，避免空白带边框矩形，同时 role=alert/status 仍存在。
+	for _, want := range []string{
+		`id="settings-conflict" class="" role="alert"`,
+		`id="settings-notice" class="" role="status"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("empty panel not collapsed: %q", want)
+		}
+	}
+	// 未知查询参数与非法 saved 返回独立 422 校验错误页，不呈现空表单。
+	for _, target := range []string{"/admin/settings?evil=1", "/admin/settings?saved=bad"} {
+		badQuery := env.request(http.MethodGet, target, nil, nil, true)
+		if badQuery.Code != 422 || badQuery.Header().Get("HX-Trigger") != "" ||
+			strings.Contains(badQuery.Body.String(), `id="settings-form"`) ||
+			!strings.Contains(badQuery.Body.String(), `aria-current="page"`) {
+			t.Fatalf("%s = %d, body should be standalone 422 error page without empty settings form", target, badQuery.Code)
+		}
+	}
+}
+
+func TestSettingsPageReadOnlyView(t *testing.T) {
+	env := newSettingsPageEnv(t, settingsPageAuthorizer{read: true, update: false})
+	rec := env.request(http.MethodGet, "/admin/settings", nil, nil, true)
+	body := rec.Body.String()
+	formHTML := settingsFormHTML(body)
+	if rec.Code != 200 || !strings.Contains(formHTML, `id="settings-readonly-note"`) ||
+		strings.Contains(formHTML, `id="settings-save"`) ||
+		strings.Contains(formHTML, `name="version"`) ||
+		strings.Contains(formHTML, `name="_csrf"`) {
+		t.Fatalf("read-only view wrong: code=%d form=%.400s", rec.Code, formHTML)
+	}
+	for _, field := range []string{
+		"system_name", "default_locale", "registration_enabled",
+		"security.single_session", "security.otp_enabled", "modules.kubernetes",
+	} {
+		id := primitiveFieldID(field)
+		if !strings.Contains(formHTML, `id="`+id+`"`) {
+			t.Errorf("read-only field %q missing readable control", field)
+		}
+		if !strings.Contains(formHTML, `id="`+id+`"`+` name="`+field+`"`) ||
+			!disabledAttrForField(formHTML, id) {
+			t.Errorf("read-only field %q is not disabled", field)
+		}
+	}
+	// 只读用户即使绕过 UI 直接 POST 仍被后端 settings:update 门控拒绝。
+	view, _ := env.svc.Get(context.Background())
+	post := env.request(http.MethodPost, "/admin/settings", settingsFormValues(view, "Forbidden Edit", "en", false), htmxPartialHeaders, true)
+	if post.Code != http.StatusForbidden || post.Header().Get("HX-Trigger") != "" {
+		t.Fatalf("read-only POST = %d", post.Code)
+	}
+	after, _ := env.svc.Get(context.Background())
+	if after.SystemName != view.SystemName || after.Version != view.Version {
+		t.Fatal("read-only POST mutated settings")
+	}
+}
+
+func primitiveFieldID(field string) string {
+	var b strings.Builder
+	for _, r := range field {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return "settings-form-" + b.String()
+}
+
+func sidebarHTML(body string) string {
+	start := strings.Index(body, `<aside class="cx-sidebar">`)
+	if start < 0 {
+		return ""
+	}
+	rest := body[start:]
+	end := strings.Index(rest, "</aside>")
+	if end < 0 {
+		return rest
+	}
+	return rest[:end]
+}
+
+func settingsFormHTML(body string) string {
+	start := strings.Index(body, `<form id="settings-form"`)
+	if start < 0 {
+		return ""
+	}
+	rest := body[start:]
+	end := strings.Index(rest, "</form>")
+	if end < 0 {
+		return rest
+	}
+	return rest[:end]
+}
+
+func disabledAttrForField(body, id string) bool {
+	idx := strings.Index(body, `id="`+id+`"`)
+	if idx < 0 {
+		return false
+	}
+	end := strings.Index(body[idx:], ">")
+	if end < 0 {
+		return false
+	}
+	return strings.Contains(body[idx:idx+end], " disabled")
 }
 
 func TestSettingsPageValidationCSRFAndContentType(t *testing.T) {
@@ -358,6 +465,15 @@ func TestSettingsPageValidationCSRFAndContentType(t *testing.T) {
 		!strings.Contains(fb, `value="X"`) || !strings.Contains(fb, `aria-invalid="true"`) ||
 		!strings.Contains(fb, `data-field="default_locale"`) || fullInvalid.Header().Get("HX-Trigger") != "" {
 		t.Fatalf("full 422 wrong: code=%d body=%.600s", fullInvalid.Code, fb)
+	}
+	// 字段标签统一：整页 422 的模块字段错误也带本地化模块标签前缀。
+	modForm := settingsFormValues(view, "X", "en", false)
+	modForm.Set(settings.ModulePrefix+"helm", "maybe")
+	modInvalid := env.request(http.MethodPost, "/admin/settings", modForm, nil, true)
+	if modInvalid.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(modInvalid.Body.String(), `data-field="modules.helm"`) ||
+		!strings.Contains(modInvalid.Body.String(), "Helm: Invalid type.") {
+		t.Fatalf("full 422 module label missing: code=%d body=%.600s", modInvalid.Code, modInvalid.Body.String())
 	}
 }
 
@@ -451,5 +567,93 @@ func TestSettingsPageSaveConflictAndRefresh(t *testing.T) {
 	saved := env.request(http.MethodGet, "/admin/settings?saved=1", nil, nil, true)
 	if saved.Code != 200 || !strings.Contains(saved.Body.String(), "Settings saved (version 4).") {
 		t.Fatalf("saved notice wrong: code=%d body=%.400s", saved.Code, saved.Body.String())
+	}
+}
+
+// TestSettingsPageFullPageErrorsPreserveSubmittedVersion 回归复核阻塞项 1：
+// 非 htmx 422/409/428 必须保留用户提交的 version/ETag，不得推进为最新值造成静默覆盖；
+// 只有显式刷新载入权威快照后才允许成功写入。
+func TestSettingsPageFullPageErrorsPreserveSubmittedVersion(t *testing.T) {
+	env := newSettingsPageEnv(t, settingsPageAuthorizer{read: true, update: true})
+	initial, _ := env.svc.Get(context.Background())
+	if initial.Version != 2 {
+		t.Fatalf("initial version = %d, want 2", initial.Version)
+	}
+	external := "External Update"
+	if _, appErr := env.svc.Update(context.Background(), settings.UpdateInput{
+		ExpectedVersion: 2,
+		Patch:           settings.Patch{SystemName: &external},
+		ActorID:         "other-admin",
+	}); appErr != nil {
+		t.Fatalf("external update: %v", appErr)
+	}
+
+	// (a) 旧页面 version=2 非 htmx 422：保留 version=2 与用户输入。
+	invalid := settingsFormValues(initial, "Edited But Invalid", "fr", false)
+	r422 := env.request(http.MethodPost, "/admin/settings", invalid, nil, true)
+	if r422.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(r422.Body.String(), `name="version" value="2"`) ||
+		!strings.Contains(r422.Body.String(), `value="Edited But Invalid"`) ||
+		!strings.Contains(r422.Body.String(), `data-field="default_locale"`) {
+		t.Fatalf("full 422 advanced version: code=%d form=%s", r422.Code, settingsFormHTML(r422.Body.String()))
+	}
+	// 修正 locale 后沿用原提交版本 → 仍 409，不覆盖外部更新。
+	fixed := settingsFormValues(initial, "After 422 Fix", "en", false)
+	r422Then409 := env.request(http.MethodPost, "/admin/settings", fixed, nil, true)
+	if r422Then409.Code != http.StatusConflict ||
+		!strings.Contains(r422Then409.Body.String(), `name="version" value="2"`) ||
+		!strings.Contains(r422Then409.Body.String(), `data-current-version="3"`) {
+		t.Fatalf("full 422 fix should conflict: code=%d body=%.400s", r422Then409.Code, r422Then409.Body.String())
+	}
+	current, _ := env.svc.Get(context.Background())
+	if current.Version != 3 || current.SystemName != external {
+		t.Fatalf("full 422 fix silently overwrote external update: %+v", current)
+	}
+
+	// (b) 旧页面 version=2 非 htmx 409：隐藏 version 仍为 2，再次提交仍 409。
+	stale := settingsFormValues(initial, "My Stale Edit", "en", false)
+	r409 := env.request(http.MethodPost, "/admin/settings", stale, nil, true)
+	if r409.Code != http.StatusConflict ||
+		!strings.Contains(r409.Body.String(), `name="version" value="2"`) ||
+		!strings.Contains(r409.Body.String(), `data-conflict-kind="version_conflict"`) ||
+		!strings.Contains(r409.Body.String(), `data-current-version="3"`) {
+		t.Fatalf("full 409 advanced version: code=%d form=%s", r409.Code, settingsFormHTML(r409.Body.String()))
+	}
+	retry409 := env.request(http.MethodPost, "/admin/settings", stale, nil, true)
+	if retry409.Code != http.StatusConflict || !strings.Contains(retry409.Body.String(), `name="version" value="2"`) {
+		t.Fatalf("full 409 second submit = %d, want 409 with version 2", retry409.Code)
+	}
+	// (c) 428 缺失 version：保留 version=0，再提交仍 428。
+	noVersion := settingsFormValues(initial, "No Version", "en", false)
+	noVersion.Del("version")
+	r428 := env.request(http.MethodPost, "/admin/settings", noVersion, nil, true)
+	if r428.Code != http.StatusPreconditionRequired ||
+		!strings.Contains(r428.Body.String(), `name="version" value="0"`) ||
+		!strings.Contains(r428.Body.String(), `data-conflict-kind="precondition_required"`) {
+		t.Fatalf("full 428 advanced version: code=%d form=%s", r428.Code, settingsFormHTML(r428.Body.String()))
+	}
+	retry428 := env.request(http.MethodPost, "/admin/settings", noVersion, nil, true)
+	if retry428.Code != http.StatusPreconditionRequired {
+		t.Fatalf("full 428 second submit = %d, want 428", retry428.Code)
+	}
+	current, _ = env.svc.Get(context.Background())
+	if current.Version != 3 || current.SystemName != external {
+		t.Fatalf("conflict/precondition silently overwrote external update: %+v", current)
+	}
+
+	// (d) 显式刷新后载入权威快照（version=3），再提交才 303 成功写入。
+	refresh := env.request(http.MethodGet, page.SettingsRefreshPath, nil, htmxPartialHeaders, true)
+	if refresh.Code != 200 || !strings.Contains(refresh.Body.String(), `name="version" value="3"`) ||
+		!strings.Contains(refresh.Body.String(), `value="External Update"`) {
+		t.Fatalf("explicit refresh did not load authoritative snapshot: code=%d body=%.400s", refresh.Code, refresh.Body.String())
+	}
+	latest, _ := env.svc.Get(context.Background())
+	ok := env.request(http.MethodPost, "/admin/settings", settingsFormValues(latest, "After Refresh", "en", false), nil, true)
+	if ok.Code != http.StatusSeeOther || ok.Header().Get("Location") != "/admin/settings?saved=1" {
+		t.Fatalf("post-refresh save = %d Location=%q", ok.Code, ok.Header().Get("Location"))
+	}
+	after, _ := env.svc.Get(context.Background())
+	if after.Version != 4 || after.SystemName != "After Refresh" {
+		t.Fatalf("post-refresh state = %+v", after)
 	}
 }

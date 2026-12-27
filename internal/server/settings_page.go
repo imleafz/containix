@@ -244,12 +244,7 @@ func sortedFormKeys(form url.Values) []string {
 }
 
 func settingsFieldLabels(locale string) map[string]string {
-	labels := page.SettingsFieldLabels(locale)
-	for _, key := range settings.KnownModuleShortKeys() {
-		labels["modules."+strings.TrimPrefix(key, settings.ModulePrefix)] = i18n.TFor(locale, "settings.module."+strings.TrimPrefix(key, settings.ModulePrefix))
-	}
-	labels["version"] = i18n.TFor(locale, "settings.version", i18n.Vars{"version": "1"})
-	return labels
+	return page.SettingsFieldLabels(locale, settings.KnownModuleShortKeys()...)
 }
 
 func settingsValuesFromView(view settings.View) page.SettingsValues {
@@ -273,8 +268,18 @@ func settingsValuesFromView(view settings.View) page.SettingsValues {
 	}
 }
 
-func applySettingsEcho(values page.SettingsValues, echo settingsFormEcho) page.SettingsValues {
+// applySettingsEcho 保留用户提交字段与提交的 version/ETag：
+// 整页 422/409/428 回退绝不推进隐藏 version 为最新值，避免无刷新的静默覆盖；
+// 只有显式刷新片段或保存成功后才使用权威快照的新版本。
+func applySettingsEcho(values page.SettingsValues, echo settingsFormEcho, submittedVersion int64) page.SettingsValues {
 	out := values
+	if submittedVersion > 0 {
+		out.Version = submittedVersion
+		out.ETag = settings.FormatETag(submittedVersion)
+	} else {
+		out.Version = 0
+		out.ETag = settings.FormatETag(0)
+	}
 	out.SystemName = echo.SystemName
 	out.DefaultLocale = echo.DefaultLocale
 	out.RegistrationEnabled = echo.RegistrationEnabled
@@ -299,6 +304,17 @@ func settingsShell(d uiDeps, w http.ResponseWriter, r *http.Request, ctx context
 		{Label: i18n.TFor(locale, "nav.settings")},
 	}
 	return shell
+}
+
+func settingsInput(d uiDeps, w http.ResponseWriter, r *http.Request, ctx context.Context, locale string, values page.SettingsValues, fields []core.FieldError, conflict *page.SettingsConflictView, notice string) page.SettingsInput {
+	return page.SettingsInput{
+		Shell:       settingsShell(d, w, r, ctx, locale),
+		Values:      values,
+		FieldErrors: fields,
+		Conflict:    conflict,
+		Notice:      notice,
+		CanUpdate:   d.canUpdateSettings(r),
+	}
 }
 
 func settingsSavedParam(r *http.Request) (bool, []core.FieldError) {
@@ -333,7 +349,8 @@ func uiSettingsGetHandler(d uiDeps, svc *settings.Service, log *slog.Logger) htt
 		ctx := i18n.WithLocale(r.Context(), locale)
 		ctx = i18n.WithDefaultLocale(ctx, d.brand.DefaultLocale)
 		if len(queryFields) > 0 {
-			writeSettingsPageValidation(w, r, ctx, d, nil, queryFields)
+			// 独立 422 校验错误页，不渲染空表单。
+			httpx.WriteError(w, r, core.ValidationError(queryFields...), httpx.RequestID(r.Context()))
 			return
 		}
 		if svc == nil {
@@ -354,11 +371,7 @@ func uiSettingsGetHandler(d uiDeps, svc *settings.Service, log *slog.Logger) htt
 		if saved {
 			notice = i18n.T(ctx, "settings.saved", i18n.Vars{"version": strconv.FormatInt(view.Version, 10)})
 		}
-		vm := page.BuildSettingsViewModel(page.SettingsInput{
-			Shell:  shell,
-			Values: settingsValuesFromView(view),
-			Notice: notice,
-		})
+		vm := page.BuildSettingsViewModel(settingsInput(d, w, r, ctx, locale, settingsValuesFromView(view), nil, nil, notice))
 		if err := htmxresp.RenderDual(ctx, w, r, page.SettingsPage(vm), page.SettingsFragment(vm)); err != nil {
 			log.Error("render settings page failed", "event", "page.render_failed", "error_class", "render_failed")
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
@@ -385,10 +398,7 @@ func uiSettingsFragmentHandler(d uiDeps, svc *settings.Service, log *slog.Logger
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 			return
 		}
-		vm := page.BuildSettingsViewModel(page.SettingsInput{
-			Shell:  shell,
-			Values: settingsValuesFromView(view),
-		})
+		vm := page.BuildSettingsViewModel(settingsInput(d, w, r, ctx, locale, settingsValuesFromView(view), nil, nil, ""))
 		if htmxresp.IsPartial(r) {
 			err := htmxresp.WritePartials(ctx, w, http.StatusOK, nil, []htmxresp.Partial{
 				{Target: "#" + page.SettingsFormID, Swap: "outerHTML", Content: page.SettingsFormFragment(vm)},
@@ -412,7 +422,7 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 		ctx := i18n.WithLocale(r.Context(), locale)
 		ctx = i18n.WithDefaultLocale(ctx, d.brand.DefaultLocale)
 		if r.URL != nil && r.URL.RawQuery != "" {
-			writeSettingsPageValidation(w, r, ctx, d, nil, []core.FieldError{{Field: "query", Code: core.FieldUnknownParameter}})
+			httpx.WriteError(w, r, core.ValidationError(core.FieldError{Field: "query", Code: core.FieldUnknownParameter}), httpx.RequestID(r.Context()))
 			return
 		}
 		principal, ok := httpx.PrincipalFromContext(r.Context())
@@ -450,17 +460,18 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 			return
 		}
-		baseValues := applySettingsEcho(settingsValuesFromView(current), parsed.Echo)
+		baseValues := applySettingsEcho(settingsValuesFromView(current), parsed.Echo, parsed.Version)
+		canUpdate := d.canUpdateSettings(r)
 
 		// 合并传输层字段错误（未知字段/重复/类型）与 service 共用校验规则的结果，
 		// 与 JSON API 422 VALIDATION_ERROR 字段集合一致，且不提前截断。
 		fields := core.NormalizeFieldErrors(append(append([]core.FieldError(nil), parsed.Fields...), settings.ValidatePatch(current, parsed.Patch)...))
 		if len(fields) > 0 {
-			writeSettingsPageValidation(w, r, ctx, d, &baseValues, fields)
+			writeSettingsPageValidation(w, r, ctx, d, baseValues, canUpdate, fields)
 			return
 		}
 		if parsed.VersionInvalid || !parsed.VersionPresent {
-			writeSettingsConflict(w, r, ctx, d, baseValues, page.SettingsConflictPrecondition, parsed.Version, current.Version)
+			writeSettingsConflict(w, r, ctx, d, baseValues, canUpdate, page.SettingsConflictPrecondition, parsed.Version, current.Version)
 			return
 		}
 
@@ -470,7 +481,7 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 		}
 		expectedVersion, present, ifMatchErr := settings.ParseIfMatchVersion([]string{settings.FormatETag(parsed.Version)})
 		if ifMatchErr != nil || !present {
-			writeSettingsConflict(w, r, ctx, d, baseValues, page.SettingsConflictPrecondition, parsed.Version, current.Version)
+			writeSettingsConflict(w, r, ctx, d, baseValues, canUpdate, page.SettingsConflictPrecondition, parsed.Version, current.Version)
 			return
 		}
 		updated, appErr := svc.Update(ctx, settings.UpdateInput{
@@ -484,7 +495,7 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 		if appErr != nil {
 			switch appErr.Code {
 			case core.CodeValidationError:
-				writeSettingsPageValidation(w, r, ctx, d, &baseValues, appErr.Fields)
+				writeSettingsPageValidation(w, r, ctx, d, baseValues, canUpdate, appErr.Fields)
 			case core.CodeVersionConflict:
 				currentVersion := current.Version
 				var rawVersion any
@@ -499,7 +510,7 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 				if latest, ok := rawVersion.(int64); ok && latest > 0 {
 					currentVersion = latest
 				}
-				writeSettingsConflict(w, r, ctx, d, baseValues, page.SettingsConflictVersion, parsed.Version, currentVersion)
+				writeSettingsConflict(w, r, ctx, d, baseValues, canUpdate, page.SettingsConflictVersion, parsed.Version, currentVersion)
 			default:
 				httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
 			}
@@ -520,11 +531,7 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 			return
 		}
-		vm := page.BuildSettingsViewModel(page.SettingsInput{
-			Shell:  shell,
-			Values: settingsValuesFromView(updated),
-			Notice: toastMsg,
-		})
+		vm := page.BuildSettingsViewModel(settingsInput(d, w, r, ctx, locale, settingsValuesFromView(updated), nil, nil, toastMsg))
 		err = htmxresp.WritePartials(ctx, w, http.StatusOK, nil, []htmxresp.Partial{
 			{Target: "#" + page.SettingsFormID, Swap: "outerHTML", Content: page.SettingsFormFragment(vm)},
 			{Target: "#" + page.SettingsConflictID, Swap: "outerHTML", Content: page.SettingsEmptyConflictFragment()},
@@ -537,68 +544,60 @@ func uiSettingsPostHandler(d uiDeps, svc *settings.Service, log *slog.Logger) ht
 	}
 }
 
-func writeSettingsPageValidation(w http.ResponseWriter, r *http.Request, ctx context.Context, d uiDeps, values *page.SettingsValues, fields []core.FieldError) {
+func writeSettingsPageValidation(w http.ResponseWriter, r *http.Request, ctx context.Context, d uiDeps, values page.SettingsValues, canUpdate bool, fields []core.FieldError) {
+	locale := i18n.LocaleFromContext(ctx)
 	if htmxresp.IsPartial(r) {
-		if err := htmxresp.WriteValidation(ctx, w, r, page.SettingsFormID, fields, settingsFieldLabels(i18n.LocaleFromContext(ctx))); err != nil {
+		if err := htmxresp.WriteValidation(ctx, w, r, page.SettingsFormID, fields, settingsFieldLabels(locale)); err != nil {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 		}
 		return
 	}
-	// 非 htmx 整页 422：保留非秘密用户输入与字段级错误关联。
-	shell := settingsShell(d, w, r, ctx, i18n.LocaleFromContext(ctx))
+	// 非 htmx 整页 422：保留非秘密用户输入、字段级错误关联与提交的 version。
+	shell := settingsShell(d, w, r, ctx, locale)
 	if shell.CSRF == "" {
 		httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 		return
 	}
-	v := page.SettingsValues{}
-	if values != nil {
-		v = *values
-	}
 	vm := page.BuildSettingsViewModel(page.SettingsInput{
 		Shell:       shell,
-		Values:      v,
+		Values:      values,
 		FieldErrors: fields,
+		CanUpdate:   canUpdate,
 	})
 	if err := htmxresp.Render(ctx, w, http.StatusUnprocessableEntity, page.SettingsPage(vm)); err != nil {
 		httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 	}
 }
 
-func writeSettingsConflict(w http.ResponseWriter, r *http.Request, ctx context.Context, d uiDeps, values page.SettingsValues, kind page.SettingsConflictKind, submitted, current int64) {
+func writeSettingsConflict(w http.ResponseWriter, r *http.Request, ctx context.Context, d uiDeps, values page.SettingsValues, canUpdate bool, kind page.SettingsConflictKind, submitted, current int64) {
 	conflict := &page.SettingsConflictView{
 		Kind:             kind,
 		SubmittedVersion: submitted,
 		CurrentVersion:   current,
 	}
+	locale := i18n.LocaleFromContext(ctx)
+	status := http.StatusConflict
+	if kind == page.SettingsConflictPrecondition {
+		status = http.StatusPreconditionRequired
+	}
 	if htmxresp.IsPartial(r) {
-		vm := page.BuildSettingsViewModel(page.SettingsInput{
-			Shell:    settingsShell(d, w, r, ctx, i18n.LocaleFromContext(ctx)),
-			Values:   values,
-			Conflict: conflict,
-		})
-		status := http.StatusConflict
-		if kind == page.SettingsConflictPrecondition {
-			status = http.StatusPreconditionRequired
-		}
+		vm := page.BuildSettingsViewModel(settingsInput(d, w, r, ctx, locale, values, nil, conflict, ""))
 		if err := htmxresp.Render(ctx, w, status, page.SettingsConflictFragment(vm)); err != nil {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 		}
 		return
 	}
-	shell := settingsShell(d, w, r, ctx, i18n.LocaleFromContext(ctx))
+	shell := settingsShell(d, w, r, ctx, locale)
 	if shell.CSRF == "" {
 		httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 		return
 	}
 	vm := page.BuildSettingsViewModel(page.SettingsInput{
-		Shell:    shell,
-		Values:   values,
-		Conflict: conflict,
+		Shell:     shell,
+		Values:    values,
+		Conflict:  conflict,
+		CanUpdate: canUpdate,
 	})
-	status := http.StatusConflict
-	if kind == page.SettingsConflictPrecondition {
-		status = http.StatusPreconditionRequired
-	}
 	if err := htmxresp.Render(ctx, w, status, page.SettingsPage(vm)); err != nil {
 		httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 	}

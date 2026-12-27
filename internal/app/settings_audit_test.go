@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/imleafz/containix/internal/config"
+	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/testutil/testdb"
@@ -58,5 +59,24 @@ func TestNewWithStoreSettingsAuditRecorderWritesSameTransaction(t *testing.T) {
 	}
 	if strings.Contains(details, name) {
 		t.Errorf("audit details must not include field values: %s", details)
+	}
+	// 成功指标经 audit.Writer.Commit 在真正提交后计数一次（失败/回滚不计数）。
+	exposed := a.srv.Metrics().Registry.Expose()
+	if !strings.Contains(exposed, `containix_audit_writes_total{outcome="success"} 1`) {
+		t.Fatalf("audit success metric missing or wrong: %s", exposed)
+	}
+	// 版本冲突回滚不应计数成功审计写入。
+	_, conflictErr := a.Settings().Update(context.Background(), settings.UpdateInput{
+		ExpectedVersion: 1,
+		Patch:           settings.Patch{SystemName: &name},
+		ActorType:       "user",
+		ActorID:         "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a10",
+		RouteID:         "page.admin.settings.post",
+	})
+	if conflictErr == nil || conflictErr.Code != core.CodeVersionConflict {
+		t.Fatalf("expected version conflict, got %v", conflictErr)
+	}
+	if exposed := a.srv.Metrics().Registry.Expose(); !strings.Contains(exposed, `containix_audit_writes_total{outcome="success"} 1`) {
+		t.Fatalf("rolled-back update inflated audit success metric: %s", exposed)
 	}
 }

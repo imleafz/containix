@@ -20,29 +20,42 @@ import (
 	"github.com/imleafz/containix/internal/ui/page"
 )
 
-type settingsE2EAuthorizer struct{}
+type settingsE2EAuthorizer struct {
+	viewerID string
+}
 
-func (settingsE2EAuthorizer) Authorize(_ context.Context, _ *http.Request, meta httpx.RouteMeta, _ httpx.Principal) error {
+func (a settingsE2EAuthorizer) Authorize(_ context.Context, _ *http.Request, meta httpx.RouteMeta, principal httpx.Principal) error {
 	switch meta.Permission {
-	case "settings:read", "settings:update":
+	case "settings:read":
 		return nil
+	case "settings:update":
+		if principal.ActorID != a.viewerID {
+			return nil
+		}
 	}
 	return core.New(core.CodeForbidden)
 }
 
-func (settingsE2EAuthorizer) AccessSurface(_ context.Context, _ *http.Request, _ httpx.ScopeSelection, _ httpx.Principal) (httpx.AccessSurfaceDecision, error) {
+func (a settingsE2EAuthorizer) AccessSurface(_ context.Context, _ *http.Request, _ httpx.ScopeSelection, principal httpx.Principal) (httpx.AccessSurfaceDecision, error) {
+	perms := []string{"settings:read"}
+	if principal.ActorID != a.viewerID {
+		perms = append(perms, "settings:update")
+	}
 	return httpx.AccessSurfaceDecision{
 		HasPlatformRole: true,
 		ScopeAllowed:    true,
-		Permissions:     []string{"settings:read", "settings:update"},
+		Permissions:     perms,
 	}, nil
 }
 
 type settingsBrowserFixture struct {
-	Fixture  *Fixture
-	Settings *settings.Service
-	session  string
-	csrf     string
+	Fixture       *Fixture
+	Settings      *settings.Service
+	adminSession  string
+	adminCSRF     string
+	viewerID      string
+	viewerSession string
+	viewerCSRF    string
 }
 
 func newSettingsBrowserFixture(t *testing.T) settingsBrowserFixture {
@@ -75,31 +88,52 @@ func newSettingsBrowserFixture(t *testing.T) settingsBrowserFixture {
 	}); appErr != nil {
 		t.Fatalf("register first admin: %v", appErr)
 	}
+	viewerReg, appErr := identitySvc.Register(context.Background(), identity.RegisterInput{
+		Email: "viewer@example.com", Password: "correct horse battery staple", DisplayName: "Viewer",
+	})
+	if appErr != nil || viewerReg.FirstUser {
+		t.Fatalf("register viewer: %v first=%v", appErr, viewerReg.FirstUser)
+	}
 	f := NewAppFixture(t, WithRealAssets(), WithServerOptions(
 		server.WithDB(st),
 		server.WithSettingsService(settingsSvc),
 		server.WithIdentity(identitySvc),
-		server.WithGateServices(httpx.GateServices{Authorizer: settingsE2EAuthorizer{}}),
+		server.WithGateServices(httpx.GateServices{Authorizer: settingsE2EAuthorizer{viewerID: viewerReg.User.ID}}),
 	))
-	login, appErr := identitySvc.Login(context.Background(), "admin@example.com", "correct horse battery staple")
-	if appErr != nil || login.Session == nil {
-		t.Fatalf("login: %v", appErr)
+	adminLogin, appErr := identitySvc.Login(context.Background(), "admin@example.com", "correct horse battery staple")
+	if appErr != nil || adminLogin.Session == nil {
+		t.Fatalf("admin login: %v", appErr)
+	}
+	viewerLogin, appErr := identitySvc.Login(context.Background(), "viewer@example.com", "correct horse battery staple")
+	if appErr != nil || viewerLogin.Session == nil {
+		t.Fatalf("viewer login: %v", appErr)
 	}
 	return settingsBrowserFixture{
-		Fixture:  f,
-		Settings: settingsSvc,
-		session:  login.Session.Token,
-		csrf:     identity.SessionCSRFToken(login.Session.Token),
+		Fixture:       f,
+		Settings:      settingsSvc,
+		adminSession:  adminLogin.Session.Token,
+		adminCSRF:     identity.SessionCSRFToken(adminLogin.Session.Token),
+		viewerID:      viewerReg.User.ID,
+		viewerSession: viewerLogin.Session.Token,
+		viewerCSRF:    identity.SessionCSRFToken(viewerLogin.Session.Token),
 	}
 }
 
-// loginBrowser 将登录会话与会话派生 CSRF Cookie 注入真实 Chrome（__Host- 属性）。
+// loginBrowser 将登录会话、会话派生 CSRF 与固定 en locale Cookie 注入真实 Chrome（__Host- 属性）。
 func (e settingsBrowserFixture) loginBrowser(b *Browser) {
+	e.setBrowserCookies(b, e.adminSession, e.adminCSRF)
+}
+
+func (e settingsBrowserFixture) loginBrowserAsViewer(b *Browser) {
+	e.setBrowserCookies(b, e.viewerSession, e.viewerCSRF)
+}
+
+func (e settingsBrowserFixture) setBrowserCookies(b *Browser, session, csrf string) {
 	b.Do(chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 		params := []*network.CookieParam{
 			{
 				Name:     identity.SessionCookieName,
-				Value:    e.session,
+				Value:    session,
 				URL:      e.Fixture.URL,
 				Path:     "/",
 				Secure:   true,
@@ -108,7 +142,7 @@ func (e settingsBrowserFixture) loginBrowser(b *Browser) {
 			},
 			{
 				Name:     identity.CSRFCookieName,
-				Value:    e.csrf,
+				Value:    csrf,
 				URL:      e.Fixture.URL,
 				Path:     "/",
 				Secure:   true,
@@ -131,7 +165,7 @@ func (e settingsBrowserFixture) loginBrowser(b *Browser) {
 
 // TestSettingsPageFlow 用真实 Chrome 验证 #70 设置页关键流程：
 // 已登录会话打开、常规字段/模块开关保存成功（HX-Trigger Toast）、422 字段错误聚焦与 ARIA 关联、
-// 409 VERSION_CONFLICT 刷新提示与显式刷新动作、严格 CSP 零违规。
+// 409 VERSION_CONFLICT 刷新提示与显式刷新动作、严格 CSP 零违规与空面板折叠。
 func TestSettingsPageFlow(t *testing.T) {
 	env := newSettingsBrowserFixture(t)
 	b := NewBrowser(t)
@@ -141,7 +175,7 @@ func TestSettingsPageFlow(t *testing.T) {
 	b.WaitVisible("#settings-form")
 	b.WaitPredicate(`document.documentElement.dataset.uiReady === 'true'`)
 
-	// 初始状态：8 个模块开关均默认关闭，隐藏版本为 2，CSRF 继承头已由服务端渲染。
+	// 初始状态：8 个模块开关均默认关闭，隐藏版本为 2，CSRF 继承头已由服务端渲染，空容器不带面板边框。
 	if got := b.EvalInt(`Number(document.querySelector('#settings-form input[name=version]')?.value || 0)`); got != 2 {
 		t.Fatalf("initial version = %d, want 2", got)
 	}
@@ -154,6 +188,13 @@ func TestSettingsPageFlow(t *testing.T) {
 	hasStyle := b.EvalBool(`Array.from(document.querySelectorAll('[style]')).some((el) => !el.closest('.cm-editor'))`)
 	if !strings.Contains(csrfHeader, "X-CSRF-Token") || hasStyle {
 		t.Fatalf("initial CSP/CSRF state wrong: csrf=%q hasStyle=%v", csrfHeader, hasStyle)
+	}
+	if b.EvalBool(`getComputedStyle(document.querySelector('#settings-conflict')).borderTopWidth !== '0px'`) ||
+		b.EvalBool(`getComputedStyle(document.querySelector('#settings-notice')).borderTopWidth !== '0px'`) {
+		t.Fatal("empty conflict/notice containers must not render a visible panel border")
+	}
+	if n := b.EvalInt(`document.querySelectorAll('nav[aria-label="Main navigation"] [aria-current="page"]').length`); n != 1 {
+		t.Fatalf("sidebar aria-current count = %d, want 1", n)
 	}
 
 	// 监听 2xx toast 事件；409/422 不得触发。
@@ -174,6 +215,14 @@ func TestSettingsPageFlow(t *testing.T) {
 	if focused := b.EvalString(`document.activeElement?.id || ''`); focused != "settings-notice" {
 		t.Fatalf("focus after successful settings save = %q, want settings-notice", focused)
 	}
+	if !b.EvalBool(`document.querySelector('#settings-form input[name="modules.kubernetes"]')?.checked === true`) ||
+		!b.EvalBool(`document.querySelector('#settings-form input[name="security.single_session"]')?.checked === true`) ||
+		!b.EvalBool(`document.querySelector('#settings-form input[name="security.otp_enabled"]')?.checked === false`) {
+		t.Fatal("saved switches not reflected in authoritative form")
+	}
+	if b.EvalInt(`window.__settingsToasts || 0`) < 1 || !strings.Contains(b.Text("#toast-region"), "Settings saved (version 3).") {
+		t.Fatalf("success toast missing: count=%d text=%q", b.EvalInt(`window.__settingsToasts || 0`), b.Text("#toast-region"))
+	}
 	view, appErr := env.Settings.Get(context.Background())
 	if appErr != nil || view.Version != 3 || view.SystemName != "Containix Ops" || view.DefaultLocale != "zh-CN" ||
 		!view.Security.SingleSession || view.Security.OTPEnabled {
@@ -181,20 +230,10 @@ func TestSettingsPageFlow(t *testing.T) {
 	}
 	k8s, _ := view.Modules.Enabled("modules.kubernetes")
 	if !k8s {
-		t.Fatalf("kubernetes module not enabled: modules=%+v", view.Modules)
-	}
-	k8sChecked := b.EvalBool(`document.querySelector('#settings-form input[name="modules.kubernetes"]')?.checked === true`)
-	singleChecked := b.EvalBool(`document.querySelector('#settings-form input[name="security.single_session"]')?.checked === true`)
-	otpUnchecked := b.EvalBool(`document.querySelector('#settings-form input[name="security.otp_enabled"]')?.checked === false`)
-	if !k8sChecked || !singleChecked || !otpUnchecked {
-		t.Fatalf("saved switches not reflected: k8s=%v single=%v otpOff=%v", k8sChecked, singleChecked, otpUnchecked)
-	}
-	if b.EvalInt(`window.__settingsToasts || 0`) < 1 || !strings.Contains(b.Text("#toast-region"), "Settings saved (version 3).") {
-		t.Fatalf("success toast missing: count=%d text=%q", b.EvalInt(`window.__settingsToasts || 0`), b.Text("#toast-region"))
+		t.Fatal("kubernetes module not enabled")
 	}
 
-	// 2) 422 校验错误：提交仅空白的 system_name（通过浏览器 required 但被 service 判为必填），
-	// 错误汇总交换、aria-invalid、焦点落到错误汇总。
+	// 2) 422 校验错误：提交仅空白的 system_name，错误汇总交换、aria-invalid、焦点落到错误汇总。
 	b.SetValue("#settings-form-system_name", "   ")
 	b.Click("#settings-save")
 	b.WaitPredicate(`document.querySelector('#settings-form-errors')?.textContent.includes('Please correct the following errors') === true`)
@@ -238,15 +277,126 @@ func TestSettingsPageFlow(t *testing.T) {
 	}
 
 	// 4) 显式刷新载入权威快照并清空冲突提示。
+	b.WaitVisible("#settings-conflict-refresh")
 	b.Click("#settings-conflict-refresh")
 	b.WaitPredicate(`document.querySelector('#settings-form input[name=version]')?.value === '4'`)
 	if b.EvalString(`document.querySelector('#settings-form-system_name')?.value || ''`) != externalName ||
-		strings.TrimSpace(b.Text("#settings-conflict")) != "" {
+		strings.TrimSpace(b.Text("#settings-conflict")) != "" ||
+		b.EvalBool(`getComputedStyle(document.querySelector('#settings-conflict')).borderTopWidth !== '0px'`) {
 		t.Fatalf("refresh did not load authoritative snapshot: name=%q conflict=%q",
 			b.EvalString(`document.querySelector('#settings-form-system_name')?.value || ''`),
 			b.Text("#settings-conflict"))
 	}
 
 	b.Screenshot("settings-page-flow")
+	b.AssertNoProblems()
+}
+
+// TestSettingsPageFullPageConflictFlow 用真实 Chrome 验证非 htmx 全页 422/409 不推进隐藏 version、
+// 二次提交仍 409、显式刷新后才可成功保存（复核阻塞项 1）。
+func TestSettingsPageFullPageConflictFlow(t *testing.T) {
+	env := newSettingsBrowserFixture(t)
+	b := NewBrowser(t)
+	env.loginBrowser(b)
+
+	b.Navigate(env.Fixture.URL + page.SettingsAction)
+	b.WaitVisible("#settings-form")
+	b.WaitPredicate(`document.documentElement.dataset.uiReady === 'true'`)
+	// 移除 hx-post 使表单以原生非 htmx POST 提交，走整页 422/409 回退路径。
+	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
+
+	external := "External Update"
+	if _, appErr := env.Settings.Update(context.Background(), settings.UpdateInput{
+		ExpectedVersion: 2,
+		Patch:           settings.Patch{SystemName: &external},
+		ActorID:         "another-admin",
+	}); appErr != nil {
+		t.Fatalf("external update: %v", appErr)
+	}
+
+	// 1) 全页 422：隐藏 version 仍为提交的 2，非最新 3。
+	b.SetValue("#settings-form-system_name", "   ")
+	b.Click("#settings-save")
+	b.WaitPredicate(`document.querySelector('#settings-form-errors')?.textContent.includes('Please correct the following errors') === true`)
+	if got := b.EvalInt(`Number(document.querySelector('#settings-form input[name=version]')?.value || 0)`); got != 2 {
+		t.Fatalf("full 422 advanced hidden version to %d", got)
+	}
+	// 2) 修正字段后仍按原 version=2 判 409。
+	b.SetValue("#settings-form-system_name", "After 422 Fix")
+	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
+	b.Click("#settings-save")
+	b.WaitPredicate(`document.querySelector('#settings-conflict')?.dataset.conflictKind === 'version_conflict'`)
+	if got := b.EvalInt(`Number(document.querySelector('#settings-form input[name=version]')?.value || 0)`); got != 2 ||
+		b.EvalString(`document.querySelector('#settings-conflict')?.dataset.currentVersion || ''`) != "3" {
+		t.Fatalf("full 409 version state wrong: hidden=%d current=%q", got,
+			b.EvalString(`document.querySelector('#settings-conflict')?.dataset.currentVersion || ''`))
+	}
+	// 3) 再次原生提交仍 409，不覆盖外部更新。
+	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
+	b.Click("#settings-save")
+	b.WaitPredicate(`document.querySelector('#settings-conflict')?.dataset.conflictKind === 'version_conflict'`)
+	latest, _ := env.Settings.Get(context.Background())
+	if latest.Version != 3 || latest.SystemName != external {
+		t.Fatalf("full page conflict silently overwrote external update: %+v", latest)
+	}
+	// 4) 显式刷新载入 version=3 权威快照后，原生提交 303 PRG 成功。
+	b.WaitVisible("#settings-conflict-refresh")
+	b.Click("#settings-conflict-refresh")
+	b.WaitPredicate(`document.querySelector('#settings-form input[name=version]')?.value === '3'`)
+	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
+	b.SetValue("#settings-form-system_name", "After Refresh")
+	b.Click("#settings-save")
+	b.WaitPredicate(`document.querySelector('#settings-notice')?.textContent.includes('Settings saved (version 4).') === true`)
+	after, _ := env.Settings.Get(context.Background())
+	if after.Version != 4 || after.SystemName != "After Refresh" {
+		t.Fatalf("post-refresh state = %+v", after)
+	}
+	b.AssertNoProblems()
+}
+
+// TestSettingsPageReadOnlyFlow 用真实 Chrome 验证 settings:read 只读角色：
+// 页面保留可读展示但无启用保存/可编辑控件，直接写入仍 403。
+func TestSettingsPageReadOnlyFlow(t *testing.T) {
+	env := newSettingsBrowserFixture(t)
+	b := NewBrowser(t)
+	env.loginBrowserAsViewer(b)
+
+	b.Navigate(env.Fixture.URL + page.SettingsAction)
+	b.WaitVisible("#settings-form")
+	b.WaitPredicate(`document.documentElement.dataset.uiReady === 'true'`)
+	if !b.EvalBool(`document.querySelector('#settings-readonly-note') !== null`) ||
+		b.EvalBool(`document.querySelector('#settings-save') !== null`) ||
+		b.EvalBool(`document.querySelector('#settings-form input[name=version]') !== null`) ||
+		b.EvalBool(`document.querySelector('#settings-form input[name=_csrf]') !== null`) {
+		t.Fatal("read-only page still exposes editable form controls")
+	}
+	enabledControls := b.EvalInt(`Array.from(document.querySelectorAll('#settings-form input, #settings-form select, #settings-form button')).filter((el) => !el.disabled).length`)
+	if enabledControls != 0 {
+		t.Fatalf("read-only page has %d enabled controls, want 0", enabledControls)
+	}
+	if !b.EvalBool(`document.querySelector('#settings-form-system_name')?.value === 'Containix'`) ||
+		!b.EvalBool(`document.querySelector('#settings-form input[name="modules.kubernetes"]')?.checked === false`) {
+		t.Fatal("read-only page lost readable current values")
+	}
+	// 绕过 UI 直接 POST 仍由网关 settings:update 权限拒绝。
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, env.Fixture.URL+page.SettingsAction, strings.NewReader("system_name=Hacked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: env.viewerSession})
+	req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: env.viewerCSRF})
+	resp, err := env.Fixture.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only direct POST = %d, want 403", resp.StatusCode)
+	}
+	latest, _ := env.Settings.Get(context.Background())
+	if latest.SystemName != "Containix" || latest.Version != 2 {
+		t.Fatalf("read-only direct POST mutated settings: %+v", latest)
+	}
 	b.AssertNoProblems()
 }
