@@ -5,6 +5,9 @@ import (
 	"testing"
 
 	"github.com/chromedp/chromedp"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/layout"
 )
 
 // TestUIFlow 用真实 Chrome（chromedp harness）验证 #45 基础 UI 关键流程：
@@ -32,9 +35,15 @@ func TestUIFlow(t *testing.T) {
 	}
 	t.Logf("initial Accept-Language locale skip link: %q", skipText)
 
-	// 先显式切到 en，再切到 zh-CN，验证无 locale 前缀 URL 下的服务端语言切换。
-	if !b.EvalBool(`(() => { const s = document.querySelector('#pref-locale'); s.value = 'en'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`) {
-		t.Fatal("failed to trigger locale en change")
+	// 先显式切到 en，再切到 zh-CN，验证无 locale 前缀 URL 下的服务端语言切换；
+	// 偏好表单提交会触发整页 303 重定向，必须等待新文档就绪后再进行下一次切换/交互。
+	b.WaitForPageReload(func() {
+		if !b.EvalBool(`(() => { const s = document.querySelector('#pref-locale'); s.value = 'en'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`) {
+			t.Fatal("failed to trigger locale en change")
+		}
+	})
+	if got := b.Cookie(i18n.CookieName); got != "en" {
+		t.Fatalf("locale cookie = %q, want en", got)
 	}
 	b.WaitPredicate(`document.documentElement.lang === 'en'`)
 	if enSkip := b.Text(".cx-skip-link"); enSkip != "Skip to main content" {
@@ -42,14 +51,24 @@ func TestUIFlow(t *testing.T) {
 	}
 
 	// 主题切换（渐进增强表单，小助手在 select change 时提交）。
-	if !b.EvalBool(`(() => { const s = document.querySelector('#pref-theme'); s.value = 'dark'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`) {
-		t.Fatal("failed to trigger theme change")
+	b.WaitForPageReload(func() {
+		if !b.EvalBool(`(() => { const s = document.querySelector('#pref-theme'); s.value = 'dark'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`) {
+			t.Fatal("failed to trigger theme change")
+		}
+	})
+	if got := b.Cookie(layout.ThemeCookie); got != "dark" {
+		t.Fatalf("theme cookie = %q, want dark", got)
 	}
 	b.WaitPredicate(`document.documentElement.dataset.theme === 'dark'`)
 
 	// 语言切换（无 locale 前缀 URL，服务端 cookie 决定文案）。
-	if !b.EvalBool(`(() => { const s = document.querySelector('#pref-locale'); s.value = 'zh-CN'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`) {
-		t.Fatal("failed to trigger locale zh-CN change")
+	b.WaitForPageReload(func() {
+		if !b.EvalBool(`(() => { const s = document.querySelector('#pref-locale'); s.value = 'zh-CN'; s.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`) {
+			t.Fatal("failed to trigger locale zh-CN change")
+		}
+	})
+	if got := b.Cookie(i18n.CookieName); got != "zh-CN" {
+		t.Fatalf("locale cookie = %q, want zh-CN", got)
 	}
 	b.WaitPredicate(`document.documentElement.lang === 'zh-CN'`)
 	if zhSkip := b.Text(".cx-skip-link"); zhSkip != "跳转到主内容" {
@@ -59,7 +78,8 @@ func TestUIFlow(t *testing.T) {
 	// 422 校验：htmx 定向交换错误容器、aria-invalid、焦点落到错误汇总。
 	b.SetValue("#demo-form-display_name", "a")
 	b.Click(`#demo-form button[type="submit"]`)
-	b.WaitPredicate(`document.querySelector('#demo-form-errors')?.textContent.includes('长度过短') === true`)
+	// 等待 htmx 交换与 after:swap 焦点/ARIA 清理回调全部生效后再断言最终状态。
+	b.WaitPredicate(`document.querySelector('#demo-form-errors')?.textContent.includes('长度过短') === true && document.querySelector('#demo-form-display_name')?.getAttribute('aria-invalid') === 'true' && document.activeElement?.id === 'demo-form-errors'`)
 	invalid := b.EvalString(`document.querySelector('#demo-form-display_name')?.getAttribute('aria-invalid') || ''`)
 	focused := b.EvalString(`document.activeElement?.id || ''`)
 	if invalid != "true" || focused != "demo-form-errors" {
@@ -72,7 +92,8 @@ func TestUIFlow(t *testing.T) {
 	}
 	b.SetValue("#demo-form-display_name", "Alice")
 	b.Click(`#demo-form button[type="submit"]`)
-	b.WaitPredicate(`document.querySelector('#demo-result')?.textContent.includes('你好，Alice！') === true`)
+	// HX-Trigger containix-toast 与多区域交换可能先后落地，等待两者及 ARIA/焦点清理全部完成。
+	b.WaitPredicate(`document.querySelector('#demo-result')?.textContent.includes('你好，Alice！') === true && (window.__toastCount || 0) >= 1 && (document.querySelector('#toast-region')?.textContent || '').includes('示例表单已保存') && !(document.querySelector('#demo-form [aria-invalid="true"]')) && document.activeElement?.id !== 'demo-form-errors'`)
 	toastCount := b.EvalInt(`window.__toastCount || 0`)
 	toastText := b.Text("#toast-region")
 	if toastCount < 1 || !strings.Contains(toastText, "示例表单已保存") {
