@@ -6,6 +6,7 @@ package api
 import (
 	"net/http"
 
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/identity"
@@ -19,6 +20,17 @@ const (
 	OperationVersion       = "getVersion"
 	RouteIDAccessSurface   = "api.access_surface.get"
 	OperationAccessSurface = "getAccessSurface"
+
+	RouteIDAuditList          = "api.audit.list"
+	OperationAuditList        = "listAuditLogs"
+	RouteIDAuditGet           = "api.audit.get"
+	OperationAuditGet         = "getAuditLog"
+	RouteIDAuditActions       = "api.audit.actions"
+	OperationAuditActions     = "listAuditActions"
+	RouteIDAuditResourceTypes = "api.audit.resource_types"
+	OperationAuditResource    = "listAuditResourceTypes"
+	RouteIDAuditExport        = "api.audit.export"
+	OperationAuditExport      = "exportAuditLogs"
 )
 
 // VersionRouteMeta 是 GET /api/v1/version 的路由元数据（API 契约 §8.4）。
@@ -59,29 +71,76 @@ var AccessSurfaceRouteMeta = httpx.RouteMeta{
 	Idempotency: httpx.MetaIdempotencyNone,
 }
 
+// 审计查询路由的共享元数据（AUD-01；平台 audit:read，只读不写成功审计）。
+func auditReadMeta(id, operationID, path string) httpx.RouteMeta {
+	return httpx.RouteMeta{
+		ID:          id,
+		OperationID: operationID,
+		Method:      http.MethodGet,
+		Path:        path,
+		Surface:     httpx.MetaSurfaceAPI,
+		Auth:        httpx.MetaAuthSessionOrAPIKey,
+		Module:      "",
+		Permission:  "audit:read",
+		Scope:       httpx.MetaScopePlatform,
+		CSRF:        httpx.MetaCSRFNone,
+		Elevation:   httpx.MetaElevationNone,
+		Audit:       []string{httpx.AuditTokenDenial},
+		RateLimit:   httpx.MetaRateLimitAPIDefault,
+		Concurrency: httpx.MetaConcurrencyNone,
+		Idempotency: httpx.MetaIdempotencyNone,
+	}
+}
+
+var (
+	AuditListRouteMeta          = auditReadMeta(RouteIDAuditList, OperationAuditList, "/api/v1/audit")
+	AuditGetRouteMeta           = auditReadMeta(RouteIDAuditGet, OperationAuditGet, "/api/v1/audit/{id}")
+	AuditActionsRouteMeta       = auditReadMeta(RouteIDAuditActions, OperationAuditActions, "/api/v1/audit/actions")
+	AuditResourceTypesRouteMeta = auditReadMeta(RouteIDAuditResourceTypes, OperationAuditResource, "/api/v1/audit/resource-types")
+	AuditExportRouteMeta        = auditReadMeta(RouteIDAuditExport, OperationAuditExport, "/api/v1/audit/export")
+)
+
+// Option 配置 API 路由注册的可注入依赖。
+type Option func(*apiOptions)
+
+type apiOptions struct {
+	auditService AuditService
+}
+
+// WithAuditService 注入 AUD-01 共用 service；未注入时默认 fail-closed（503）。
+func WithAuditService(svc AuditService) Option {
+	return func(o *apiOptions) { o.auditService = svc }
+}
+
 // Register 注册公开 OpenAPI 业务路由（不含非 /api/v1 的受控文件 fragment 路由）；
-// 认证/资料/设置路由以 nil 服务注册（handler 在无服务时 fail-closed 返回 503），
-// 生产组合根使用 RegisterWithIdentity / RegisterWithServices 注入服务。
-func Register(reg *httpx.Registry) error {
-	return registerPublicRoutes(reg, nil, nil)
+// 认证/资料/设置/审计路由以 nil 服务注册（handler 在无服务时 fail-closed 返回 503），
+// 生产组合根使用 RegisterWithIdentity / RegisterWithServices 注入服务，并可通过 opts 注入 AUD-01 审计服务。
+func Register(reg *httpx.Registry, opts ...Option) error {
+	return registerPublicRoutes(reg, nil, nil, opts...)
 }
 
 // RegisterWithIdentity 注册全部公开 API 路由并注入本地认证服务（AUTH-01/03），
 // 同时注册非 /api/v1 的受控头像读取 fragment 路由（GET /files/avatars/{name}）。
-func RegisterWithIdentity(reg *httpx.Registry, identitySvc *identity.Service) error {
-	return RegisterWithServices(reg, identitySvc, nil)
+func RegisterWithIdentity(reg *httpx.Registry, identitySvc *identity.Service, opts ...Option) error {
+	return RegisterWithServices(reg, identitySvc, nil, opts...)
 }
 
-// RegisterWithServices 注册全部 API 路由并注入本地认证与系统设置服务，
+// RegisterWithServices 注册全部 API 路由并注入本地认证、系统设置与可选审计服务，
 // 同时注册非 /api/v1 的受控头像读取 fragment 路由（生产组合根使用）。
-func RegisterWithServices(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
-	if err := registerPublicRoutes(reg, identitySvc, settingsSvc); err != nil {
+func RegisterWithServices(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service, opts ...Option) error {
+	if err := registerPublicRoutes(reg, identitySvc, settingsSvc, opts...); err != nil {
 		return err
 	}
 	return RegisterFileAvatarRoute(reg, identitySvc)
 }
 
-func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service) error {
+func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service, opts ...Option) error {
+	o := apiOptions{auditService: &audit.Service{}}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 	if err := reg.Register(VersionRouteMeta, versionHandler()); err != nil {
 		return err
 	}
@@ -94,7 +153,25 @@ func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, se
 	if err := registerProfileRoutes(reg, identitySvc); err != nil {
 		return err
 	}
-	return RegisterWithSettings(reg, settingsSvc)
+	if err := RegisterWithSettings(reg, settingsSvc); err != nil {
+		return err
+	}
+	if err := reg.Register(AuditListRouteMeta, auditListHandler(o.auditService)); err != nil {
+		return err
+	}
+	if err := reg.Register(AuditGetRouteMeta, auditGetHandler(o.auditService)); err != nil {
+		return err
+	}
+	if err := reg.Register(AuditActionsRouteMeta, auditActionsHandler(o.auditService)); err != nil {
+		return err
+	}
+	if err := reg.Register(AuditResourceTypesRouteMeta, auditResourceTypesHandler(o.auditService)); err != nil {
+		return err
+	}
+	if err := reg.Register(AuditExportRouteMeta, auditExportHandler(o.auditService)); err != nil {
+		return err
+	}
+	return nil
 }
 
 func versionHandler() http.HandlerFunc {

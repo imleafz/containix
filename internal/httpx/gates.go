@@ -78,20 +78,29 @@ type CSRFValidator interface {
 	Validate(ctx context.Context, r *http.Request, principal Principal) bool
 }
 
-// AuditEvent 是路由层拒绝/认证失败的可选审计钩子事件（#66 实现真正落库/映射）。
-// Reason 只使用固定分类，不包含秘密或内部错误文案。
+// AuditEvent 是路由层拒绝/认证失败的可选审计钩子事件（#66 落库/映射）。
+// Reason 只使用固定分类，不包含秘密或内部错误文案；ClientIP 为可信代理解析后的规范 IP。
 type AuditEvent struct {
 	RequestID   string
 	RouteID     string
 	OperationID string
-	Outcome     string // auth_failed / denied / csrf_failed / elevation_denied
+	Outcome     string // auth_failed / denied / csrf_failed / elevation_denied / elevation_granted / allow
 	Reason      string
 	Principal   Principal
+	ClientIP    string
+	Elevation   Elevation
 }
 
 // AuditSink 接收路由层拒绝/认证失败事件；成功业务审计由 service 在事务内写入。
 type AuditSink interface {
 	Record(ctx context.Context, event AuditEvent)
+}
+
+// ErrorAuditSink 是 AuditSink 的 fail-closed 扩展：独立安全事件同步写入失败必须
+// 向上返回错误，由网关返回 503（不得静默放行）。仅实现 AuditSink 的旧钩子按无错误对待。
+type ErrorAuditSink interface {
+	AuditSink
+	RecordWithError(ctx context.Context, event AuditEvent) error
 }
 
 // ScopeSelection 是 /api/v1/access-surface 解析后的当前作用域。
@@ -299,7 +308,10 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
 		if meta.HasAuditToken(AuditTokenAuth) || meta.HasAuditToken(AuditTokenDenial) {
 			if reason, shouldAudit := authFailureAuditReason(r, meta); shouldAudit {
-				g.audit(r, meta, principal, "auth_failed", reason)
+				if auditErr := g.audit(r, meta, principal, "auth_failed", reason, Elevation{}); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
 			}
 		}
 		g.writeUnauthenticated(w, r, meta)
@@ -327,7 +339,10 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		if !skip {
 			if csrfErr, reason := g.checkCSRFOrigin(r, principal); csrfErr != nil {
 				if meta.HasAuditToken(AuditTokenDenial) {
-					g.audit(r, meta, principal, "csrf_failed", reason)
+					if auditErr := g.audit(r, meta, principal, "csrf_failed", reason, Elevation{}); auditErr != nil {
+						g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+						return
+					}
 				}
 				g.writeGateError(w, r, csrfErr, "denied")
 				return
@@ -348,16 +363,27 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	if needsRouteAuthorization(meta) {
 		if g.services.Authorizer == nil {
 			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "denied", "authorizer_unavailable")
+				if auditErr := g.audit(r, meta, principal, "denied", "authorizer_unavailable", Elevation{}); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
 			}
 			g.writeGateError(w, r, core.New(core.CodeForbidden), "denied")
 			return
 		}
 		if err := g.services.Authorizer.Authorize(r.Context(), r, meta, principal); err != nil {
-			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "denied", "forbidden")
+			appErr := asCoreError(err, core.New(core.CodeForbidden))
+			reason := "forbidden"
+			if appErr != nil && appErr.Code == core.CodeNotFound {
+				reason = "object_denied" // 对象层 404 内部审计，响应仍统一防枚举
 			}
-			g.writeGateError(w, r, asCoreError(err, core.New(core.CodeForbidden)), "denied")
+			if meta.HasAuditToken(AuditTokenDenial) {
+				if auditErr := g.audit(r, meta, principal, "denied", reason, Elevation{}); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
+			}
+			g.writeGateError(w, r, appErr, "denied")
 			return
 		}
 	}
@@ -368,10 +394,19 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		elev, elevErr, reason := validateElevation(r, principal)
 		if elevErr != nil {
 			if meta.HasAuditToken(AuditTokenDenial) {
-				g.audit(r, meta, principal, "elevation_denied", reason)
+				if auditErr := g.audit(r, meta, principal, "elevation_denied", reason, Elevation{}); auditErr != nil {
+					g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+					return
+				}
 			}
 			g.writeGateError(w, r, elevErr, "denied")
 			return
+		}
+		if meta.HasAuditToken(AuditTokenSuccess) || meta.HasAuditToken(AuditTokenAuth) {
+			if auditErr := g.audit(r, meta, principal, "elevation_granted", "", elev); auditErr != nil {
+				g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+				return
+			}
 		}
 		r = r.WithContext(contextWithElevation(r.Context(), elev))
 	}
@@ -720,18 +755,26 @@ func authFailureAuditReason(r *http.Request, meta RouteMeta) (string, bool) {
 	return "", false
 }
 
-func (g *gateEnv) audit(r *http.Request, meta RouteMeta, principal Principal, outcome, reason string) {
+func (g *gateEnv) audit(r *http.Request, meta RouteMeta, principal Principal, outcome, reason string, elev Elevation) error {
 	if g.services.AuditSink == nil {
-		return
+		return nil
 	}
-	g.services.AuditSink.Record(r.Context(), AuditEvent{
+	clientIP, _ := ClientInfoFromContext(r.Context())
+	ev := AuditEvent{
 		RequestID:   RequestID(r.Context()),
 		RouteID:     meta.ID,
 		OperationID: meta.OperationID,
 		Outcome:     outcome,
 		Reason:      reason,
 		Principal:   principal,
-	})
+		ClientIP:    clientIP.IPString(),
+		Elevation:   elev,
+	}
+	if sink, ok := g.services.AuditSink.(ErrorAuditSink); ok {
+		return sink.RecordWithError(r.Context(), ev)
+	}
+	g.services.AuditSink.Record(r.Context(), ev)
+	return nil
 }
 
 func (g *gateEnv) writeGateError(w http.ResponseWriter, r *http.Request, appErr *core.Error, outcome string) {

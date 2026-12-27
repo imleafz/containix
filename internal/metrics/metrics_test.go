@@ -162,6 +162,11 @@ func TestBaselineFamiliesAndZeroInitialization(t *testing.T) {
 		"containix_http_forwarded_header_rejected_total{header=\"x_forwarded_proto\"} 0\n",
 		"containix_http_forwarded_header_rejected_total{header=\"x_forwarded_host\"} 0\n",
 		"containix_http_request_id_fallback_total 0\n",
+		"containix_audit_writes_total{outcome=\"failure\"} 0\n",
+		"containix_audit_writes_total{outcome=\"success\"} 0\n",
+		"containix_audit_dropped_total{reason=\"invalid_entry\"} 0\n",
+		"containix_audit_dropped_total{reason=\"object_denial_flood\"} 0\n",
+		"containix_audit_dropped_total{reason=\"sink_unavailable\"} 0\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing baseline metric %q in:\n%s", want, out)

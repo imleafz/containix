@@ -23,6 +23,8 @@ const (
 	MetricTasks                        = "containix_tasks"
 	MetricForwardedHeaderRejectedTotal = "containix_http_forwarded_header_rejected_total"
 	MetricRequestIDFallbackTotal       = "containix_http_request_id_fallback_total"
+	MetricAuditWritesTotal             = "containix_audit_writes_total"
+	MetricAuditDroppedTotal            = "containix_audit_dropped_total"
 )
 
 // 固定标签值枚举。
@@ -32,6 +34,8 @@ var (
 	LeaderLeaseNames         = []string{"maintenance"}
 	TaskStateLabelVals       = []string{"queued", "running"}
 	ForwardedHeaderLabelVals = []string{"forwarded", "x_forwarded_for", "x_forwarded_proto", "x_forwarded_host"}
+	AuditWriteOutcomeVals    = []string{"success", "failure"}
+	AuditDropReasonVals      = []string{"object_denial_flood", "invalid_entry", "sink_unavailable"}
 )
 
 const (
@@ -44,6 +48,8 @@ const (
 	LabelOperation = "operation"
 	LabelLease     = "lease"
 	LabelState     = "state"
+	LabelOutcome   = "outcome"
+	LabelReason    = "reason"
 
 	RouteUnmatched = "unmatched"
 )
@@ -79,6 +85,8 @@ type Baseline struct {
 	Tasks              *GaugeVec
 	ForwardedHeaderRej *CounterVec
 	RequestIDFallbacks *Counter
+	AuditWrites        *CounterVec
+	AuditDropped       *CounterVec
 }
 
 // NewBaseline 构造包含固定枚举零值预初始化的基线指标集合。
@@ -112,13 +120,17 @@ func NewBaseline(version, role, goVersion string) *Baseline {
 		ForwardedHeaderRej: NewCounterVec(MetricForwardedHeaderRejectedTotal, "Malformed or untrusted forwarding headers rejected.",
 			[]string{LabelHeader}),
 		RequestIDFallbacks: NewCounter(MetricRequestIDFallbackTotal, "Request ID generation fallbacks after CSPRNG failure."),
+		AuditWrites: NewCounterVec(MetricAuditWritesTotal, "Audit log write attempts by outcome.",
+			[]string{LabelOutcome}),
+		AuditDropped: NewCounterVec(MetricAuditDroppedTotal, "Audit events intentionally dropped under bounded policy.",
+			[]string{LabelReason}),
 	}
 	for _, f := range []family{
 		b.BuildInfo, b.HTTPRequests, b.HTTPDuration, b.HTTPInFlight, b.Ready,
 		b.ReadyProbeFailures, b.ReadyProbeDuration, b.DBUp, b.DBErrors,
 		b.RateLimitRejected, b.RateLimitBuckets, b.RateLimitEvictions, b.RateLimitErrors,
 		b.ReplicaDraining, b.LeaderLeaseHeld, b.LeaderLeaseTerm, b.Tasks,
-		b.ForwardedHeaderRej, b.RequestIDFallbacks,
+		b.ForwardedHeaderRej, b.RequestIDFallbacks, b.AuditWrites, b.AuditDropped,
 	} {
 		reg.MustRegister(f)
 	}
@@ -144,6 +156,12 @@ func NewBaseline(version, role, goVersion string) *Baseline {
 	}
 	for _, state := range TaskStateLabelVals {
 		b.Tasks.Ensure(state)
+	}
+	for _, outcome := range AuditWriteOutcomeVals {
+		b.AuditWrites.Ensure(outcome)
+	}
+	for _, reason := range AuditDropReasonVals {
+		b.AuditDropped.Ensure(reason)
 	}
 	b.DBErrors.Ensure("ping")
 	return b

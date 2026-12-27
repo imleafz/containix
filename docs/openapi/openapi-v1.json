@@ -141,6 +141,825 @@
         "x-containix-max-body-bytes": 1048576
       }
     },
+    "/api/v1/audit": {
+      "get": {
+        "operationId": "listAuditLogs",
+        "summary": "查询审计日志（游标分页）",
+        "description": "按平台 audit:read 权限查询脱敏审计日志；游标由服务端 HMAC 签名并绑定主体、作用域、过滤、排序与 limit。",
+        "tags": [
+          "audit"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "动作名（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor_id",
+            "in": "query",
+            "description": "主体内部 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor_type",
+            "in": "query",
+            "description": "主体类别（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "服务端 HMAC-SHA256 签名的不透明游标（1..512 字符）。",
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "name": "env_id",
+            "in": "query",
+            "description": "环境 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页条数，默认 50，1..200。",
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "name": "occurred_from",
+            "in": "query",
+            "description": "发生时间下界（UTC RFC 3339 毫秒，闭区间）。",
+            "schema": {
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "occurred_to",
+            "in": "query",
+            "description": "发生时间上界（UTC RFC 3339 毫秒，闭区间）。",
+            "schema": {
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "结果（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "description": "请求 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "description": "目标资源 UUIDv7。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_type",
+            "in": "query",
+            "description": "目标资源类型（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "严重度（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "逗号分隔排序字段（可加 - 前缀）；始终追加 id 升序 tiebreaker。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "description": "团队 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuditLogListData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.audit.list",
+        "x-containix-operation-id": "listAuditLogs",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "audit:read",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "cursor",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/audit/actions": {
+      "get": {
+        "operationId": "listAuditActions",
+        "summary": "列出审计动作枚举",
+        "description": "返回 #66 固化的全部审计事件名、默认资源类型与说明。",
+        "tags": [
+          "audit"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuditActionsData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.audit.actions",
+        "x-containix-operation-id": "listAuditActions",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "audit:read",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/audit/export": {
+      "get": {
+        "operationId": "exportAuditLogs",
+        "summary": "同步导出审计日志（兼容入口）",
+        "description": "按与列表相同的过滤条件同步导出 csv/json/ndjson 下载流；上限 10000 行/10 MiB；异步导出与签名清单属 AUD-02（M6），本入口不生成任务。",
+        "tags": [
+          "audit"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "动作名（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor_id",
+            "in": "query",
+            "description": "主体内部 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor_type",
+            "in": "query",
+            "description": "主体类别（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env_id",
+            "in": "query",
+            "description": "环境 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "导出格式（csv/json/ndjson，默认 csv）。",
+            "schema": {
+              "enum": [
+                "csv",
+                "json",
+                "ndjson"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "occurred_from",
+            "in": "query",
+            "description": "发生时间下界（UTC RFC 3339 毫秒，闭区间）。",
+            "schema": {
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "occurred_to",
+            "in": "query",
+            "description": "发生时间上界（UTC RFC 3339 毫秒，闭区间）。",
+            "schema": {
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "结果（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "description": "请求 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "description": "目标资源 UUIDv7。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource_type",
+            "in": "query",
+            "description": "目标资源类型（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "严重度（逗号分隔，OR 语义）。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "逗号分隔排序字段（可加 - 前缀）；始终追加 id 升序 tiebreaker。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "description": "团队 ID（UUIDv7）。",
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/x-ndjson; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.audit.export",
+        "x-containix-operation-id": "exportAuditLogs",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "audit:read",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/audit/resource-types": {
+      "get": {
+        "operationId": "listAuditResourceTypes",
+        "summary": "列出审计资源类型枚举",
+        "description": "返回 #66 固化的目标资源类型闭集（不含无目标资源的空字符串）。",
+        "tags": [
+          "audit"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuditResourceTypesData"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.audit.resource_types",
+        "x-containix-operation-id": "listAuditResourceTypes",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "audit:read",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
+    "/api/v1/audit/{id}": {
+      "get": {
+        "operationId": "getAuditLog",
+        "summary": "获取审计日志详情",
+        "description": "按 UUIDv7 审计行 ID 返回单条脱敏记录；不存在或非法 ID 统一 404。",
+        "tags": [
+          "audit"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/AuditLog"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "security": [
+          {
+            "cookieSession": []
+          },
+          {
+            "bearerApiKey": []
+          }
+        ],
+        "x-containix-route-id": "api.audit.get",
+        "x-containix-operation-id": "getAuditLog",
+        "x-containix-surface": "api",
+        "x-containix-module": "",
+        "x-containix-permission": "audit:read",
+        "x-containix-scope": "platform",
+        "x-containix-csrf": "none",
+        "x-containix-elevation": "none",
+        "x-containix-audit": [
+          "denial"
+        ],
+        "x-containix-rate-limit": "api_default",
+        "x-containix-concurrency": "none",
+        "x-containix-idempotency": "none",
+        "x-containix-pagination": "none",
+        "x-containix-batch": "none",
+        "x-containix-max-body-bytes": 1048576
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "operationId": "login",
@@ -1657,6 +2476,284 @@
           "path",
           "permission",
           "scope"
+        ],
+        "type": "object"
+      },
+      "AuditActionInfo": {
+        "additionalProperties": true,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "resource_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "description",
+          "resource_type"
+        ],
+        "type": "object"
+      },
+      "AuditActionsData": {
+        "additionalProperties": true,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AuditActionInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "AuditLog": {
+        "additionalProperties": true,
+        "properties": {
+          "action": {
+            "enum": [
+              "auth.login.success",
+              "auth.login.failed",
+              "auth.logout",
+              "auth.logout_all",
+              "auth.mfa.challenge_created",
+              "auth.mfa.verified",
+              "auth.mfa.failed",
+              "auth.totp.enabled",
+              "auth.totp.disabled",
+              "auth.totp.admin_reset",
+              "auth.session.revoked",
+              "auth.authentication.failed",
+              "auth.csrf.failed",
+              "auth.api_key.created",
+              "auth.api_key.revoked",
+              "auth.api_key.batch_revoked",
+              "auth.api_key.failed",
+              "authorization.denied",
+              "authorization.object_denied",
+              "authorization.elevation_granted",
+              "authorization.elevation_denied",
+              "authorization.access_granted",
+              "agent.policy_denied",
+              "settings.updated",
+              "settings.logo.updated",
+              "settings.logo.deleted",
+              "settings.login_background.updated",
+              "settings.login_background.deleted",
+              "user.created",
+              "user.updated",
+              "user.deleted",
+              "user.disabled",
+              "user.enabled",
+              "user.password.changed",
+              "user.password.admin_reset",
+              "user.role.assigned",
+              "user.role.revoked",
+              "team.created",
+              "team.updated",
+              "team.deleted",
+              "team.membership.added",
+              "team.membership.removed",
+              "team.membership.role_changed",
+              "role.created",
+              "role.updated",
+              "role.deleted",
+              "audit.retention_applied",
+              "audit.forwarder.updated",
+              "audit.export.created"
+            ],
+            "type": "string"
+          },
+          "actor_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_type": {
+            "enum": [
+              "user",
+              "api_key",
+              "agent",
+              "system",
+              "anonymous"
+            ],
+            "type": "string"
+          },
+          "chain_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "chain_seq": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "properties": {},
+            "type": "object"
+          },
+          "env_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "success",
+              "failure",
+              "denied",
+              "error"
+            ],
+            "type": "string"
+          },
+          "prev_hash": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "resource_type": {
+            "enum": [
+              "",
+              "api_key",
+              "user",
+              "session",
+              "team",
+              "membership",
+              "role",
+              "settings",
+              "environment",
+              "environment_grant",
+              "environment_grant_exception",
+              "audit_log",
+              "audit_export",
+              "audit_forwarder",
+              "audit_retention_rule",
+              "node",
+              "node_file",
+              "container",
+              "image",
+              "volume",
+              "network",
+              "project",
+              "service",
+              "config",
+              "secret",
+              "registry",
+              "identity_provider",
+              "notification_channel",
+              "agent_policy"
+            ],
+            "type": "string"
+          },
+          "row_hash": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "debug",
+              "info",
+              "warning",
+              "error",
+              "critical"
+            ],
+            "type": "string"
+          },
+          "team_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "actor_id",
+          "actor_type",
+          "chain_id",
+          "chain_seq",
+          "created_at",
+          "details",
+          "env_id",
+          "id",
+          "occurred_at",
+          "outcome",
+          "prev_hash",
+          "request_id",
+          "resource_id",
+          "resource_type",
+          "row_hash",
+          "severity",
+          "team_id"
+        ],
+        "type": "object"
+      },
+      "AuditLogListData": {
+        "additionalProperties": true,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AuditLog"
+            },
+            "type": "array"
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/CursorPagination"
+          }
+        },
+        "required": [
+          "items",
+          "pagination"
+        ],
+        "type": "object"
+      },
+      "AuditResourceTypesData": {
+        "additionalProperties": true,
+        "properties": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },

@@ -5,7 +5,9 @@ import (
 	"reflect"
 
 	"github.com/imleafz/containix/internal/accesssurface"
+	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/contract"
+	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/settings"
 )
@@ -99,7 +101,6 @@ func init() {
 		Pagination: contract.PaginationNone,
 		Batch:      contract.BatchNone,
 	})
-
 	// AUTH-01：本地注册/登录/me/登出/全部登出（#49）。
 	contract.MustRegisterDTO(contract.DTODefinition{
 		Name:               "AuthRegisterRequest",
@@ -654,6 +655,8 @@ func init() {
 		Pagination: contract.PaginationNone,
 		Batch:      contract.BatchNone,
 	})
+
+	registerAuditContracts()
 }
 
 const (
@@ -665,3 +668,167 @@ const (
 func intPtr(v int) *int { return &v }
 
 func float64Ptr(v float64) *float64 { return &v }
+
+func floatPtr(v float64) *float64 { return float64Ptr(v) }
+
+func auditActionEnums() []string {
+	metas := audit.AllActions()
+	out := make([]string, 0, len(metas))
+	for _, m := range metas {
+		out = append(out, string(m.Action))
+	}
+	return out
+}
+
+func auditResourceTypeEnums() []string {
+	types := audit.ResourceTypes()
+	out := make([]string, 0, len(types)+1)
+	out = append(out, "") // 无目标资源使用空字符串，禁止 NULL
+	return append(out, types...)
+}
+
+func auditFilterParams(pagination bool) []contract.Parameter {
+	params := []contract.Parameter{
+		{Name: "action", In: "query", Description: "动作名（逗号分隔，OR 语义）。", Schema: contract.Schema{"type": "string"}},
+		{Name: "resource_type", In: "query", Description: "目标资源类型（逗号分隔，OR 语义）。", Schema: contract.Schema{"type": "string"}},
+		{Name: "resource_id", In: "query", Description: "目标资源 UUIDv7。", Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		{Name: "actor_type", In: "query", Description: "主体类别（逗号分隔，OR 语义）。", Schema: contract.Schema{"type": "string"}},
+		{Name: "actor_id", In: "query", Description: "主体内部 ID（UUIDv7）。", Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		{Name: "outcome", In: "query", Description: "结果（逗号分隔，OR 语义）。", Schema: contract.Schema{"type": "string"}},
+		{Name: "severity", In: "query", Description: "严重度（逗号分隔，OR 语义）。", Schema: contract.Schema{"type": "string"}},
+		{Name: "request_id", In: "query", Description: "请求 ID（UUIDv7）。", Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		{Name: "team_id", In: "query", Description: "团队 ID（UUIDv7）。", Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		{Name: "env_id", In: "query", Description: "环境 ID（UUIDv7）。", Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		{Name: "occurred_from", In: "query", Description: "发生时间下界（UTC RFC 3339 毫秒，闭区间）。", Schema: contract.Schema{"type": "string", "format": "date-time", "pattern": contract.RFC3339MillisPattern}},
+		{Name: "occurred_to", In: "query", Description: "发生时间上界（UTC RFC 3339 毫秒，闭区间）。", Schema: contract.Schema{"type": "string", "format": "date-time", "pattern": contract.RFC3339MillisPattern}},
+		{Name: "sort", In: "query", Description: "逗号分隔排序字段（可加 - 前缀）；始终追加 id 升序 tiebreaker。", Schema: contract.Schema{"type": "string"}},
+	}
+	if pagination {
+		params = append(params,
+			contract.Parameter{Name: "limit", In: "query", Description: "每页条数，默认 50，1..200。", Schema: contract.Schema{"type": "integer", "minimum": 1, "maximum": core.MaxLimit}},
+			contract.Parameter{Name: "cursor", In: "query", Description: "服务端 HMAC-SHA256 签名的不透明游标（1..512 字符）。", Schema: contract.Schema{"type": "string", "minLength": core.MinCursorLength, "maxLength": core.MaxCursorLength}},
+		)
+	}
+	return params
+}
+
+func registerAuditContracts() {
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:   "AuditLog",
+		GoType: reflect.TypeOf(audit.LogDTO{}),
+		Fields: []contract.DTOField{
+			{Name: "id", Type: "string", Constraint: contract.Constraint{Required: true, Pattern: contract.UUIDv7Pattern}},
+			{Name: "chain_id", Type: "string", Constraint: contract.Constraint{Required: true, Pattern: contract.UUIDv7Pattern}},
+			{Name: "chain_seq", Type: "integer", Constraint: contract.Constraint{Required: true, Minimum: floatPtr(1)}},
+			{Name: "prev_hash", Type: "string", Constraint: contract.Constraint{Required: true, MinLength: intPtr(64), MaxLength: intPtr(64), Pattern: `^[0-9a-f]{64}$`}},
+			{Name: "row_hash", Type: "string", Constraint: contract.Constraint{Required: true, MinLength: intPtr(64), MaxLength: intPtr(64), Pattern: `^[0-9a-f]{64}$`}},
+			{Name: "occurred_at", Type: "string", Constraint: contract.Constraint{Required: true, Format: "date-time", Pattern: contract.RFC3339MillisPattern}},
+			{Name: "created_at", Type: "string", Constraint: contract.Constraint{Required: true, Format: "date-time", Pattern: contract.RFC3339MillisPattern}},
+			{Name: "action", Type: "string", Constraint: contract.Constraint{Required: true, Enum: auditActionEnums()}},
+			{Name: "severity", Type: "string", Constraint: contract.Constraint{Required: true, Enum: []string{"debug", "info", "warning", "error", "critical"}}},
+			{Name: "outcome", Type: "string", Constraint: contract.Constraint{Required: true, Enum: []string{"success", "failure", "denied", "error"}}},
+			{Name: "actor_type", Type: "string", Constraint: contract.Constraint{Required: true, Enum: []string{"user", "api_key", "agent", "system", "anonymous"}}},
+			{Name: "actor_id", Type: "string", Constraint: contract.Constraint{Required: true, Nullable: true, Pattern: contract.UUIDv7Pattern}},
+			{Name: "team_id", Type: "string", Constraint: contract.Constraint{Required: true, Nullable: true, Pattern: contract.UUIDv7Pattern}},
+			{Name: "env_id", Type: "string", Constraint: contract.Constraint{Required: true, Nullable: true, Pattern: contract.UUIDv7Pattern}},
+			{Name: "resource_type", Type: "string", Constraint: contract.Constraint{Required: true, Enum: auditResourceTypeEnums()}},
+			{Name: "resource_id", Type: "string", Constraint: contract.Constraint{Required: true}},
+			{Name: "details", Type: "object", Constraint: contract.Constraint{Required: true}},
+			{Name: "request_id", Type: "string", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:   "AuditLogListData",
+		GoType: reflect.TypeOf(audit.ListData{}),
+		Fields: []contract.DTOField{
+			{Name: "items", Type: "array", ItemsRef: "AuditLog", Constraint: contract.Constraint{Required: true}},
+			{Name: "pagination", Ref: "CursorPagination", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:   "AuditActionInfo",
+		GoType: reflect.TypeOf(audit.ActionInfo{}),
+		Fields: []contract.DTOField{
+			{Name: "action", Type: "string", Constraint: contract.Constraint{Required: true}},
+			{Name: "resource_type", Type: "string", Constraint: contract.Constraint{Required: true}},
+			{Name: "description", Type: "string", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:   "AuditActionsData",
+		GoType: reflect.TypeOf(audit.ActionsData{}),
+		Fields: []contract.DTOField{
+			{Name: "items", Type: "array", ItemsRef: "AuditActionInfo", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:   "AuditResourceTypesData",
+		GoType: reflect.TypeOf(audit.ResourceTypesData{}),
+		Fields: []contract.DTOField{
+			{Name: "items", Type: "array", Constraint: contract.Constraint{Required: true, Items: &contract.Constraint{Type: "string"}}},
+		},
+	})
+
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/audit",
+		Summary:     "查询审计日志（游标分页）",
+		Description: "按平台 audit:read 权限查询脱敏审计日志；游标由服务端 HMAC 签名并绑定主体、作用域、过滤、排序与 limit。",
+		Tags:        []string{"audit"},
+		Parameters:  auditFilterParams(true),
+		Success:     contract.ResponseSpec{Content: contract.EnvelopeContent("AuditLogListData")},
+		Pagination:  contract.PaginationCursor,
+		Batch:       contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/audit/{id}",
+		Summary:     "获取审计日志详情",
+		Description: "按 UUIDv7 审计行 ID 返回单条脱敏记录；不存在或非法 ID 统一 404。",
+		Tags:        []string{"audit"},
+		Parameters: []contract.Parameter{
+			{Name: "id", In: "path", Required: true, Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		},
+		Success:    contract.ResponseSpec{Content: contract.EnvelopeContent("AuditLog")},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/audit/actions",
+		Summary:     "列出审计动作枚举",
+		Description: "返回 #66 固化的全部审计事件名、默认资源类型与说明。",
+		Tags:        []string{"audit"},
+		Success:     contract.ResponseSpec{Content: contract.EnvelopeContent("AuditActionsData")},
+		Pagination:  contract.PaginationNone,
+		Batch:       contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/audit/resource-types",
+		Summary:     "列出审计资源类型枚举",
+		Description: "返回 #66 固化的目标资源类型闭集（不含无目标资源的空字符串）。",
+		Tags:        []string{"audit"},
+		Success:     contract.ResponseSpec{Content: contract.EnvelopeContent("AuditResourceTypesData")},
+		Pagination:  contract.PaginationNone,
+		Batch:       contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/audit/export",
+		Summary:     "同步导出审计日志（兼容入口）",
+		Description: "按与列表相同的过滤条件同步导出 csv/json/ndjson 下载流；上限 10000 行/10 MiB；异步导出与签名清单属 AUD-02（M6），本入口不生成任务。",
+		Tags:        []string{"audit"},
+		Parameters: append(auditFilterParams(false), contract.Parameter{
+			Name: "format", In: "query", Description: "导出格式（csv/json/ndjson，默认 csv）。",
+			Schema: contract.Schema{"type": "string", "enum": []any{"csv", "json", "ndjson"}},
+		}),
+		Success: contract.ResponseSpec{Content: map[string]contract.MediaTypeSpec{
+			"text/csv; charset=utf-8":             {Schema: contract.Schema{"type": "string"}},
+			"application/json; charset=utf-8":     {Schema: contract.Schema{"type": "string"}},
+			"application/x-ndjson; charset=utf-8": {Schema: contract.Schema{"type": "string"}},
+		}},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
+}
