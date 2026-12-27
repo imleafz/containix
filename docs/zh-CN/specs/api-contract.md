@@ -462,9 +462,10 @@
   "scope": "platform",
   "team_id": null,
   "env_id": null,
-  "allowed": ["api.access_surface.get", "api.version.get", "page.home"],
+  "allowed": ["api.access_surface.get", "api.version.get", "fragment.admin.settings.form.get", "page.admin.settings.get", "page.home"],
   "permissions": ["settings:read"],
   "menu": [
+    { "id": "page.admin.settings.get", "method": "GET", "path": "/admin/settings", "module": "", "permission": "settings:read", "scope": "platform" },
     { "id": "page.home", "method": "GET", "path": "/", "module": "", "permission": "", "scope": "none" }
   ]
 }

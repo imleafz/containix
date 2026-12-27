@@ -162,12 +162,13 @@ templ SelectField(p SelectProps) {
 
 // CheckboxProps 是复选框字段。
 type CheckboxProps struct {
-	ID      string
-	Name    string
-	Label   string
-	Checked bool
-	Help    string
-	Error   string
+	ID       string
+	Name     string
+	Label    string
+	Checked  bool
+	Help     string
+	Error    string
+	Disabled bool
 }
 
 templ CheckboxField(p CheckboxProps) {
@@ -178,6 +179,9 @@ templ CheckboxField(p CheckboxProps) {
 			type="checkbox"
 			value="true"
 			checked?={ p.Checked }
+			if p.Disabled {
+				disabled
+			}
 			if p.Error != "" {
 				aria-invalid="true"
 			}
@@ -204,13 +208,15 @@ templ HiddenCSRF(token string) {
 
 // FormProps 固定 htmx 4 表单约定：422 定向错误容器、防重复提交、指示器与非 htmx POST 回退。
 type FormProps struct {
-	ID      string
-	Action  string
-	CSRF    string
-	Method  string // 默认 post
-	HXPost  string // 默认与 Action 相同
-	Class   string
-	Errors  *FormErrorsProps // 非 htmx 422 整页回退时预渲染错误汇总
+	ID       string
+	Action   string
+	CSRF     string
+	Method   string // 默认 post
+	HXPost   string // 默认与 Action 相同
+	Class    string
+	Errors   *FormErrorsProps // 非 htmx 422 整页回退时预渲染错误汇总
+	Status409 string           // 额外 hx-status:409 定向交换约定（如版本冲突提示容器）
+	Status428 string           // 额外 hx-status:428 定向交换约定（如缺少版本前置条件）
 }
 
 templ Form(p FormProps, children templ.Component) {
@@ -224,6 +230,12 @@ templ Form(p FormProps, children templ.Component) {
 			hx-target={ "#" + p.ID }
 			hx-swap="outerHTML"
 			hx-status:422={ "swap:outerHTML target:#" + p.ID + "-errors" }
+			if p.Status409 != "" {
+				hx-status:409={ p.Status409 }
+			}
+			if p.Status428 != "" {
+				hx-status:428={ p.Status428 }
+			}
 			hx-disable="findAll button[type=submit], findAll input[type=submit]"
 			hx-sync="this:drop"
 			hx-indicator={ "#" + p.ID + "-indicator" }

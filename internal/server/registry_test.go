@@ -43,8 +43,8 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		t.Fatal("server registry is nil")
 	}
 	metas := reg.Snapshot()
-	if len(metas) != 47 {
-		t.Fatalf("registered routes = %d, want 47: %+v", len(metas), metas)
+	if len(metas) != 50 {
+		t.Fatalf("registered routes = %d, want 50: %+v", len(metas), metas)
 	}
 	byID := map[string]httpx.RouteMeta{}
 	byMethodPath := map[string]bool{}
@@ -195,6 +195,48 @@ func TestRegisteredRouteMetadataCoverage(t *testing.T) {
 		authCSRFMeta.Concurrency != httpx.MetaConcurrencyNone || authCSRFMeta.Idempotency != httpx.MetaIdempotencyNone ||
 		!authCSRFMeta.InOpenAPI() {
 		t.Errorf("auth csrf meta drifted: %+v", authCSRFMeta)
+	}
+	settingsGetPage, ok := byID[server.RouteIDSettingsPageGet]
+	if !ok {
+		t.Fatal("page.admin.settings.get missing")
+	}
+	if settingsGetPage.Method != "GET" || settingsGetPage.Path != "/admin/settings" ||
+		settingsGetPage.Surface != httpx.MetaSurfacePage || settingsGetPage.Auth != httpx.MetaAuthSession ||
+		settingsGetPage.Module != "" || settingsGetPage.Permission != "settings:read" ||
+		settingsGetPage.Scope != httpx.MetaScopePlatform || settingsGetPage.CSRF != httpx.MetaCSRFNone ||
+		settingsGetPage.Elevation != httpx.MetaElevationNone || settingsGetPage.RateLimit != httpx.MetaRateLimitExempt ||
+		settingsGetPage.Concurrency != httpx.MetaConcurrencyNone || settingsGetPage.Idempotency != httpx.MetaIdempotencyNone ||
+		len(settingsGetPage.Audit) != 1 || settingsGetPage.Audit[0] != httpx.AuditTokenDenial ||
+		settingsGetPage.InOpenAPI() {
+		t.Errorf("settings page get meta drifted: %+v", settingsGetPage)
+	}
+	settingsPostPage, ok := byID[server.RouteIDSettingsPagePost]
+	if !ok {
+		t.Fatal("page.admin.settings.post missing")
+	}
+	if settingsPostPage.Method != "POST" || settingsPostPage.Path != "/admin/settings" ||
+		settingsPostPage.Surface != httpx.MetaSurfacePage || settingsPostPage.Auth != httpx.MetaAuthSession ||
+		settingsPostPage.Module != "" || settingsPostPage.Permission != "settings:update" ||
+		settingsPostPage.Scope != httpx.MetaScopePlatform || settingsPostPage.CSRF != httpx.MetaCSRFRequired ||
+		settingsPostPage.Elevation != httpx.MetaElevationNone || settingsPostPage.RateLimit != httpx.MetaRateLimitAPIDefault ||
+		settingsPostPage.Concurrency != httpx.MetaConcurrencyNone || settingsPostPage.Idempotency != httpx.MetaIdempotencyNone ||
+		len(settingsPostPage.Audit) != 2 || settingsPostPage.Audit[0] != httpx.AuditTokenSuccess || settingsPostPage.Audit[1] != httpx.AuditTokenDenial ||
+		settingsPostPage.InOpenAPI() {
+		t.Errorf("settings page post meta drifted: %+v", settingsPostPage)
+	}
+	settingsFrag, ok := byID[server.RouteIDSettingsFragmentGet]
+	if !ok {
+		t.Fatal("fragment.admin.settings.form.get missing")
+	}
+	if settingsFrag.Method != "GET" || settingsFrag.Path != "/partials/admin/settings/form" ||
+		settingsFrag.Surface != httpx.MetaSurfaceFragment || settingsFrag.Auth != httpx.MetaAuthSession ||
+		settingsFrag.Module != "" || settingsFrag.Permission != "settings:read" ||
+		settingsFrag.Scope != httpx.MetaScopePlatform || settingsFrag.CSRF != httpx.MetaCSRFNone ||
+		settingsFrag.Elevation != httpx.MetaElevationNone || settingsFrag.RateLimit != httpx.MetaRateLimitExempt ||
+		settingsFrag.Concurrency != httpx.MetaConcurrencyNone || settingsFrag.Idempotency != httpx.MetaIdempotencyNone ||
+		len(settingsFrag.Audit) != 1 || settingsFrag.Audit[0] != httpx.AuditTokenDenial ||
+		settingsFrag.InOpenAPI() {
+		t.Errorf("settings fragment meta drifted: %+v", settingsFrag)
 	}
 	homeMeta, ok := byID["page.home"]
 	if !ok {
@@ -438,13 +480,55 @@ func TestServerAccessSurfaceIntegrationWithInjectedGateServices(t *testing.T) {
 			t.Errorf("allowed missing %q: %s", want, allowed)
 		}
 	}
-	for _, unwanted := range []string{"probe.", "machine.", "internal."} {
+	for _, unwanted := range []string{"probe.", "machine.", "internal.", "page.admin.settings.get", "fragment.admin.settings.form.get"} {
 		if strings.Contains(allowed, unwanted) {
-			t.Errorf("allowed includes %q: %s", unwanted, allowed)
+			t.Errorf("API key principal must not see session-only settings routes, found %q in %s", unwanted, allowed)
 		}
 	}
 	if len(data.Menu) != 1 || data.Menu[0].ID != "page.home" || data.Menu[0].Path != "/" {
 		t.Fatalf("menu = %+v", data.Menu)
+	}
+	// 会话主体（settings:read）访问面包含设置页面与刷新片段，写路由仍需 settings:update。
+	hSession, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), server.WithGateServices(httpx.GateServices{
+		Authenticator: testAuthFunc(func(context.Context, *http.Request, httpx.RouteMeta, httpx.AuthMethod) (httpx.Principal, error) {
+			return httpx.Principal{Method: httpx.AuthMethodSession, ActorType: "user", ActorID: "u1", PrincipalID: "s1"}, nil
+		}),
+		Authorizer: testAuthorizer{},
+	}), server.WithAssets(testUIAssets()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessReq := httptest.NewRequest(http.MethodGet, "https://app.example.com/api/v1/access-surface", nil)
+	sessReq.AddCookie(&http.Cookie{Name: "__Host-containix_session", Value: "cnxs_" + strings.Repeat("a", 43)})
+	sessRec := httptest.NewRecorder()
+	hSession.ServeHTTP(sessRec, sessReq)
+	if sessRec.Code != 200 {
+		t.Fatalf("session access-surface = %d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sessEnv core.Envelope
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessEnv); err != nil {
+		t.Fatal(err)
+	}
+	var sessData struct {
+		Allowed []string `json:"allowed"`
+		Menu    []struct {
+			ID string `json:"id"`
+		} `json:"menu"`
+	}
+	if err := json.Unmarshal(sessEnv.Data, &sessData); err != nil {
+		t.Fatal(err)
+	}
+	sessAllowed := strings.Join(sessData.Allowed, ",")
+	for _, want := range []string{"page.admin.settings.get", "fragment.admin.settings.form.get"} {
+		if !strings.Contains(sessAllowed, want) {
+			t.Errorf("session allowed missing %q: %s", want, sessAllowed)
+		}
+	}
+	if strings.Contains(sessAllowed, "page.admin.settings.post") {
+		t.Errorf("session with settings:read must not see settings update route: %s", sessAllowed)
+	}
+	if len(sessData.Menu) != 2 || sessData.Menu[0].ID != "page.admin.settings.get" || sessData.Menu[1].ID != "page.home" {
+		t.Fatalf("session menu = %+v", sessData.Menu)
 	}
 	// 跨源同源校验在 server 组装后同样生效。
 	rec = do(h, http.MethodGet, "/api/v1/access-surface", map[string]string{

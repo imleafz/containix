@@ -83,13 +83,6 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 			_ = avatarStore.Close()
 		}
 	}
-	// #66 合入 internal/audit 后在此注入 settings.WithAuditRecorder(...)（同事务
-	// settings.update 强制审计），并保持 WithSettingsService/默认 ModuleGate 接线。
-	settingsSvc, err := settings.NewService(st)
-	if err != nil {
-		closeAvatar()
-		return nil, err
-	}
 	// 统一副本 ID：审计链、副本注册与 worker/leader 口径一致；生成失败启动 fail-closed。
 	replicaUUID, err := core.NewUUIDv7()
 	if err != nil {
@@ -98,8 +91,8 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	}
 	replicaID := replicaUUID.String()
 	baseline := metrics.NewBaseline(version.Version, string(cfg.Role), strings.TrimPrefix(runtime.Version(), "go"))
-	// #66 审计写入器：管理员用户管理与重置密码同事务落库；同一 Writer/Sink 同时
-	// 注入 identity、authzengine 与网关 GateServices.AuditSink（拒绝/CSRF/认证失败落库）。
+	// #66 审计写入器：管理员用户管理、settings.updated 与重置密码同事务落库；
+	// 同一 Writer/Sink 注入 settings.Service、identity、authzengine 与网关 GateServices.AuditSink。
 	auditWriter, err := audit.NewWriter(st, audit.WriterOptions{
 		ReplicaID: replicaID,
 		Logger:    log,
@@ -110,6 +103,15 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 		return nil, err
 	}
 	auditSink := &audit.Sink{Writer: auditWriter, Logger: log, Metrics: baseline}
+	// #70 系统设置页面与 JSON API 共用 settings.Service 校验/版本并发/审计钩子。
+	settingsSvc, err := settings.NewService(st,
+		settings.WithAuditRecorder(settingsAuditRecorder{writer: auditWriter}),
+		settings.WithCommitHook(auditWriter.Commit),
+	)
+	if err != nil {
+		closeAvatar()
+		return nil, err
+	}
 	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
 	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）；头像存储未注入时
 	// 头像端点 503 fail-closed。

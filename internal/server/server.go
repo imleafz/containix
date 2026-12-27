@@ -326,6 +326,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		brand:        layout.ValidateBrand(layout.BrandProps{SystemName: "Containix"}),
 		assets:       assets,
 		csrfResolver: csrfResolver,
+		settings:     so.settings,
 	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
@@ -364,7 +365,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		if err := registerAPIRoutes(reg, so.identity, so.settings, api.WithAuditService(so.auditSvc)); err != nil {
 			return nil, err
 		}
-		if err := registerUIRoutes(reg, uiDeps, so.auditSvc, log); err != nil {
+		if err := registerUIRoutes(reg, uiDeps, so.settings, so.auditSvc, log); err != nil {
 			return nil, err
 		}
 		staticFS, err := fs.Sub(ui.Static, "static")

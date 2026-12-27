@@ -104,6 +104,11 @@ export function applyValidationFocus(root: ParentNode, afterSwap = false): void 
     if (result && (!summary || !summary.textContent?.trim()) && result.textContent?.trim()) {
       result.focus({ preventScroll: true });
     }
+    // 设置页成功保存后表单被权威快照替换，把焦点移到状态提示，避免焦点落回 body。
+    const settingsNotice = document.getElementById("settings-notice");
+    if (settingsNotice && settingsNotice.textContent?.trim() && document.activeElement === document.body) {
+      settingsNotice.focus({ preventScroll: true });
+    }
   }
 }
 
