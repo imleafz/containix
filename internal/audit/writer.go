@@ -61,9 +61,10 @@ type WriterOptions struct {
 	Now                     func() core.Millis
 	Metrics                 *metrics.Baseline
 	Logger                  *slog.Logger
-	ObjectDenialMaxRate     float64 // <=0 时默认 100/s（安全基线 §11.1）
-	ObjectDenialBurst       float64 // <=0 时取速率值（默认 100）
-	DisableObjectDenialDrop bool    // 显式关闭有界丢弃（不推荐，仅测试/特殊部署）
+	ObjectDenialMaxRate     float64          // <=0 时默认 100/s（安全基线 §11.1）
+	ObjectDenialBurst       float64          // <=0 时取速率值（默认 100）
+	ObjectDenialNow         func() time.Time // 可选：有界丢弃令牌桶时钟；nil 时使用 time.Now
+	DisableObjectDenialDrop bool             // 显式关闭有界丢弃（不推荐，仅测试/特殊部署）
 }
 
 // Writer 是按副本单链追加器。串行化由数据库行锁完成：每次追加先取得
@@ -80,6 +81,7 @@ type Writer struct {
 	logger       *slog.Logger
 	denialRate   float64
 	denialBurst  float64
+	denialNow    func() time.Time
 	denialMu     sync.Mutex
 	denialTokens float64
 	denialAt     time.Time
@@ -118,6 +120,10 @@ func NewWriter(db store.DB, opts WriterOptions) (*Writer, error) {
 	if rate > 0 && burst <= 0 {
 		burst = rate
 	}
+	denialNow := opts.ObjectDenialNow
+	if denialNow == nil {
+		denialNow = time.Now
+	}
 	return &Writer{
 		db:           db,
 		chainID:      chainID,
@@ -127,8 +133,9 @@ func NewWriter(db store.DB, opts WriterOptions) (*Writer, error) {
 		logger:       logger,
 		denialRate:   rate,
 		denialBurst:  burst,
+		denialNow:    denialNow,
 		denialTokens: burst,
-		denialAt:     time.Now(),
+		denialAt:     denialNow(),
 	}, nil
 }
 
@@ -242,7 +249,7 @@ func (w *Writer) checkDrop(entry Entry) (bool, error) {
 	}
 	w.denialMu.Lock()
 	defer w.denialMu.Unlock()
-	now := time.Now()
+	now := w.denialNow()
 	elapsed := now.Sub(w.denialAt).Seconds()
 	if elapsed > 0 {
 		w.denialTokens = min(w.denialBurst, w.denialTokens+elapsed*w.denialRate)

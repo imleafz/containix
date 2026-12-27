@@ -163,6 +163,11 @@ type Worker struct {
 
 	draining atomic.Bool
 
+	// 强制关停时序参数（零值使用生产默认：shutdownCleanupBudget 与清理预算一半）。
+	// 仅供测试注入更宽裕的清理窗口/更短的协作等待，默认行为不变。
+	shutdownCleanupCap time.Duration
+	shutdownCoopWait   time.Duration
+
 	inflightMu sync.Mutex
 	inflight   map[*taskExec]struct{}
 }
@@ -186,6 +191,8 @@ func NewWorker(queue *Queue, opts ...WorkerOption) (*Worker, error) {
 		logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		handlers:      make(map[string]Handler),
 		inflight:      make(map[*taskExec]struct{}),
+		// 默认强制清理预算上限与协作等待沿用生产常量（见 Shutdown）。
+		shutdownCleanupCap: shutdownCleanupBudget,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -646,14 +653,18 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 	}()
 
 	// 从调用方 Shutdown 预算中预留强制清理窗口，避免宽限期耗尽后再额外拖延。
-	cleanupBudget := shutdownCleanupBudget
+	cleanupCap := w.shutdownCleanupCap
+	if cleanupCap <= 0 {
+		cleanupCap = shutdownCleanupBudget
+	}
+	cleanupBudget := cleanupCap
 	graceDeadline := time.Time{}
 	hasGraceDeadline := false
 	if deadline, ok := ctx.Deadline(); ok {
 		total := time.Until(deadline)
 		reserve := total / 3
-		if reserve > cleanupBudget {
-			reserve = cleanupBudget
+		if reserve > cleanupCap {
+			reserve = cleanupCap
 		}
 		if reserve < 50*time.Millisecond {
 			reserve = 50 * time.Millisecond
@@ -712,6 +723,12 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 		coopBudget := cleanupBudget / 2
 		if coopBudget < 10*time.Millisecond {
 			coopBudget = cleanupBudget
+		}
+		if w.shutdownCoopWait > 0 {
+			coopBudget = w.shutdownCoopWait
+			if coopBudget > cleanupBudget {
+				coopBudget = cleanupBudget
+			}
 		}
 		coopTimer := time.NewTimer(coopBudget)
 		cooperativeDone := false
