@@ -26,6 +26,14 @@
 - **SSE/WS 重校验**：建连前完成认证/授权，事件逐条按当前数据库事实过滤；连接存活期间每 15s 心跳复核、最迟不超过 30s 重新求值会话/权限/环境可见性，失效先发 SSE `reset`（`auth_changed`）或 WebSocket 私有关闭码关闭。容器/Pod 日志、exec 与 Docker 事件流是实时流不补发，按订阅时可见性快照与当前资源权限检查（细节与 #35 对齐）。
 - **多租户隔离**：所有查询带作用域约束（env/team/object），不依赖前端显隐；跨表环境一致性由 service 事务校验；团队 API Key 访问平台资源一律 403；对象归属/共享不跨环境；文件对象键与审计/日志不得跨租户泄露内容；平台通道访问按 5.6 留痕。
 
+## 实现注记（#58）
+
+- 逐请求判定引擎位于 `internal/authzengine`（`Engine` 实现 `httpx.Authorizer`，`AuthzContext` 每次 `Authorize`/`AccessSurface` 调用从 `users`、`user_roles`→`roles`→`role_permissions`、`team_members`+`teams.deleted_at`、`environment_grants`/`environment_grant_exceptions`（`revoked_at IS NULL AND expires_at >` 数据库时间）、`api_keys` 与 `object_ownership`/`object_shares` 重新加载事实；不读取 `environment_tags`；请求内仅对只读事实与环境/团队存在性、对象归属/共享查询做 memoize，不跨请求缓存；当前 schema 无 `authz_epoch` 列，未来有界缓存只能把 epoch 作为失效提示）。`app.NewWithStore` 通过 `server.WithAuthorizer` 默认注入真实引擎。
+- 平台通道按平台角色动作并集 + 内置三角色全局环境范围（自定义平台角色仅显式 `subject_type=user` grant/例外）；团队通道按团队分别求值（有效成员 + 该团队角色动作 + 该团队 grant/例外），不跨团队/跨通道并集；`environment:manage` 目录动作仍仅平台角色可持有，范围级别与目录动作命名空间隔离。`init()` 同理校验内置模板精确集合，损坏/未知权限表达式、`*` 用于非 `platform_admin`、API Key 权限 JSON 非法/越界一律 fail-closed 拒绝。
+- 对象层按 §5.3 判定：`list/read/logs` 不按归属隐藏；其他对象操作要求角色动作 + 环境范围 + 归属用户/所属团队/环境 manage 级别/平台通道管理者，无归属对象可用，`object_shares` 仅 reference 不授予对象操作，`:share` 需归属者/管理者，`environment:claim` 仅平台通道；缺少对象权限或对象不存在均返回 404（网关映射 `object_denied` 内部审计，可由 #66 有界丢弃）；`AuthorizeObjects` 预检任一失败整批 404，不执行副作用。
+- `elevation=required` 路由先按 permission/通道/范围授权，用户会话还须具备有效内置 `platform_admin` 角色（否则 403 不泄露细节）；API Key 在 permission 通过后由网关 elevation 阶段返回 `ELEVATION_REQUIRED`。API Key 主体由默认只读 provider 解析 `api_keys`（personal 按 owner 全通道求值并与非空 permissions 交集；team 仅指定团队通道，有效权限 = 密钥 permissions ∩ 签发人团队当前权限与范围，平台资源 403；owner 停用/移出团队/吊销/过期/团队软删除即时失效），`APIKeyProvider` 预留 #63 扩展点。
+- 审计：拒绝与对象 404 由网关按 `RouteMeta.audit=["denial"]` 写入，本引擎不重复写拒绝事件；仅内置 `platform_viewer` 平台只读通道的集合/导出类只读访问（按路由元数据路径/权限判定，不绑定路由 id 命名）与 SSE/WS 订阅在通过 `authzengine.WithAuditSink` 注入审计 sink 时写一条 `outcome=allow` 事件（`app.NewWithStore` 当前仅通过 `server.WithAuthorizer` 注入授权引擎，未注入审计 sink；组合根审计接线由后续集成任务处理）；break-glass 允许事件由网关 elevation 阶段写 `authorization.elevation_granted`。`AccessSurface` 环境作用域携带与后端 `RequiredScopeLevel` 同一规则的路由级最小范围级别信息，供 `internal/accesssurface` 过滤敏感环境页面。测试见[测试](../dev/testing.md)与 [门禁](../dev/gates.md)。
+
 ## 备选方案
 
 - 把角色/权限写入 JWT 或 API Key 以减少查询：无法即时响应停用、移出团队或权限撤销，且与“每请求按数据库事实求值”硬约束冲突，否决。

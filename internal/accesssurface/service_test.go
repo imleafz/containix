@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/imleafz/containix/internal/accesssurface"
+	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 )
@@ -103,5 +104,91 @@ func TestServiceResolveReusableFilteringWithoutHTTP(t *testing.T) {
 	_, appErr = svc.Resolve(context.Background(), session, httpx.ScopeSelection{Kind: httpx.AccessScopeTeam, TeamID: "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a10"}, httpx.AccessSurfaceDecision{})
 	if appErr == nil || appErr.Code != core.CodeForbidden {
 		t.Fatalf("forbidden scope error = %+v", appErr)
+	}
+}
+
+func TestServiceResolveWildcardNormalizationAndEnvironmentScopeLevels(t *testing.T) {
+	reg := httpx.NewRegistry(httpx.RegistryOptions{})
+	register := func(meta httpx.RouteMeta) {
+		t.Helper()
+		if err := reg.Register(meta, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register(httpx.RouteMeta{
+		ID: "api.environment.get", OperationID: "getEnvironment", Method: http.MethodGet,
+		Path: "/api/v1/environments/{envId}", Surface: httpx.MetaSurfaceAPI,
+		Auth: httpx.MetaAuthSessionOrAPIKey, Permission: "environment:read",
+		Scope: httpx.MetaScopeEnvironment, CSRF: httpx.MetaCSRFNone,
+		Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenDenial},
+		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
+		Idempotency: httpx.MetaIdempotencyNone,
+	})
+	register(httpx.RouteMeta{
+		ID: "api.environment.tags.get", OperationID: "getEnvironmentTags", Method: http.MethodGet,
+		Path: "/api/v1/environments/{envId}/tags", Surface: httpx.MetaSurfaceAPI,
+		Auth: httpx.MetaAuthSessionOrAPIKey, Permission: "environment:read",
+		Scope: httpx.MetaScopeEnvironment, CSRF: httpx.MetaCSRFNone,
+		Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenDenial},
+		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
+		Idempotency: httpx.MetaIdempotencyNone,
+	})
+	register(httpx.RouteMeta{
+		ID: "api.environment.access.get", OperationID: "getEnvironmentAccess", Method: http.MethodGet,
+		Path: "/api/v1/environments/{envId}/access", Surface: httpx.MetaSurfaceAPI,
+		Auth: httpx.MetaAuthSessionOrAPIKey, Permission: "",
+		Scope: httpx.MetaScopeEnvironment, CSRF: httpx.MetaCSRFNone,
+		Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenNone},
+		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
+		Idempotency: httpx.MetaIdempotencyNone,
+	})
+	svc := accesssurface.Service{Registry: reg}
+	session := httpx.Principal{Method: httpx.AuthMethodSession, ActorType: "user", ActorID: "u1"}
+
+	// 防御性折叠：权限集合含 "*" 时规范为 ["*"]。
+	data, appErr := svc.Resolve(context.Background(), session, httpx.ScopeSelection{Kind: httpx.AccessScopePlatform}, httpx.AccessSurfaceDecision{
+		HasPlatformRole: true,
+		Permissions:     []string{"settings:read", "*", "container:list", "*"},
+	})
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	if len(data.Permissions) != 1 || data.Permissions[0] != "*" {
+		t.Fatalf("wildcard permissions not folded: %v", data.Permissions)
+	}
+
+	envSel := httpx.ScopeSelection{Kind: httpx.AccessScopeEnvironment, EnvID: "019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a01"}
+	readDecision := httpx.AccessSurfaceDecision{
+		ScopeAllowed:          true,
+		Permissions:           []string{"environment:read"},
+		EnvironmentScopeLevel: authz.ScopeLevelRead,
+		PermissionLevels:      map[string]authz.ScopeLevel{"environment:read": authz.ScopeLevelRead},
+	}
+	data, appErr = svc.Resolve(context.Background(), session, envSel, readDecision)
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	if len(data.Allowed) != 1 || data.Allowed[0] != "api.environment.get" {
+		t.Fatalf("read-level allowed = %v, want only normal environment route", data.Allowed)
+	}
+	manageDecision := httpx.AccessSurfaceDecision{
+		ScopeAllowed:          true,
+		Permissions:           []string{"environment:read"},
+		EnvironmentScopeLevel: authz.ScopeLevelManage,
+		PermissionLevels:      map[string]authz.ScopeLevel{"environment:read": authz.ScopeLevelManage},
+	}
+	data, appErr = svc.Resolve(context.Background(), session, envSel, manageDecision)
+	if appErr != nil {
+		t.Fatal(appErr)
+	}
+	if len(data.Allowed) != 3 {
+		t.Fatalf("manage-level allowed = %v, want normal + tags + access", data.Allowed)
+	}
+	// 旧式决策（未携带环境级别元数据）保持向后兼容。
+	data, appErr = svc.Resolve(context.Background(), session, envSel, httpx.AccessSurfaceDecision{
+		ScopeAllowed: true, Permissions: []string{"environment:read"},
+	})
+	if appErr != nil || len(data.Allowed) != 3 {
+		t.Fatalf("legacy decision allowed=%v err=%v", data.Allowed, appErr)
 	}
 }
