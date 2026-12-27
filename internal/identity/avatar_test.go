@@ -138,6 +138,24 @@ func TestAvatarUploadReplaceDeleteReadAndBoundaries(t *testing.T) {
 		viewer := env.mustRegister("viewer@example.com", testPassword, "Viewer")
 		env.audit.reset()
 
+		// 替换与读取边界：无头像但携带结构合法且不匹配的 If-Match 先返回 412，匹配的
+		// 当前 ETag 才进入方法语义返回 404。
+		noAvatar, appErr := env.svc.UserByID(env.ctx, owner.User.ID)
+		if appErr != nil || noAvatar.ETag() == "" {
+			t.Fatalf("UserByID before avatar: %+v err=%v", noAvatar, appErr)
+		}
+		mismatchedETag := `"` + strings.Repeat("f", 64) + `"`
+		if mismatchedETag == noAvatar.ETag() {
+			t.Fatal("test ETag collision")
+		}
+		if _, appErr := env.svc.DeleteAvatar(env.ctx, owner.User.ID, &mismatchedETag); appErr == nil || appErr.Code != core.CodePreconditionFailed {
+			t.Fatalf("DeleteAvatar no avatar + mismatched If-Match = %+v, want 412", appErr)
+		}
+		matchedETag := noAvatar.ETag()
+		if _, appErr := env.svc.DeleteAvatar(env.ctx, owner.User.ID, &matchedETag); appErr == nil || appErr.Code != core.CodeNotFound {
+			t.Fatalf("DeleteAvatar no avatar + matching If-Match = %+v, want 404", appErr)
+		}
+
 		// 上传带 PNG 元数据块的头像：重编码剥离元数据、写入 UUIDv7 对象键、更新 avatar_key。
 		marker := []byte("containix-secret-avatar-metadata")
 		pngWithMeta := insertPNGChunkBeforeIEND(t, testPNGBytes(t, 24, 18), "tEXt", append([]byte("Comment\x00"), marker...))

@@ -207,6 +207,25 @@ func validateProfileContractResponse(t *testing.T, doc *contract.Document, metho
 	}
 }
 
+func assertFileJSONError(t *testing.T, rec *httptest.ResponseRecorder, status int, code core.Code) core.Envelope {
+	t.Helper()
+	if rec.Code != status {
+		t.Fatalf("file error status = %d, want %d body=%s", rec.Code, status, rec.Body.String())
+	}
+	if rec.Header().Get("Content-Type") != core.ContentTypeJSON ||
+		rec.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML ||
+		rec.Header().Get("Cache-Control") != "no-store" ||
+		rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("file error headers = %v", rec.Header())
+	}
+	env := decodeAPIEnvelope(t, rec)
+	if env.Success || env.Code != code {
+		t.Fatalf("file error envelope = %+v, want code %s", env, code)
+	}
+	return env
+}
+
 func profileContractDoc(t *testing.T, s *profileTestServer) *contract.Document {
 	t.Helper()
 	if problems := contract.Default.CheckRouteCoverage(s.reg.Snapshot()); len(problems) != 0 {
@@ -896,16 +915,49 @@ func TestProfileAvatarAPIFlowBoundariesAndReadContract(t *testing.T) {
 	if readRec.Code != http.StatusNotModified || readRec.Body.Len() != 0 || readRec.Header().Get("ETag") != etag {
 		t.Fatalf("avatar 304 = %d body=%q ETag=%q", readRec.Code, readRec.Body.String(), readRec.Header().Get("ETag"))
 	}
+	// RFC 9110 §13.1.2 弱比较：If-None-Match: W/"..." 与强 ETag 等价返回 304。
+	weakRead := s.do(http.MethodGet, "/files/avatars/"+name, profileRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
+		headers: map[string]string{"If-None-Match": `W/` + etag},
+	})
+	if weakRead.Code != http.StatusNotModified || weakRead.Body.Len() != 0 ||
+		weakRead.Header().Get("ETag") != etag ||
+		weakRead.Header().Get("Cache-Control") != "private, max-age=3600" ||
+		weakRead.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML {
+		t.Fatalf("avatar weak 304 = %d body=%q headers=%v", weakRead.Code, weakRead.Body.String(), weakRead.Header())
+	}
+	weakMismatch := s.do(http.MethodGet, "/files/avatars/"+name, profileRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
+		headers: map[string]string{"If-None-Match": `W/"deadbeef"`},
+	})
+	if weakMismatch.Code != http.StatusOK || weakMismatch.Body.Len() != len(disk) {
+		t.Fatalf("avatar weak mismatch = %d len=%d", weakMismatch.Code, weakMismatch.Body.Len())
+	}
 	headRec := s.do(http.MethodHead, "/files/avatars/"+name, profileRequestOptions{
 		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
 	})
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("avatar HEAD = %d body=%q ct=%q", headRec.Code, headRec.Body.String(), headRec.Header().Get("Content-Type"))
 	}
-	// 未认证 401；非法名称/未引用名称 404 且不泄露存储路径。
+	// 未认证 401；未知查询参数 422 unknown_parameter；非法名称/未引用名称 404，
+	// 错误均使用 API 错误外壳 + 非 HTML CSP（CSPNonHTML）且不泄露存储路径。
 	unauthRead := s.do(http.MethodGet, "/files/avatars/"+name, profileRequestOptions{})
-	if unauthRead.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated avatar read = %d", unauthRead.Code)
+	unauthEnv := assertFileJSONError(t, unauthRead, http.StatusUnauthorized, core.CodeUnauthenticated)
+	if strings.Contains(unauthRead.Body.String(), s.avatarRoot) || strings.Contains(string(unauthEnv.Data), name) {
+		t.Fatalf("unauthenticated file error leaked path: %s", unauthRead.Body.String())
+	}
+	unknownQuery := s.do(http.MethodGet, "/files/avatars/"+name+"?foo=1&bar=2", profileRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
+	})
+	unknownEnv := assertFileJSONError(t, unknownQuery, http.StatusUnprocessableEntity, core.CodeValidationError)
+	unknownFields := envelopeFields(t, unknownEnv)
+	if len(unknownFields) != 2 ||
+		unknownFields[0].Field != "bar" || unknownFields[0].Code != core.FieldUnknownParameter ||
+		unknownFields[1].Field != "foo" || unknownFields[1].Code != core.FieldUnknownParameter {
+		t.Fatalf("file route unknown query fields = %+v", unknownFields)
+	}
+	if strings.Contains(unknownQuery.Body.String(), s.avatarRoot) {
+		t.Fatalf("unknown-query error leaked storage path: %s", unknownQuery.Body.String())
 	}
 	for _, badName := range []string{
 		"..%2Fsecret.png", "not-a-uuid.png", strings.ToUpper(name),
@@ -914,18 +966,19 @@ func TestProfileAvatarAPIFlowBoundariesAndReadContract(t *testing.T) {
 		badRec := s.do(http.MethodGet, "/files/avatars/"+badName, profileRequestOptions{
 			cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
 		})
-		if badRec.Code != http.StatusNotFound {
-			t.Fatalf("avatar bad name %q = %d body=%s", badName, badRec.Code, badRec.Body.String())
+		badEnv := assertFileJSONError(t, badRec, http.StatusNotFound, core.CodeNotFound)
+		if badEnv.Message != "Not found." || len(badEnv.Data) != 0 {
+			t.Fatalf("avatar bad name %q envelope = %+v", badName, badEnv)
 		}
-		if strings.Contains(badRec.Body.String(), s.avatarRoot) || strings.Contains(badRec.Body.String(), "avatars/") {
-			t.Fatalf("avatar error leaked storage path for %q: %s", badName, badRec.Body.String())
+		if strings.Contains(badRec.Body.String(), s.avatarRoot) || strings.Contains(badRec.Body.String(), "avatars/") ||
+			strings.Contains(badRec.Body.String(), badName) {
+			t.Fatalf("avatar error leaked path for %q: %s", badName, badRec.Body.String())
 		}
 	}
-	if got := s.do(http.MethodGet, "/files/avatars/not-a-uuid.png", profileRequestOptions{
+	unreferenced := s.do(http.MethodGet, "/files/avatars/not-a-uuid.png", profileRequestOptions{
 		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
-	}); got.Code != http.StatusNotFound {
-		t.Fatalf("unreferenced avatar = %d", got.Code)
-	}
+	})
+	assertFileJSONError(t, unreferenced, http.StatusNotFound, core.CodeNotFound)
 
 	// 跨用户防护：viewer 的 DELETE/PATCH 不会影响 owner 头像；viewer 未设置头像 DELETE 404。
 	viewerCookies, viewerCSRF := sessionAuthCookies(viewerSession)
@@ -1017,6 +1070,10 @@ func TestProfileAvatarAPIFlowBoundariesAndReadContract(t *testing.T) {
 	}); got.Code != http.StatusNotFound {
 		t.Fatalf("deleted avatar still readable: %d", got.Code)
 	}
+	deletedRead := s.do(http.MethodGet, "/files/avatars/"+newName, profileRequestOptions{
+		cookies: []*http.Cookie{{Name: identity.SessionCookieName, Value: ownerSession.Token}},
+	})
+	assertFileJSONError(t, deletedRead, http.StatusNotFound, core.CodeNotFound)
 	rec = s.do(http.MethodDelete, "/api/v1/profile/avatar", profileRequestOptions{cookies: ownerCookies, csrfHeader: ownerCSRF})
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("second delete avatar = %d body=%s", rec.Code, rec.Body.String())

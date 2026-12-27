@@ -416,7 +416,8 @@ func DetectSurface(r *http.Request) Surface {
 		p == "/debug/pprof" || strings.HasPrefix(p, "/debug/pprof/"),
 		p == "/static" || strings.HasPrefix(p, "/static/"):
 		return SurfaceProbe
-	case strings.HasPrefix(p, "/api/"), strings.HasPrefix(p, "/internal/"):
+	case strings.HasPrefix(p, "/api/"), strings.HasPrefix(p, "/internal/"),
+		p == "/files", strings.HasPrefix(p, "/files/"):
 		return SurfaceAPI
 	default:
 		return SurfaceHTML

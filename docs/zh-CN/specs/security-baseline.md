@@ -269,7 +269,7 @@
 
 图像处理必须使用受限的 Go 标准库解码器并设置资源上限/并发信号量；不得调用外部 ImageMagick 等；拒绝解码错误、截断或超限文件（fail-closed）。
 
-- **#52 头像上传实现说明**：`POST /api/v1/profile/avatar` 接受原始 PNG/JPEG 请求体（`image/png`/`image/jpeg`/`application/octet-stream`，请求体上限 1 MiB；超过 1 MiB 返回 413 `PAYLOAD_TOO_LARGE`，格式/尺寸/像素/APNG 等校验失败返回 422 `VALIDATION_ERROR` 字段 `avatar`）；服务端按魔数与完整解码判定真实格式并重编码，不信任请求 `Content-Type`；`/files/avatars/{name}` 仅已认证会话可读并按 `users.avatar_key` 数据库引用查找。`users` 表无 `phone` 列，v0.1.0 的 `PATCH /api/v1/profile` 仅接受 `display_name`/`email`，`phone` 等未知字段返回 422 `unknown_field`。
+- **#52 头像上传实现说明**：`POST /api/v1/profile/avatar` 接受原始 PNG/JPEG 请求体（`image/png`/`image/jpeg`/`application/octet-stream`，请求体上限 1 MiB；超过 1 MiB 返回 413 `PAYLOAD_TOO_LARGE`，格式/尺寸/像素/APNG 等校验失败返回 422 `VALIDATION_ERROR` 字段 `avatar`）；服务端按魔数与完整解码判定真实格式并重编码，不信任请求 `Content-Type`；`/files/avatars/{name}` 仅已认证会话可读并按 `users.avatar_key` 数据库引用查找，未知查询参数 422 `unknown_parameter`、弱 `If-None-Match: W/"..."` 按 RFC 9110 弱比较返回 304，401/404/422 统一 API 错误外壳与 `CSPNonHTML` 非 HTML CSP 且不泄露路径。`users` 表无 `phone` 列，v0.1.0 的 `PATCH /api/v1/profile` 仅接受 `display_name`/`email`，`phone` 等未知字段返回 422 `unknown_field`；`display_name` 共享校验拒绝 NUL/C0/C1/DEL 控制字符（422 `invalid_format`，SQLite/PostgreSQL 一致）。并发登录/管理员重置与自助改密通过口令凭据快照在签发事务内严格比对防止旧口令签发有效会话；失败审计在事务回滚后经外部 `AuditSink` 写入。
 
 ### 7.3 路径安全
 

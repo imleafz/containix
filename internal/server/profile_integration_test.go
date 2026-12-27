@@ -16,6 +16,7 @@ import (
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
+	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/storage"
@@ -123,12 +124,18 @@ func TestServerProfileAndAvatarWiringThroughGateway(t *testing.T) {
 		t.Fatalf("avatar upload user = %+v err=%v", updated, err)
 	}
 	avatarPath := *updated.AvatarURL
-	// 匿名读取 401；会话读取 200 + 正确头。
+	// 匿名读取 401（JSON 错误外壳 + 非 HTML CSP）；会话读取 200 + 正确头。
 	req := httptest.NewRequest(http.MethodGet, origin+avatarPath, nil)
 	anon := httptest.NewRecorder()
 	h.ServeHTTP(anon, req)
-	if anon.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous avatar read = %d body=%s", anon.Code, anon.Body.String())
+	if anon.Code != http.StatusUnauthorized ||
+		anon.Header().Get("Content-Type") != core.ContentTypeJSON ||
+		anon.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML ||
+		anon.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("anonymous avatar read = %d headers=%v body=%s", anon.Code, anon.Header(), anon.Body.String())
+	}
+	if env := decodeServerEnvelope(t, anon); env.Code != core.CodeUnauthenticated {
+		t.Fatalf("anonymous avatar envelope = %+v", env)
 	}
 	req = httptest.NewRequest(http.MethodGet, origin+avatarPath, nil)
 	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: login.Session.Token})
@@ -136,6 +143,7 @@ func TestServerProfileAndAvatarWiringThroughGateway(t *testing.T) {
 	h.ServeHTTP(read, req)
 	if read.Code != http.StatusOK || read.Header().Get("Content-Type") != "image/png" ||
 		read.Header().Get("Cache-Control") != "private, max-age=3600" || read.Header().Get("ETag") == "" ||
+		read.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML ||
 		read.Header().Get("X-Content-Type-Options") != "nosniff" ||
 		read.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatalf("avatar read = %d headers=%v", read.Code, read.Header())
@@ -143,7 +151,29 @@ func TestServerProfileAndAvatarWiringThroughGateway(t *testing.T) {
 	if _, err := png.Decode(bytes.NewReader(read.Body.Bytes())); err != nil {
 		t.Fatalf("served avatar is not valid png: %v", err)
 	}
-	// 删除头像 -> 204 且读取 404。
+	// 未知查询参数 422 unknown_parameter，同样使用 JSON 外壳与非 HTML CSP。
+	req = httptest.NewRequest(http.MethodGet, origin+avatarPath+"?bogus=1", nil)
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: login.Session.Token})
+	queryRec := httptest.NewRecorder()
+	h.ServeHTTP(queryRec, req)
+	if queryRec.Code != http.StatusUnprocessableEntity ||
+		queryRec.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML ||
+		!strings.Contains(queryRec.Body.String(), `"field":"bogus"`) ||
+		!strings.Contains(queryRec.Body.String(), `"code":"unknown_parameter"`) {
+		t.Fatalf("avatar unknown query = %d headers=%v body=%s", queryRec.Code, queryRec.Header(), queryRec.Body.String())
+	}
+	// 弱 If-None-Match 按 RFC 弱比较返回 304。
+	req = httptest.NewRequest(http.MethodGet, origin+avatarPath, nil)
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: login.Session.Token})
+	req.Header.Set("If-None-Match", "W/"+read.Header().Get("ETag"))
+	weak304 := httptest.NewRecorder()
+	h.ServeHTTP(weak304, req)
+	if weak304.Code != http.StatusNotModified || weak304.Body.Len() != 0 ||
+		weak304.Header().Get("ETag") != read.Header().Get("ETag") ||
+		weak304.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML {
+		t.Fatalf("avatar weak 304 = %d headers=%v", weak304.Code, weak304.Header())
+	}
+	// 删除头像 -> 204 且读取 404（JSON 错误外壳 + 非 HTML CSP，不泄露宿主路径）。
 	rec = do(http.MethodDelete, "/api/v1/profile/avatar", nil, "", csrf)
 	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
 		t.Fatalf("avatar delete = %d body=%q", rec.Code, rec.Body.String())
@@ -152,7 +182,13 @@ func TestServerProfileAndAvatarWiringThroughGateway(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: login.Session.Token})
 	missing := httptest.NewRecorder()
 	h.ServeHTTP(missing, req)
-	if missing.Code != http.StatusNotFound || strings.Contains(missing.Body.String(), avatarRoot) {
-		t.Fatalf("deleted avatar read = %d body=%s", missing.Code, missing.Body.String())
+	if missing.Code != http.StatusNotFound ||
+		missing.Header().Get("Content-Type") != core.ContentTypeJSON ||
+		missing.Header().Get("Content-Security-Policy") != httpx.CSPNonHTML ||
+		strings.Contains(missing.Body.String(), avatarRoot) {
+		t.Fatalf("deleted avatar read = %d headers=%v body=%s", missing.Code, missing.Header(), missing.Body.String())
+	}
+	if env := decodeServerEnvelope(t, missing); env.Code != core.CodeNotFound || len(env.Data) != 0 {
+		t.Fatalf("deleted avatar envelope = %+v", env)
 	}
 }

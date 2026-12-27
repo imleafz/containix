@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/imleafz/containix/internal/crypto"
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/storage"
+	"github.com/imleafz/containix/internal/store"
 	"github.com/imleafz/containix/internal/testutil/testdb"
 )
 
@@ -506,6 +508,298 @@ func TestChangePasswordTOTPHookFailClosed(t *testing.T) {
 		})
 		if appErr != nil {
 			t.Fatalf("otp_enabled=false change password: %v", appErr)
+		}
+	})
+}
+
+func TestLoginPasswordChangeAndAdminResetRaceCannotIssueSession(t *testing.T) {
+	eachProfileDialect(t, func(t *testing.T, env *profileEnv) {
+		type loginOutcome struct {
+			res    identity.LoginResult
+			appErr *core.Error
+		}
+		assertLoginFailsWithoutSession := func(userID string, loginCh <-chan loginOutcome, wantAuditAction string) {
+			t.Helper()
+			var out loginOutcome
+			select {
+			case out = <-loginCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("blocked login did not return after gate release")
+			}
+			requireCode(t, out.appErr, core.CodeUnauthenticated)
+			if out.res.Session != nil {
+				t.Fatalf("stale login returned session: %+v", out.res.Session)
+			}
+			if n := env.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", userID); n != 0 {
+				t.Fatalf("stale login created %d session rows", n)
+			}
+			var loginFailed, loginSucceeded, expected bool
+			for _, ev := range env.audit.snapshot() {
+				switch ev.Action {
+				case "auth.login.failed":
+					loginFailed = true
+				case "auth.login":
+					loginSucceeded = true
+				}
+				if ev.Action == wantAuditAction && ev.Outcome == "success" {
+					expected = true
+				}
+			}
+			if !loginFailed || loginSucceeded || !expected {
+				t.Fatalf("audit actions after stale login: %+v (want action %s)", env.audit.snapshot(), wantAuditAction)
+			}
+		}
+
+		// 自助改密竞态：Login 已验证旧口令后暂停，ChangePassword 提交新哈希与代际 2，
+		// 放行 Login 必须 401 且不插入会话（即使它读到了新的 session_generation）。
+		first := env.mustRegister("race-self@example.com", testPassword, "RaceSelf")
+		env.writeSettings(`{"security":{"registration_enabled":true}}`)
+		env.audit.reset()
+		entered, release := env.fh.armVerifyGate()
+		selfLoginCh := make(chan loginOutcome, 1)
+		go func() {
+			res, appErr := env.svc.Login(env.ctx, "race-self@example.com", testPassword)
+			selfLoginCh <- loginOutcome{res: res, appErr: appErr}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			release()
+			t.Fatal("login did not reach password verification gate")
+		}
+		if _, appErr := env.svc.ChangePassword(env.ctx, first.User.ID, identity.ChangePasswordInput{
+			CurrentPassword: testPassword, NewPassword: testPassword2,
+		}); appErr != nil {
+			release()
+			t.Fatalf("ChangePassword during login race: %v", appErr)
+		}
+		release()
+		assertLoginFailsWithoutSession(first.User.ID, selfLoginCh, identity.AuditActionProfilePassword)
+		if res, appErr := env.svc.Login(env.ctx, "race-self@example.com", testPassword2); appErr != nil || res.Session == nil {
+			t.Fatalf("new password login after race = %+v err=%v", res, appErr)
+		}
+
+		// 管理员重置竞态：同样固定时序，旧口令验证通过的 Login 在重置后必须失败且无会话。
+		second := env.mustRegister("race-reset@example.com", testPassword, "RaceReset")
+		env.audit.reset()
+		entered, release = env.fh.armVerifyGate()
+		resetLoginCh := make(chan loginOutcome, 1)
+		go func() {
+			res, appErr := env.svc.Login(env.ctx, "race-reset@example.com", testPassword)
+			resetLoginCh <- loginOutcome{res: res, appErr: appErr}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			release()
+			t.Fatal("reset-race login did not reach password verification gate")
+		}
+		if appErr := env.svc.AdminResetPassword(env.ctx, first.User.ID, second.User.ID, "admin reset long passphrase"); appErr != nil {
+			release()
+			t.Fatalf("AdminResetPassword during login race: %v", appErr)
+		}
+		release()
+		assertLoginFailsWithoutSession(second.User.ID, resetLoginCh, "auth.password.reset")
+		if res, appErr := env.svc.Login(env.ctx, "race-reset@example.com", "admin reset long passphrase"); appErr != nil || res.Session == nil {
+			t.Fatalf("new password login after admin reset race = %+v err=%v", res, appErr)
+		}
+
+		// MFA 预认证分支：旧口令验证后改密提交，放行 Login 不得签发 mfa_login 挑战。
+		mfaUser := env.mustRegister("race-mfa@example.com", testPassword, "RaceMFA")
+		env.exec(`INSERT INTO user_totp (user_id, secret_encrypted, enabled, confirmed_at, last_used_at, created_at, updated_at)
+			VALUES (?, '{"v":1}', 1, 1, NULL, 1, 1)`, mfaUser.User.ID)
+		env.writeSettings(`{"security":{"otp_enabled":true}}`)
+		mfaSvc := env.serviceWith(identity.WithTOTPVerifier(&fakeTOTPVerifier{ok: true}))
+		env.audit.reset()
+		entered, release = env.fh.armVerifyGate()
+		mfaLoginCh := make(chan loginOutcome, 1)
+		go func() {
+			res, appErr := mfaSvc.Login(env.ctx, "race-mfa@example.com", testPassword)
+			mfaLoginCh <- loginOutcome{res: res, appErr: appErr}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			release()
+			t.Fatal("mfa-race login did not reach password verification gate")
+		}
+		if _, appErr := mfaSvc.ChangePassword(env.ctx, mfaUser.User.ID, identity.ChangePasswordInput{
+			CurrentPassword: testPassword, NewPassword: testPassword2, TOTPCode: "123456",
+		}); appErr != nil {
+			release()
+			t.Fatalf("MFA ChangePassword during login race: %v", appErr)
+		}
+		release()
+		var mfaOut loginOutcome
+		select {
+		case mfaOut = <-mfaLoginCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("blocked mfa login did not return")
+		}
+		requireCode(t, mfaOut.appErr, core.CodeUnauthenticated)
+		if mfaOut.res.ChallengeToken != "" || mfaOut.res.MFARequired {
+			t.Fatalf("stale MFA login returned challenge: %+v", mfaOut.res)
+		}
+		if n := env.queryInt("SELECT COUNT(*) FROM auth_challenges WHERE user_id = ?", mfaUser.User.ID); n != 0 {
+			t.Fatalf("stale MFA login created %d auth_challenges rows", n)
+		}
+		if n := env.queryInt("SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", mfaUser.User.ID); n != 0 {
+			t.Fatalf("stale MFA login created %d sessions", n)
+		}
+	})
+}
+
+type dbBackedAuditSink struct {
+	db  store.DB
+	mu  sync.Mutex
+	err error
+}
+
+func (s *dbBackedAuditSink) Record(ctx context.Context, event identity.AuditEvent) {
+	raw, err := json.Marshal(event.Details)
+	if err == nil {
+		id, idErr := core.NewUUIDv7()
+		if idErr != nil {
+			err = idErr
+		} else {
+			_, err = s.db.Exec(ctx,
+				"INSERT INTO test_audit_events (id, action, outcome, details) VALUES (?, ?, ?, ?)",
+				id.String(), event.Action, event.Outcome, string(raw))
+		}
+	}
+	if err != nil {
+		s.mu.Lock()
+		if s.err == nil {
+			s.err = err
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *dbBackedAuditSink) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+func TestDBBackedAuditSinkNoDeadlockOnConcurrentChangePassword(t *testing.T) {
+	eachProfileDialect(t, func(t *testing.T, env *profileEnv) {
+		user := env.mustRegister("audit-db@example.com", testPassword, "AuditDB")
+		env.exec("CREATE TABLE test_audit_events (id TEXT PRIMARY KEY, action TEXT NOT NULL, outcome TEXT NOT NULL, details TEXT NOT NULL)")
+		sink := &dbBackedAuditSink{db: env.st}
+		svc := env.serviceWith(identity.WithAuditSink(sink))
+		env.fh.delay = 10 * time.Millisecond
+		ctx, cancel := context.WithTimeout(env.ctx, 2*time.Second)
+		defer cancel()
+
+		type outcome struct {
+			revoked int64
+			appErr  *core.Error
+		}
+		start := make(chan struct{})
+		results := make(chan outcome, 2)
+		for _, newPassword := range []string{testPassword2, "third long passphrase value"} {
+			newPassword := newPassword
+			go func() {
+				<-start
+				revoked, appErr := svc.ChangePassword(ctx, user.User.ID, identity.ChangePasswordInput{
+					CurrentPassword: testPassword, NewPassword: newPassword,
+				})
+				results <- outcome{revoked: revoked, appErr: appErr}
+			}()
+		}
+		started := time.Now()
+		close(start)
+		var successes, failures int
+		for i := 0; i < 2; i++ {
+			select {
+			case out := <-results:
+				if out.appErr == nil {
+					successes++
+				} else if out.appErr.Code == core.CodeUnauthenticated {
+					failures++
+				} else {
+					t.Fatalf("unexpected concurrent change result: %+v", out.appErr)
+				}
+			case <-ctx.Done():
+				t.Fatalf("concurrent ChangePassword blocked (likely audit deadlock inside transaction): %v", ctx.Err())
+			}
+		}
+		elapsed := time.Since(started)
+		if successes != 1 || failures != 1 {
+			t.Fatalf("concurrent change successes=%d failures=%d", successes, failures)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("concurrent ChangePassword took %v; failed audit must run after rollback", elapsed)
+		}
+		if err := sink.Err(); err != nil {
+			t.Fatalf("DB-backed audit sink error: %v", err)
+		}
+		rows, err := env.st.Query(env.ctx, "SELECT action, outcome FROM test_audit_events")
+		if err != nil {
+			t.Fatalf("query test_audit_events: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		actions := map[string]int{}
+		for rows.Next() {
+			var action, outcome string
+			if err := rows.Scan(&action, &outcome); err != nil {
+				t.Fatalf("scan audit row: %v", err)
+			}
+			actions[action+"|"+outcome]++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("audit rows err: %v", err)
+		}
+		if actions[identity.AuditActionProfilePassword+"|success"] != 1 ||
+			actions[identity.AuditActionProfilePasswordFail+"|failure"] != 1 {
+			t.Fatalf("DB audit rows = %v, want one success and one failure", actions)
+		}
+	})
+}
+
+func TestDisplayNameRejectsControlCharactersBothDialects(t *testing.T) {
+	eachProfileDialect(t, func(t *testing.T, env *profileEnv) {
+		invalidNames := []string{
+			"Bad\x00Name",
+			"Bad\x1fName",
+			"Bad\nName",
+			"Bad\x7fName",
+			"Bad\u0085Name",
+			"\x01Leading",
+		}
+		for i, raw := range invalidNames {
+			email := fmt.Sprintf("ctrl-register-%d@example.com", i)
+			_, appErr := env.svc.Register(env.ctx, identity.RegisterInput{
+				Email: email, Password: testPassword, DisplayName: raw,
+			})
+			requireCode(t, appErr, core.CodeValidationError)
+			if len(appErr.Fields) != 1 || appErr.Fields[0].Field != "display_name" ||
+				appErr.Fields[0].Code != core.FieldInvalidFormat {
+				t.Fatalf("Register display_name=%q fields = %+v", raw, appErr.Fields)
+			}
+		}
+		first := env.mustRegister("admin@example.com", testPassword, "Admin")
+		for _, raw := range invalidNames {
+			raw := raw
+			_, appErr := env.svc.UpdateProfile(env.ctx, first.User.ID, identity.ProfileUpdateInput{DisplayName: &raw})
+			requireCode(t, appErr, core.CodeValidationError)
+			if len(appErr.Fields) != 1 || appErr.Fields[0].Field != "display_name" ||
+				appErr.Fields[0].Code != core.FieldInvalidFormat {
+				t.Fatalf("UpdateProfile display_name=%q fields = %+v", raw, appErr.Fields)
+			}
+		}
+		if got := env.queryString("SELECT display_name FROM users WHERE id = ?", first.User.ID); got != "Admin" {
+			t.Fatalf("display_name changed after control-character rejects: %q", got)
+		}
+		if n := env.queryInt("SELECT COUNT(*) FROM users"); n != 1 {
+			t.Fatalf("invalid registrations created users: %d", n)
+		}
+		// 正常 Unicode 与首尾普通空白仍按既有规则修剪并接受。
+		valid := "  张三  "
+		updated, appErr := env.svc.UpdateProfile(env.ctx, first.User.ID, identity.ProfileUpdateInput{DisplayName: &valid})
+		if appErr != nil || updated.DisplayName != "张三" {
+			t.Fatalf("valid Unicode display_name update = %+v err=%v", updated, appErr)
 		}
 	})
 }

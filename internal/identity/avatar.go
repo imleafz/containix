@@ -168,11 +168,12 @@ func (s *Service) DeleteAvatar(ctx context.Context, userID string, ifMatch *stri
 	if err != nil {
 		return User{}, errInternal(err)
 	}
-	if rec.AvatarKey == "" {
-		return User{}, core.New(core.CodeNotFound)
-	}
+	// API 契约 §5.3：If-Match 前置条件先于方法语义校验（缺失资源前也先判定 412）。
 	if ifMatch != nil && !etagMatches(*ifMatch, rec.etag()) {
 		return User{}, core.New(core.CodePreconditionFailed)
+	}
+	if rec.AvatarKey == "" {
+		return User{}, core.New(core.CodeNotFound)
 	}
 	oldKey := rec.AvatarKey
 	nowMS, err := s.currentMillis(ctx, tx)

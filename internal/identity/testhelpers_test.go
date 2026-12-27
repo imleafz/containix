@@ -50,17 +50,19 @@ func (a *auditRecorder) reset() {
 // fakeHasher 是快速、确定性的口令哈希替身；仅在测试中替代 Argon2id 计算以控制时序与并发，
 // 真实 Argon2id 参数/格式/验证由 internal/crypto 测试与真实接线测试覆盖。
 type fakeHasher struct {
-	mu          sync.Mutex
-	hashCalls   int
-	hashSeq     int
-	hashes      []string
-	verifyCalls []string
-	active      int
-	maxActive   int
-	delay       time.Duration
-	needsRehash bool
-	failHash    error
-	failVerify  error
+	mu                sync.Mutex
+	hashCalls         int
+	hashSeq           int
+	hashes            []string
+	verifyCalls       []string
+	active            int
+	maxActive         int
+	delay             time.Duration
+	needsRehash       bool
+	failHash          error
+	failVerify        error
+	verifyGateEntered chan struct{}
+	verifyGateRelease chan struct{}
 }
 
 func newFakeHasher() *fakeHasher { return &fakeHasher{} }
@@ -107,6 +109,19 @@ func (h *fakeHasher) activeCount() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.active
+}
+
+// armVerifyGate 让下一次口令验证在得出验证结果后暂停，直到调用 release；
+// 用于确定性地复现“口令已验证但改密/重置先提交”的并发时序。
+func (h *fakeHasher) armVerifyGate() (entered <-chan struct{}, release func()) {
+	h.mu.Lock()
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	h.verifyGateEntered = enteredCh
+	h.verifyGateRelease = releaseCh
+	h.mu.Unlock()
+	var once sync.Once
+	return enteredCh, func() { once.Do(func() { close(releaseCh) }) }
 }
 
 func (h *fakeHasher) enter() {
@@ -186,6 +201,16 @@ func (h *fakeHasher) Verify(password []byte, encoded string) (bool, bool, error)
 	ok := subtle.ConstantTimeCompare(sum[:], want) == 1
 	if !ok {
 		return false, false, nil
+	}
+	h.mu.Lock()
+	gateEntered := h.verifyGateEntered
+	gateRelease := h.verifyGateRelease
+	h.verifyGateEntered = nil
+	h.verifyGateRelease = nil
+	h.mu.Unlock()
+	if gateEntered != nil {
+		close(gateEntered)
+		<-gateRelease
 	}
 	return true, rehash, nil
 }

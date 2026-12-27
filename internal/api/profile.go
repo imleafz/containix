@@ -392,6 +392,10 @@ func profileAvatarDeleteHandler(svc *identity.Service) http.Handler {
 
 func fileAvatarHandler(svc *identity.Service) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if appErr := rejectUnknownAuthQuery(r); appErr != nil {
+			writeAuthError(w, r, appErr, "")
+			return
+		}
 		principal, ok := requireSessionPrincipal(r)
 		if !ok {
 			writeAuthError(w, r, core.New(core.CodeUnauthenticated), "auth_failed")
@@ -428,6 +432,8 @@ func writeProfileUser(w http.ResponseWriter, r *http.Request, status int, user i
 	writeAuthSuccess(w, r, status, user, "")
 }
 
+// ifNoneMatchMatches 按 RFC 9110 §13.1.2 对 If-None-Match 执行弱比较：剥离可选
+// W/ 前缀后比较不透明标签；* 匹配任意现存表示。
 func ifNoneMatchMatches(values []string, etag string) bool {
 	if etag == "" || len(values) == 0 {
 		return false
@@ -435,7 +441,11 @@ func ifNoneMatchMatches(values []string, etag string) bool {
 	for _, raw := range values {
 		for _, part := range strings.Split(raw, ",") {
 			part = strings.TrimSpace(part)
-			if part == "*" || part == etag {
+			if part == "*" {
+				return true
+			}
+			part = strings.TrimPrefix(part, "W/")
+			if part == etag {
 				return true
 			}
 		}

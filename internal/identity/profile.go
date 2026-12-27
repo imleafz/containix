@@ -413,7 +413,9 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, in ChangePa
 		return 0, errInternal(err)
 	}
 	// 并发改密/管理员重置时旧哈希已变化，条件更新影响 0 行即失败（仅一个成功）。
+	// 失败审计必须在显式回滚释放事务连接之后调用，避免 DB-backed AuditSink 重入死锁。
 	if affected, _ := res.RowsAffected(); affected != 1 {
+		_ = tx.Rollback(ctx)
 		s.recordPasswordFailure(ctx, userID, "invalid_credentials")
 		return 0, invalidCredentialsError()
 	}

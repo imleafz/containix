@@ -177,7 +177,12 @@ func (m RouteMeta) HasAuditToken(token string) bool {
 }
 
 // ResponseSurface 将访问面映射为 #42 统一错误/响应格式面。
+// 受控文件资源（/files/*）以图片/二进制为成功响应，错误统一使用 API 错误外壳与
+// 非 HTML CSP 安全头（不渲染 HTML 错误页），因此映射到 SurfaceAPI。
 func (m RouteMeta) ResponseSurface() Surface {
+	if isFileRoutePath(m.Path) {
+		return SurfaceAPI
+	}
 	switch m.Surface {
 	case MetaSurfaceAPI, MetaSurfaceSSE, MetaSurfaceWS, MetaSurfaceMachine, MetaSurfaceInternal:
 		return SurfaceAPI
@@ -188,6 +193,10 @@ func (m RouteMeta) ResponseSurface() Surface {
 	default:
 		return SurfaceHTML
 	}
+}
+
+func isFileRoutePath(path string) bool {
+	return path == "/files" || strings.HasPrefix(path, "/files/")
 }
 
 // Clone 返回 RouteMeta 的深拷贝（Audit 切片不共享底层数组）。
