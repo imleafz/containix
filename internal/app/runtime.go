@@ -51,20 +51,24 @@ type runtimeState struct {
 	closed   bool
 }
 
-func newRuntimeState(cfg config.Config, log *slog.Logger, st *store.Store, baseline *metrics.Baseline) (*runtimeState, error) {
+func newRuntimeState(cfg config.Config, log *slog.Logger, st *store.Store, baseline *metrics.Baseline, replicaID string) (*runtimeState, error) {
 	if st == nil {
 		return nil, errors.New("app: nil store for runtime")
 	}
-	uid, err := core.NewUUIDv7()
-	if err != nil {
-		return nil, err
+	if replicaID == "" {
+		uid, err := core.NewUUIDv7()
+		if err != nil {
+			return nil, err
+		}
+		replicaID = uid.String()
 	}
 	r := &runtimeState{
 		cfg:       cfg,
 		log:       log,
 		store:     st,
-		replicaID: uid.String(),
+		replicaID: replicaID,
 	}
+	var err error
 	r.outbox, err = events.NewOutbox(st, events.WithRetention(cfg.EventRetention), events.WithLogger(log))
 	if err != nil {
 		return nil, err

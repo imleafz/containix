@@ -712,7 +712,7 @@ func TestRotateSessionAndAdminResetPassword(t *testing.T) {
 		events := env.audit.snapshot()
 		var resetEvent *identity.AuditEvent
 		for i := range events {
-			if events[i].Action == "auth.password.reset" {
+			if events[i].Action == identity.AuditActionUserPasswordReset {
 				resetEvent = &events[i]
 			}
 		}
