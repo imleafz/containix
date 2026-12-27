@@ -38,6 +38,16 @@ func TestIsReservedLabel(t *testing.T) {
 		"com.docker.compose\u200b.project",
 		"\ufeffcom.docker.compose.project",
 		"Containix\u200b.Owner",
+		"containix\n.\u200bowner",
+		"con tainix.owner",
+		// 字面量/多层转义与代理对形式（#59 authzadmin 反例全集）。
+		"containix\\u0000.owner",
+		"containix\\u200b.owner",
+		"containix\\\\u200b.owner",
+		"\\u0063ontainix.owner",
+		"\\u0063ontainix\\u200b.owner",
+		"\\ufeffcom.docker.compose.project",
+		"com.docker.compose\\u200b.project",
 	}
 	for _, key := range reserved {
 		if !IsReservedLabel(key) {
@@ -46,19 +56,26 @@ func TestIsReservedLabel(t *testing.T) {
 	}
 	allowed := []string{
 		"",
+		"app",
+		"tier",
 		"app.kubernetes.io/name",
 		"com.example.containix.owner",
+		"foo.containix.owner",
 		"mycontainix.owner",
 		"containixx.owner",
+		"containix_owner",
 		"com.docker.compose2.project",
+		"com.docker.composex.project",
+		"my.com.docker.compose.project",
 		"org.opencontainers.image.title",
+		" org.opencontainers.image.title ",
 		"team",
 		"label",
 		"my app label",
 		"app containix.owner",
 		"\x00safe",
-		"containixx.owner",
 		"contains.owner",
+		"containix\\q.owner",
 	}
 	for _, key := range allowed {
 		if IsReservedLabel(key) {
@@ -81,6 +98,11 @@ func TestStripReservedLabelsCopiesAndRemovesNamespace(t *testing.T) {
 		"containix\u200b.owner":          "forged-invisible",
 		"com.docker.compose\x00.project": "forged-compose-invisible",
 		"\x00safe":                       "keep-invisible",
+		"containix\\u200b.owner":         "forged-literal-escape",
+		"containix\\\\u200b.owner":       "forged-double-escape",
+		"\\u0063ontainix.owner":          "forged-unicode-prefix",
+		"com.docker.compose\\u200b.proj": "forged-compose-escape",
+		"app\\u200b":                     "keep-escaped-nonreserved",
 	}
 	original := make(map[string]string, len(in))
 	for k, v := range in {
@@ -96,6 +118,7 @@ func TestStripReservedLabelsCopiesAndRemovesNamespace(t *testing.T) {
 		"com.docker.compose2.ignored":   "keep",
 		"containixx.owner.also-ignored": "keep2",
 		"\x00safe":                      "keep-invisible",
+		"app\\u200b":                    "keep-escaped-nonreserved",
 	}
 	if !reflect.DeepEqual(out, want) {
 		t.Fatalf("StripReservedLabels = %#v, want %#v", out, want)
@@ -325,6 +348,108 @@ func TestStripReservedJSONInvisibleKeys(t *testing.T) {
 	}
 	if len(parsed) != 1 || parsed["safe"] != "kept" {
 		t.Fatalf("invisible reserved keys not stripped: %s", out)
+	}
+}
+
+func TestDecodeLabelEscapesSurrogatesAndMultilayer(t *testing.T) {
+	cases := map[string]string{
+		"containix\\u200b.owner":        "containix\u200b.owner",
+		"containix\\\\u200b.owner":      "containix\u200b.owner",
+		"containix\\\\\\\\u0000.owner":  "containix\x00.owner",
+		"\\u0063ontainix.owner":         "containix.owner",
+		"\\\\u0063ontainix.owner":       "containix.owner",
+		"\\ud83d\\ude00":                "\U0001F600",
+		"\\uD83D\\uDE00containix.owner": "\U0001F600containix.owner",
+		"containix\\uD83D.owner":        "containix\uFFFD.owner",
+		"containix\\q.owner":            "containix\\q.owner",
+		"plain":                         "plain",
+	}
+	for in, want := range cases {
+		if got := decodeLabelEscapes(in); got != want {
+			t.Errorf("decodeLabelEscapes(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestStripReservedJSONLiteralAndMultilayerEscapes(t *testing.T) {
+	raw := []byte(`{
+		"\u0063ontainix.owner": "forged-json-unicode",
+		"containix\u200b.owner": "forged-json-zw",
+		"containix\\u0000.owner": "forged-literal-nul",
+		"containix\\\\u200b.owner": "forged-double-layer",
+		"\\u0063ontainix.owner": "forged-literal-prefix",
+		"com.docker.compose\\u200b.project": "forged-literal-compose",
+		"safe": "kept",
+		"nested": {
+			"containix\\\\u200b.owner": "forged-nested",
+			"keep": true
+		}
+	}`)
+	out, err := StripReservedJSON(raw)
+	if err != nil {
+		t.Fatalf("StripReservedJSON: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal cleaned JSON: %v raw=%s", err, out)
+	}
+	if len(parsed) != 2 || parsed["safe"] != "kept" {
+		t.Fatalf("literal/multilayer escaped reserved keys not stripped: %s", out)
+	}
+	nested, ok := parsed["nested"].(map[string]any)
+	if !ok || len(nested) != 1 || nested["keep"] != true {
+		t.Fatalf("nested literal escaped key not stripped: %s", out)
+	}
+	for _, forbidden := range []string{"forged", "containix", "com.docker.compose"} {
+		if strings.Contains(string(out), forbidden) {
+			t.Fatalf("cleaned JSON leaked %q: %s", forbidden, out)
+		}
+	}
+}
+
+func TestStripReservedNestedInterfaceKeyedMaps(t *testing.T) {
+	in := map[any]any{
+		"containix.owner":                   "forged",
+		"containix\\u200b.owner":            "forged-escaped",
+		"\\u0063ontainix.owner":             "forged-prefix-escaped",
+		"com.docker.compose\\u0000.project": "forged-compose",
+		"safe": map[any]string{
+			"com.docker.compose\\u200b.project": "forged-nested",
+			"containix\\\\u200b.owner":          "forged-double",
+			"app":                               "web",
+		},
+		42: "keep-int",
+	}
+	originalLen := len(in)
+	cleaned, ok := StripReservedNested(in).(map[any]any)
+	if !ok || reflect.TypeOf(cleaned) != reflect.TypeOf(in) {
+		t.Fatalf("interface-keyed map type changed: %T", StripReservedNested(in))
+	}
+	if len(cleaned) != 2 {
+		t.Fatalf("interface-keyed map cleaned = %#v, want only safe + int key", cleaned)
+	}
+	if cleaned[42] != "keep-int" {
+		t.Fatalf("non-string interface key lost: %#v", cleaned)
+	}
+	nested, ok := cleaned["safe"].(map[any]string)
+	if !ok || !reflect.DeepEqual(nested, map[any]string{"app": "web"}) {
+		t.Fatalf("nested interface-keyed map = %#v type=%T", cleaned["safe"], cleaned["safe"])
+	}
+	if len(in) != originalLen || len(in["safe"].(map[any]string)) != 3 {
+		t.Fatalf("interface-keyed input mutated: %#v", in)
+	}
+
+	direct := map[any]string{
+		"containix\u200b.owner":  "forged",
+		"app":                    "web",
+		"containix\\u0000.owner": "forged-literal",
+	}
+	cleanedDirect, ok := StripReservedNested(direct).(map[any]string)
+	if !ok || !reflect.DeepEqual(cleanedDirect, map[any]string{"app": "web"}) {
+		t.Fatalf("direct interface-keyed map cleaned = %#v type=%T", cleanedDirect, cleanedDirect)
+	}
+	if len(direct) != 3 {
+		t.Fatalf("direct interface-keyed input mutated: %#v", direct)
 	}
 }
 
