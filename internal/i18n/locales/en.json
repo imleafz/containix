@@ -656,6 +656,7 @@
   "apikeys.never": "Never",
   "apikeys.empty.title": "No API Keys",
   "apikeys.empty.desc": "Create an API Key to access the API with Bearer authentication.",
+  "apikeys.created_token_only": "API Key token (shown once)",
   "apikeys.created_notice": "Copy this API Key now. It is shown only once and cannot be retrieved later.",
   "apikeys.copy": "Copy token",
   "apikeys.copied": "Copied",

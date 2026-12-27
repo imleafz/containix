@@ -14,7 +14,61 @@ import (
 	"github.com/imleafz/containix/internal/ui/primitive"
 )
 
-const apiKeyPersonalRevokeBase = "/profile/api-keys"
+const (
+	apiKeyPersonalRevokeBase = "/profile/api-keys"
+	// OneTimeAPIKeyCookieName 承载非 htmx 303 PRG 后一次性展示的明文令牌。
+	// 采用 __Secure- 前缀、HttpOnly/Secure/SameSite=Lax、短时（60 秒）并限定 Path，
+	// 读取后立即清除，不需要跨副本共享服务端状态；绝不进入 URL/日志/审计或长期存储。
+	OneTimeAPIKeyCookieName = "__Secure-containix_apikey_once"
+	oneTimeAPIKeyCookieTTL  = 60 * time.Second
+)
+
+// SetOneTimeAPIKeyCookie 为非 htmx 创建成功（303 PRG）写入短时一次性令牌 Cookie。
+func SetOneTimeAPIKeyCookie(w http.ResponseWriter, path, token string) {
+	if path == "" || !httpx.IsValidAPIKeyToken(token) {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     OneTimeAPIKeyCookieName,
+		Value:    token,
+		Path:     path,
+		MaxAge:   int(oneTimeAPIKeyCookieTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ConsumeOneTimeAPIKeyCookie 读取并立即清除一次性令牌 Cookie；仅合法格式令牌才返回。
+func ConsumeOneTimeAPIKeyCookie(w http.ResponseWriter, r *http.Request, path string) string {
+	c, err := r.Cookie(OneTimeAPIKeyCookieName)
+	if err != nil || !httpx.IsValidAPIKeyToken(c.Value) {
+		return ""
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     OneTimeAPIKeyCookieName,
+		Value:    "",
+		Path:     path,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return c.Value
+}
+
+// PersonalAPIKeyRedirectPath 返回个人密钥区块的同源锚点路径（303 PRG 目标）。
+func PersonalAPIKeyRedirectPath() string {
+	return "/profile#api-keys"
+}
+
+// TeamAPIKeyRedirectPath 返回团队密钥区块的同源锚点路径（303 PRG 目标）。
+func TeamAPIKeyRedirectPath(teamID string) string {
+	if !core.ValidateUUIDv7(teamID) {
+		return ""
+	}
+	return page.TeamsAction(teamID) + "#" + page.TeamAPIKeysID
+}
 
 // ParseAPIKeyExpiresLocal 将 UTC 语义的 datetime-local 字符串解析为 UTC 毫秒；
 // 空值表示使用 service 默认 90 天，业务上限与未来校验仍由 identity.Service 裁决。
@@ -153,17 +207,18 @@ func (d Deps) TeamAPIKeysSection(ctx context.Context, csrf, locale, teamID, acto
 	}
 	now := core.NowMillis()
 	grantable, grantErr := d.Identity.GrantableTeamAPIKeyPermissions(ctx, actorID, teamID)
-	canManage := grantErr == nil
-	var items []identity.APIKey
-	if canManage {
-		list, appErr := d.Identity.ListAPIKeys(ctx, actorID, identity.ListAPIKeysInput{
-			Scope: "team", TeamID: teamID, Limit: core.DefaultLimit,
-		})
-		if appErr != nil {
-			return page.APIKeySectionView{}, false
-		}
-		items = list.Items
+	if grantErr != nil {
+		// 无团队授予权限（403/404）：整块隐藏，避免空表单/空列表误导，与 service 裁决一致。
+		return page.APIKeySectionView{}, false
 	}
+	canManage := true
+	list, appErr := d.Identity.ListAPIKeys(ctx, actorID, identity.ListAPIKeysInput{
+		Scope: "team", TeamID: teamID, Limit: core.DefaultLimit,
+	})
+	if appErr != nil {
+		return page.APIKeySectionView{}, false
+	}
+	items := list.Items
 	if expiresLocal == "" {
 		expiresLocal = page.DefaultAPIKeyExpiresLocal(now.Time())
 	}
@@ -302,23 +357,10 @@ func personalAPIKeysCreateHandler(d Deps) http.HandlerFunc {
 			}
 			return
 		}
-		shell, shellOK := d.shell(w, r, locale, i18n.T(ctx, "profile.title"))
-		if !shellOK {
-			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
-			return
-		}
-		user, appErr := d.Identity.UserByID(ctx, sessionActorID(r))
-		if appErr != nil {
-			httpx.WriteError(w, r, appErr, httpx.RequestID(r.Context()))
-			return
-		}
-		vm, ok := d.profileView(w, r, locale, user)
-		if !ok {
-			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
-			return
-		}
-		vm.APIKeys.Created = APIKeyCreatedViewModel(created, locale)
-		d.render(ctx, w, r, http.StatusOK, page.ProfileContent(vm), page.ProfilePage(shell, vm))
+		// 非 htmx 成功按 API 契约 §6.1/ADR 0020 返回 303 PRG，一次性明文经短时
+		// HttpOnly Secure Cookie 在重定向后的 GET 中展示一次并立即清除，杜绝刷新重复创建。
+		SetOneTimeAPIKeyCookie(w, "/profile", created.Token)
+		successRedirect(w, r, PersonalAPIKeyRedirectPath())
 	}
 }
 

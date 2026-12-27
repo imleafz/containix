@@ -15,6 +15,7 @@ import (
 	"github.com/imleafz/containix/internal/ui/layout"
 	"github.com/imleafz/containix/internal/ui/page"
 	"github.com/imleafz/containix/internal/ui/primitive"
+	"github.com/imleafz/containix/internal/web"
 )
 
 var (
@@ -207,9 +208,12 @@ func (p *authzPage) buildTeamDetailVM(w http.ResponseWriter, r *http.Request, id
 	if vm.CanManageAPIKeys {
 		section, ok := p.d.webDeps.TeamAPIKeysSection(p.ctx, p.csrf, p.locale, id, p.principal.ActorID, nil, "", nil, "", nil)
 		if !ok {
-			return page.TeamDetailViewModel{}, core.New(core.CodeInternalError)
+			// 访问面允许但服务层无团队授予权限（如平台管理员非该团队成员）时整块隐藏，
+			// 不展示空表单/空列表误导，与 service 403 裁决保持一致。
+			vm.CanManageAPIKeys = false
+		} else {
+			vm.APIKeys = section
 		}
-		vm.APIKeys = section
 	}
 	return vm, nil
 }
@@ -230,6 +234,11 @@ func uiTeamsDetailHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
+		}
+		if vm.CanManageAPIKeys {
+			if token := web.ConsumeOneTimeAPIKeyCookie(w, r, page.TeamsAction(id)); token != "" {
+				vm.APIKeys.Created = page.OneTimeAPIKeyCreatedView(token, p.locale)
+			}
 		}
 		renderAuthzDual(p.ctx, w, r, log, "page.render_failed", page.TeamDetailDocument(vm), page.TeamMembersFragment(vm))
 	}

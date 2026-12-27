@@ -2,6 +2,7 @@ package page
 
 import (
 	"context"
+	"strings"
 
 	"github.com/imleafz/containix/internal/i18n"
 	"github.com/imleafz/containix/internal/ui/primitive"
@@ -47,9 +48,13 @@ templ APIKeyCreatedPanel(vm APIKeyCreatedView) {
 	<div id={ vm.PanelID } class="cx-alert cx-alert-warning" role="status" aria-live="polite" data-token-panel>
 		<div>
 			<p><strong>{ vm.Notice }</strong></p>
-			<p class="cx-muted">{ vm.Name }</p>
+			if vm.Name != "" {
+				<p class="cx-muted">{ vm.Name }</p>
+			}
 			<p><code data-token-value>{ vm.Token }</code></p>
-			<p class="cx-muted">{ vm.ExpiresText }</p>
+			if vm.ExpiresText != "" {
+				<p class="cx-muted">{ vm.ExpiresText }</p>
+			}
 			<div class="cx-form-actions">
 				<button type="button" class="cx-btn cx-btn-secondary" data-copy-token data-copied-label={ vm.CopiedLabel } data-copy-failed-label={ vm.CopyFailedLabel }>{ vm.CopyLabel }</button>
 				<button type="button" class="cx-btn cx-btn-ghost" data-dismiss-token>{ vm.DismissLabel }</button>
@@ -72,10 +77,21 @@ templ apiKeyFormFields(vm APIKeySectionView) {
 		MaxLength: 100,
 		Error:     apiKeyInlineError(vm.Errors, "name"),
 	})
-	<fieldset class="cx-field">
+	<fieldset
+		id={ vm.FormID + "-permissions" }
+		class="cx-field"
+		tabindex="-1"
+		if apiKeyInlineError(vm.Errors, "permissions") != "" {
+			aria-invalid="true"
+		}
+		aria-describedby={ apiKeyPermDescribedBy(vm.FormID, vm.PermissionHint != "", apiKeyInlineError(vm.Errors, "permissions") != "") }
+	>
 		<legend class="cx-label">{ vm.PermissionLabel }</legend>
 		if vm.PermissionHint != "" {
 			<p id={ vm.FormID + "-permissions-help" } class="cx-help">{ vm.PermissionHint }</p>
+		}
+		if permErr := apiKeyInlineError(vm.Errors, "permissions"); permErr != "" {
+			<p id={ vm.FormID + "-permissions-error" } class="cx-field-error">{ permErr }</p>
 		}
 		<div class="cx-checkbox-grid">
 			for _, opt := range vm.PermissionOptions {
@@ -87,7 +103,10 @@ templ apiKeyFormFields(vm APIKeySectionView) {
 						value={ opt.Expression }
 						checked?={ opt.Checked }
 						disabled?={ opt.Disabled }
-						aria-describedby={ apiKeyPermDescribedBy(vm.FormID, vm.PermissionHint != "") }
+						if apiKeyInlineError(vm.Errors, "permissions") != "" {
+							aria-invalid="true"
+						}
+						aria-describedby={ apiKeyPermDescribedBy(vm.FormID, vm.PermissionHint != "", apiKeyInlineError(vm.Errors, "permissions") != "") }
 					/>
 					{ opt.Label }
 				</label>
@@ -115,7 +134,7 @@ templ APIKeyTable(vm APIKeySectionView) {
 		State:   apiKeyTableState(len(vm.Items)),
 		Columns: apiKeyColumns(ctx, vm.CanRevoke()),
 
-		Rows:    apiKeyRows(vm.Items, vm.CSRF),
+		Rows:    apiKeyRows(vm.Items, vm.CSRF, vm.CanRevoke()),
 		Empty: &primitive.EmptyStateProps{
 			Title:       vm.EmptyTitle,
 			Description: vm.EmptyDesc,
@@ -130,7 +149,7 @@ templ apiKeyPrefixCell(prefix string) {
 templ apiKeyStatusCell(row APIKeyRowView) {
 	@primitive.Badge(primitive.BadgeProps{Label: row.StatusLabel, Tone: apiKeyBadgeTone(row.StatusKey)})
 	if row.StatusKey == "revoked" && row.RevokedText != "" {
-		<p class="cx-muted">{ row.RevokedText }</p>
+		<p class="cx-muted"><time datetime={ row.RevokedAt }>{ row.RevokedText }</time></p>
 	}
 }
 
@@ -180,11 +199,15 @@ func apiKeyPermID(formID, expr string) string {
 	return formID + "-perm-" + SanitizeID(expr)
 }
 
-func apiKeyPermDescribedBy(formID string, hasHelp bool) string {
+func apiKeyPermDescribedBy(formID string, hasHelp, hasError bool) string {
+	var parts []string
 	if hasHelp {
-		return formID + "-permissions-help"
+		parts = append(parts, formID+"-permissions-help")
 	}
-	return ""
+	if hasError {
+		parts = append(parts, formID+"-permissions-error")
+	}
+	return strings.Join(parts, " ")
 }
 
 func apiKeyTableState(count int) primitive.ViewState {
@@ -209,7 +232,7 @@ func apiKeyColumns(ctx context.Context, canRevoke bool) []primitive.Column {
 	return cols
 }
 
-func apiKeyRows(items []APIKeyRowView, csrf string) []primitive.TableRow {
+func apiKeyRows(items []APIKeyRowView, csrf string, includeActions bool) []primitive.TableRow {
 	rows := make([]primitive.TableRow, 0, len(items))
 	for _, item := range items {
 		cells := []primitive.TableCell{
@@ -220,8 +243,13 @@ func apiKeyRows(items []APIKeyRowView, csrf string) []primitive.TableRow {
 			{Datetime: item.LastUsedAt, Text: item.LastUsedText},
 			{Content: apiKeyStatusCell(item)},
 		}
-		if item.CanRevoke {
-			cells = append(cells, primitive.TableCell{Content: apiKeyRevokeAction(item, csrf)})
+		// 操作列按 includeActions 对全部行统一渲染，避免混合状态下行列错位。
+		if includeActions {
+			cell := primitive.TableCell{}
+			if item.CanRevoke {
+				cell.Content = apiKeyRevokeAction(item, csrf)
+			}
+			cells = append(cells, cell)
 		}
 		rows = append(rows, primitive.TableRow{ID: "apikey-row-" + SanitizeID(item.ID), Cells: cells})
 	}

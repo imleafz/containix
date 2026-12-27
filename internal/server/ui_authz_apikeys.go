@@ -55,24 +55,16 @@ func uiTeamAPIKeysCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Log
 			p.writeTeamAPIKeyCreateError(w, r, id, appErr, name, perms, expiresLocal)
 			return
 		}
+		if !htmxresp.IsPartial(r) {
+			// 非 htmx 303 PRG：一次性明文经短时 HttpOnly Secure Cookie 在重定向 GET 中展示一次并清除。
+			web.SetOneTimeAPIKeyCookie(w, page.TeamsAction(id), created.Token)
+			p.writeSuccess(w, r, "apikeys.created_toast", nil, web.TeamAPIKeyRedirectPath(id))
+			return
+		}
 		section, ok := p.d.webDeps.TeamAPIKeysSection(p.ctx, p.csrf, p.locale, id, p.principal.ActorID,
 			&created, "", nil, "", nil)
 		if !ok {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(p.ctx))
-			return
-		}
-		if !htmxresp.IsPartial(r) {
-			vm, reloadErr := p.buildTeamDetailVM(w, r, id)
-			if reloadErr != nil {
-				httpx.WriteError(w, r, reloadErr, httpx.RequestID(p.ctx))
-				return
-			}
-			if vm.CanManageAPIKeys {
-				vm.APIKeys.Created = web.APIKeyCreatedViewModel(created, p.locale)
-			}
-			if err := htmxresp.Render(p.ctx, w, http.StatusOK, page.TeamDetailDocument(vm)); err != nil {
-				p.writeRenderFailure(w, r, core.New(core.CodeInternalError))
-			}
 			return
 		}
 		p.writeSuccess(w, r, "apikeys.created_toast", []htmxresp.Partial{

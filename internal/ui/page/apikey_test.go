@@ -147,3 +147,69 @@ func TestAPIKeySectionTemplatesSafetyAndAccessibility(t *testing.T) {
 		t.Fatal("created panel unsafe")
 	}
 }
+
+func TestAPIKeyMixedStateTableColumnsAndPermissionsA11y(t *testing.T) {
+	ctx := authzTestContext("en")
+	now := core.Millis(1766830000000)
+	id1, id2 := "019bf3d0-7c8a-7b2e-9a41-000000000010", "019bf3d0-7c8a-7b2e-9a41-000000000011"
+	section := APIKeySectionView{
+		Scope:             "personal",
+		SectionID:         APIKeysSectionID,
+		Title:             "Personal API Keys",
+		FormID:            PersonalAPIKeyFormID,
+		Action:            "/profile/api-keys",
+		PermissionHint:    "Leave unchecked",
+		CSRF:              "tok",
+		ListID:            PersonalAPIKeyListID,
+		PermissionOptions: PersonalPermissionOptions(nil, "en"),
+		ExpiresLocal:      DefaultAPIKeyExpiresLocal(now.Time()),
+		CanManage:         true,
+		Items: APIKeyRows([]identity.APIKey{
+			{ID: id1, Name: "Active", TokenPrefix: "cnx_12345678", ExpiresAt: now.Add(identity.APIKeyDefaultTTL)},
+			{ID: id2, Name: "Revoked", TokenPrefix: "cnx_87654321", ExpiresAt: now.Add(identity.APIKeyDefaultTTL), RevokedAt: now},
+		}, "en", now, "/profile/api-keys", true),
+		Errors: &primitive.FormErrorsProps{
+			FormID: PersonalAPIKeyFormID, ErrorCode: "VALIDATION_ERROR",
+			Fields: []primitive.FieldErrorView{{
+				Field: "permissions", Code: "required", Message: "Permissions: This field is required.",
+				Anchor: "personal-api-key-form-permissions",
+			}},
+		},
+	}
+	var buf bytes.Buffer
+	if err := PersonalAPIKeysFragment(section).Render(ctx, &buf); err != nil {
+		t.Fatal(err)
+	}
+	html := buf.String()
+	// 混合状态：表头与每行单元格数必须一致，已吊销行仍补齐操作列（空 td）。
+	head := html[strings.Index(html, `<thead>`):strings.Index(html, `</thead>`)]
+	body := html[strings.Index(html, `<tbody>`):strings.Index(html, `</tbody>`)]
+	wantCols := strings.Count(head, "<th ")
+	if strings.Count(body, "<tr ") != 2 {
+		t.Fatalf("expected 2 rows in %s", body)
+	}
+	for _, row := range strings.Split(body, "<tr ")[1:] {
+		if got := strings.Count(row, "<td"); got != wantCols {
+			t.Fatalf("mixed-state row cell count = %d, want %d: %s", got, wantCols, row)
+		}
+	}
+	if !strings.Contains(html, `<time datetime="`+now.Format()+`"`) || !strings.Contains(html, "Revoked") {
+		t.Fatal("revoked timestamp not rendered with <time datetime>")
+	}
+	// permissions 422 锚点目标与服务端无障碍关联必须存在。
+	for _, want := range []string{
+		`href="#personal-api-key-form-permissions"`,
+		`id="personal-api-key-form-permissions"`,
+		`id="personal-api-key-form-permissions-error"`,
+		`aria-invalid="true"`,
+		`aria-describedby="personal-api-key-form-permissions-help personal-api-key-form-permissions-error"`,
+		`data-field="permissions"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("permissions a11y missing %q", want)
+		}
+	}
+	if strings.Count(html, `aria-invalid="true"`) < 2 {
+		t.Fatal("fieldset and permission checkboxes must both carry aria-invalid")
+	}
+}

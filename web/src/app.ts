@@ -117,16 +117,20 @@ export function applyValidationFocus(root: ParentNode, afterSwap = false): void 
     summary.querySelectorAll<HTMLElement>("[data-field]").forEach((item) => {
       const field = item.dataset.field;
       if (!field || !form) return;
-      const control = form.querySelector<HTMLElement>(
+      // 权限复选框组：fieldset 与所有同名控件均需 aria-invalid/aria-describedby。
+      const fieldset = document.getElementById(formId + "-" + field);
+      const controls = Array.from(form.querySelectorAll<HTMLElement>(
         `[name="${CSS.escape(field)}"], #${CSS.escape(formId + "-" + field)}`,
-      );
-      if (!control) return;
-      control.setAttribute("aria-invalid", "true");
-      const described = (control.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+      ));
+      const targets = fieldset ? [fieldset, ...controls.filter((c) => c !== fieldset)] : controls;
       // 422 片段仅交换错误汇总容器，关联到该容器（始终存在），避免悬空 id 引用。
       const errId = summary.id;
-      if (!described.includes(errId)) described.push(errId);
-      control.setAttribute("aria-describedby", described.join(" "));
+      for (const control of targets) {
+        control.setAttribute("aria-invalid", "true");
+        const described = (control.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+        if (!described.includes(errId)) described.push(errId);
+        control.setAttribute("aria-describedby", described.join(" "));
+      }
     });
     summary.focus({ preventScroll: true });
     summary.scrollIntoView({ block: "nearest" });

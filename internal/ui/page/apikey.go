@@ -36,6 +36,24 @@ type APIKeyCreatedView struct {
 	DismissLabel    string
 }
 
+// OneTimeAPIKeyCreatedView 为非 htmx 303 PRG 后重定向 GET 构造一次性明文展示视图
+// （令牌来自短时一次性 Cookie，读取后即清除；不含名称/过期等持久化信息）。
+func OneTimeAPIKeyCreatedView(token, locale string) *APIKeyCreatedView {
+	if token == "" {
+		return nil
+	}
+	return &APIKeyCreatedView{
+		PanelID:         APIKeyCreatedPanelID,
+		Name:            i18n.TFor(locale, "apikeys.created_token_only"),
+		Token:           token,
+		Notice:          i18n.TFor(locale, "apikeys.created_notice"),
+		CopyLabel:       i18n.TFor(locale, "apikeys.copy"),
+		CopiedLabel:     i18n.TFor(locale, "apikeys.copied"),
+		CopyFailedLabel: i18n.TFor(locale, "apikeys.copy_failed"),
+		DismissLabel:    i18n.TFor(locale, "apikeys.dismiss"),
+	}
+}
+
 // APIKeyRowView 是 API Key 列表的安全展示视图：只含 token_prefix 掩码与元数据，
 // 绝不含完整 token 或 token_hash。
 type APIKeyRowView struct {

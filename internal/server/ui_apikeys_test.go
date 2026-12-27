@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/imleafz/containix/internal/settings"
 	"github.com/imleafz/containix/internal/testutil/testdb"
 	"github.com/imleafz/containix/internal/ui/page"
+	"github.com/imleafz/containix/internal/web"
 )
 
 var apiKeyPlaintextPattern = regexp.MustCompile(`cnx_[A-Za-z0-9_-]{43}`)
@@ -406,6 +408,217 @@ func TestAPIKeyUITeamVisibilityPermissionsRevokeAndDenials(t *testing.T) {
 	}
 }
 
+// authzUIDoWithOneTimeCookie 在会话 Cookie 之外附带一次性明文 Cookie（模拟浏览器跟随 303 后的 GET）。
+func authzUIDoWithOneTimeCookie(h http.Handler, target string, s authzUISession, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com"+target, nil)
+	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: s.token})
+	req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: s.csrf})
+	req.AddCookie(&http.Cookie{Name: web.OneTimeAPIKeyCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertOneTimeCookie(t *testing.T, rec *httptest.ResponseRecorder, path string) string {
+	t.Helper()
+	for _, line := range rec.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(line, web.OneTimeAPIKeyCookieName+"=") {
+			if !strings.Contains(line, "HttpOnly") || !strings.Contains(line, "Secure") ||
+				!strings.Contains(line, "Max-Age=60") || !strings.Contains(line, "Path="+path) {
+				t.Fatalf("one-time cookie attributes wrong: %s", line)
+			}
+			start := len(web.OneTimeAPIKeyCookieName) + 1
+			end := strings.Index(line, ";")
+			return line[start:end]
+		}
+	}
+	t.Fatalf("missing one-time cookie in %v", rec.Header().Values("Set-Cookie"))
+	return ""
+}
+
+func assertClearedOneTimeCookie(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	found := false
+	for _, line := range rec.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(line, web.OneTimeAPIKeyCookieName+"=") &&
+			(strings.Contains(line, "Max-Age=0") || strings.Contains(line, "Max-Age=-1")) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("one-time cookie not cleared in %v", rec.Header().Values("Set-Cookie"))
+	}
+}
+
+func keyCount(t *testing.T, f *authzUIFixture) int {
+	t.Helper()
+	var n int
+	if err := f.st.QueryRow(context.Background(), "SELECT COUNT(*) FROM api_keys").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestAPIKeyUIPersonalPRGMixedTableAndPermissions422(t *testing.T) {
+	f := newAPIKeyUIFixture(t)
+
+	// permissions 422（htmx + 整页）：锚点目标存在、fieldset 与复选框 aria-invalid/describedby/内联错误齐全。
+	badHTMX := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "Bad Perms", "permissions", "*"), true, nil)
+	if badHTMX.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(badHTMX.Body.String(), `data-field="permissions"`) ||
+		!strings.Contains(badHTMX.Body.String(), `href="#personal-api-key-form-permissions"`) {
+		t.Fatalf("personal permissions htmx 422 = %d body=%s", badHTMX.Code, badHTMX.Body.String())
+	}
+	badFull := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "Bad Perms", "permissions", "unknown:action"), false, nil)
+	for _, want := range []string{
+		`id="personal-api-key-form-permissions"`,
+		`id="personal-api-key-form-permissions-error"`,
+		`href="#personal-api-key-form-permissions"`,
+		`aria-invalid="true"`,
+		`aria-describedby="personal-api-key-form-permissions-help personal-api-key-form-permissions-error"`,
+		`data-field="permissions"`,
+	} {
+		if !strings.Contains(badFull.Body.String(), want) {
+			t.Errorf("personal full 422 missing %q", want)
+		}
+	}
+	if badFull.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("personal full 422 = %d", badFull.Code)
+	}
+	if strings.Count(badFull.Body.String(), `aria-invalid="true"`) < 2 {
+		t.Fatal("permissions fieldset and checkboxes must both carry aria-invalid")
+	}
+
+	// 非 htmx 创建成功 → 303 PRG + 一次性 Cookie，POST 响应不得含明文；刷新 GET 不重复创建。
+	post := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "PRG Personal Key", "permissions", "container:list"), false, nil)
+	if post.Code != http.StatusSeeOther || post.Header().Get("Location") != "/profile#api-keys" ||
+		post.Header().Get("Cache-Control") != "no-store" ||
+		len(apiKeyPlaintextPattern.FindAllString(post.Body.String(), -1)) != 0 {
+		t.Fatalf("personal PRG = %d loc=%q body tokens=%d", post.Code, post.Header().Get("Location"),
+			len(apiKeyPlaintextPattern.FindAllString(post.Body.String(), -1)))
+	}
+	onceToken := assertOneTimeCookie(t, post, "/profile")
+	if keyCount(t, f) != 1 || f.auditCount(identity.AuditActionAPIKeyCreated) != 1 {
+		t.Fatal("PRG created duplicate keys or audit rows")
+	}
+	apiKeyAuditDetailsCheck(t, f, identity.AuditActionAPIKeyCreated)
+
+	follow := authzUIDoWithOneTimeCookie(f.h, "/profile", f.admin, onceToken)
+	if follow.Code != http.StatusOK || follow.Header().Get("Cache-Control") != "no-store" ||
+		len(apiKeyPlaintextPattern.FindAllString(follow.Body.String(), -1)) != 1 ||
+		!strings.Contains(follow.Body.String(), onceToken) {
+		t.Fatal("PRG follow-up GET must display the token exactly once")
+	}
+	assertClearedOneTimeCookie(t, follow)
+	again := authzUIDo(f.h, http.MethodGet, "/profile", f.admin, nil, false, nil)
+	if again.Code != http.StatusOK || strings.Contains(again.Body.String(), onceToken) ||
+		!strings.Contains(again.Body.String(), "PRG Personal Key") ||
+		!strings.Contains(again.Body.String(), onceToken[:12]+"…") ||
+		keyCount(t, f) != 1 || f.auditCount(identity.AuditActionAPIKeyCreated) != 1 {
+		t.Fatal("reload after PRG leaked token or recreated key")
+	}
+
+	// 混合状态（活跃 + 已吊销）列表：表头与每行 td 数一致，吊销时间用 <time datetime> 输出。
+	second := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "Second Active", "permissions", "container:list"), true, nil)
+	secondTokens := apiKeyPlaintextPattern.FindAllString(second.Body.String(), -1)
+	if len(secondTokens) != 1 {
+		t.Fatal("second active key missing")
+	}
+	var firstID string
+	if err := f.st.QueryRow(context.Background(), "SELECT id FROM api_keys WHERE token_prefix = ?", onceToken[:12]).Scan(&firstID); err != nil {
+		t.Fatal(err)
+	}
+	revoke := authzUIDo(f.h, http.MethodPost, "/profile/api-keys/"+firstID+"/revoke", f.admin, url.Values{}, true, nil)
+	if revoke.Code != http.StatusOK {
+		t.Fatalf("revoke = %d", revoke.Code)
+	}
+	mixed := authzUIDo(f.h, http.MethodGet, "/profile", f.admin, nil, false, nil).Body.String()
+	tableStart := strings.Index(mixed, `id="personal-api-key-list"`)
+	table := mixed[tableStart:]
+	thead := table[strings.Index(table, "<thead>"):strings.Index(table, "</thead>")]
+	tbody := table[strings.Index(table, "<tbody>"):strings.Index(table, "</tbody>")]
+	wantCols := strings.Count(thead, "<th ")
+	for _, row := range strings.Split(tbody, "<tr ")[1:] {
+		if got := strings.Count(row, "<td"); got != wantCols {
+			t.Fatalf("mixed row td count = %d, want %d", got, wantCols)
+		}
+	}
+	if !strings.Contains(tbody, `<time datetime="`) || !strings.Contains(tbody, "Revoked") ||
+		!strings.Contains(tbody, "Active") || !strings.Contains(tbody, "Second Active") {
+		t.Fatal("mixed-state table or revoked <time> missing")
+	}
+}
+
+func TestAPIKeyUITeamPRGPermissions422AndAdminNonMemberHidden(t *testing.T) {
+	f := newAPIKeyUIFixture(t)
+	detailPath := page.TeamsAction(f.teamID)
+
+	// 团队 empty permissions 422：htmx 与整页均关联 permissions 字段。
+	htmx422 := authzUIDo(f.h, http.MethodPost, detailPath+"/api-keys", f.admin,
+		authzUIForm("name", "No Perms", "team_id", f.teamID), true, nil)
+	if htmx422.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(htmx422.Body.String(), `data-field="permissions"`) ||
+		!strings.Contains(htmx422.Body.String(), `href="#team-api-key-form-permissions"`) {
+		t.Fatalf("team permissions htmx 422 = %d", htmx422.Code)
+	}
+	full422 := authzUIDo(f.h, http.MethodPost, detailPath+"/api-keys", f.admin,
+		authzUIForm("name", "No Perms", "team_id", f.teamID), false, nil)
+	if full422.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("team permissions full 422 = %d", full422.Code)
+	}
+	for _, want := range []string{
+		`id="team-api-key-form-permissions"`,
+		`id="team-api-key-form-permissions-error"`,
+		`aria-invalid="true"`,
+		`aria-describedby="team-api-key-form-permissions-help team-api-key-form-permissions-error"`,
+	} {
+		if !strings.Contains(full422.Body.String(), want) {
+			t.Errorf("team full 422 missing %q", want)
+		}
+	}
+
+	// 非 htmx 团队创建 → 303 PRG + 一次性 Cookie，跟随 GET 仅展示一次，刷新不重复创建。
+	post := authzUIDo(f.h, http.MethodPost, detailPath+"/api-keys", f.admin,
+		authzUIForm("name", "PRG Team Key", "team_id", f.teamID, "permissions", "container:list"), false, nil)
+	if post.Code != http.StatusSeeOther || post.Header().Get("Location") != web.TeamAPIKeyRedirectPath(f.teamID) ||
+		len(apiKeyPlaintextPattern.FindAllString(post.Body.String(), -1)) != 0 {
+		t.Fatalf("team PRG = %d loc=%q", post.Code, post.Header().Get("Location"))
+	}
+	onceToken := assertOneTimeCookie(t, post, detailPath)
+	if keyCount(t, f) != 1 || f.auditCount(identity.AuditActionAPIKeyCreated) != 1 {
+		t.Fatal("team PRG duplicate creation")
+	}
+	follow := authzUIDoWithOneTimeCookie(f.h, detailPath, f.admin, onceToken)
+	if follow.Code != http.StatusOK || len(apiKeyPlaintextPattern.FindAllString(follow.Body.String(), -1)) != 1 ||
+		!strings.Contains(follow.Body.String(), onceToken) {
+		t.Fatal("team PRG follow-up GET must display token exactly once")
+	}
+	assertClearedOneTimeCookie(t, follow)
+	again := authzUIDo(f.h, http.MethodGet, detailPath, f.admin, nil, false, nil)
+	if strings.Contains(again.Body.String(), onceToken) || !strings.Contains(again.Body.String(), "PRG Team Key") ||
+		keyCount(t, f) != 1 {
+		t.Fatal("team reload leaked token or recreated key")
+	}
+
+	// 平台管理员非团队成员：访问面允许但服务层 403，团队密钥区整块隐藏（不展示空表单/空列表）。
+	otherTeam := authzUUID(207)
+	f.seed.team(otherTeam)
+	otherDetailPath := page.TeamsAction(otherTeam)
+	detail := authzUIDo(f.h, http.MethodGet, otherDetailPath, f.admin, nil, false, nil)
+	if detail.Code == http.StatusOK && strings.Contains(detail.Body.String(), `id="team-apikeys"`) {
+		t.Fatal("platform admin non-member must not see empty team key section")
+	}
+	denied := authzUIDo(f.h, http.MethodPost, otherDetailPath+"/api-keys", f.admin,
+		authzUIForm("name", "Denied", "team_id", otherTeam, "permissions", "container:list"), true, nil)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("platform admin non-member direct create = %d, want 403", denied.Code)
+	}
+}
+
 func TestAPIKeyUIUnauthenticatedAndNonHTMXFallback(t *testing.T) {
 	f := newAPIKeyUIFixture(t)
 	// 非 htmx GET 未认证 → 303 登录。
@@ -419,15 +632,30 @@ func TestAPIKeyUIUnauthenticatedAndNonHTMXFallback(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized || rec.Header().Get("HX-Redirect") == "" || rec.Header().Get("HX-Trigger") != "" {
 		t.Fatalf("unauth htmx = %d redirect=%q", rec.Code, rec.Header().Get("HX-Redirect"))
 	}
-	// 非 htmx 成功创建 → 200 整页一次性明文，刷新后消失。
-	full := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
-		authzUIForm("name", "NonHTMX Key"), false, nil)
-	if full.Code != http.StatusOK || full.Header().Get("Cache-Control") != "no-store" ||
-		len(apiKeyPlaintextPattern.FindAllString(full.Body.String(), -1)) != 1 ||
-		full.Header().Get("Location") != "" {
-		t.Fatalf("non-htmx create = %d body tokens=%d", full.Code, len(apiKeyPlaintextPattern.FindAllString(full.Body.String(), -1)))
+	// API Key Bearer 访问管理页：非 htmx GET 遵循页面中间件 303 登录跳转；
+	// htmx GET 与管理写路由（无论 htmx）均为 401，防提权。
+	created := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "Bearer Probe"), true, nil)
+	tokens := apiKeyPlaintextPattern.FindAllString(created.Body.String(), -1)
+	if len(tokens) != 1 {
+		t.Fatal("bearer probe token missing")
 	}
-	if got := authzUIDo(f.h, http.MethodGet, "/profile", f.admin, nil, false, nil); strings.Contains(got.Body.String(), "NonHTMX Key") && len(apiKeyPlaintextPattern.FindAllString(got.Body.String(), -1)) != 0 {
-		t.Fatal("token persisted on reload")
+	bearer := "Bearer " + tokens[0]
+	for _, tc := range []struct {
+		method, path string
+		htmx         bool
+		want         int
+	}{
+		{http.MethodGet, "/profile", false, http.StatusSeeOther},
+		{http.MethodGet, "/profile", true, http.StatusUnauthorized},
+		{http.MethodPost, "/profile/api-keys", false, http.StatusUnauthorized},
+		{http.MethodPost, "/profile/api-keys", true, http.StatusUnauthorized},
+		{http.MethodPost, page.TeamsAction(f.teamID) + "/api-keys", true, http.StatusUnauthorized},
+	} {
+		rec := authzUIDo(f.h, tc.method, tc.path, authzUISession{},
+			url.Values{"name": {"Escalate"}}, tc.htmx, map[string]string{"Authorization": bearer})
+		if rec.Code != tc.want {
+			t.Errorf("Bearer %s %s htmx=%v = %d, want %d", tc.method, tc.path, tc.htmx, rec.Code, tc.want)
+		}
 	}
 }

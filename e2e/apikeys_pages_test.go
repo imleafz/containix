@@ -200,6 +200,29 @@ func (e *apiKeyE2EEnv) postForm(t *testing.T, s apiKeyE2ESession, target string,
 	return resp
 }
 
+// reloadAPIKeysPage 强制整页刷新（相同 URL 的 chromedp.Navigate 不会重载文档）。
+func reloadAPIKeysPage(b *Browser) {
+	b.WaitForPageReload(func() {
+		b.EvalBool(`(() => { location.reload(); return true; })()`)
+	})
+}
+
+// detachHTMXFromForm 克隆表单并移除全部 htmx 属性，模拟无 JS 原生表单 POST（303 PRG）。
+func detachHTMXFromForm(b *Browser, formID string) {
+	if !b.EvalBool(`(() => {
+		const f = document.getElementById('` + formID + `');
+		if (!f) return false;
+		const clone = f.cloneNode(true);
+		for (const a of Array.from(clone.attributes)) {
+			if (a.name.startsWith('hx-') || a.name.startsWith('data-htmx')) clone.removeAttribute(a.name);
+		}
+		f.replaceWith(clone);
+		return true;
+	})()`) {
+		b.T.Fatalf("failed to detach htmx from #%s", formID)
+	}
+}
+
 func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	env := newAPIKeyE2EEnv(t)
 	b := NewBrowser(t)
@@ -256,7 +279,7 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	b.WaitPredicate(`document.querySelectorAll('[data-token-panel]').length === 0`)
 
 	// 刷新/再次进入后不显示明文，仅显示掩码与元数据。
-	b.Navigate(env.URL + "/profile#api-keys")
+	reloadAPIKeysPage(b)
 	b.WaitPredicate(`document.querySelector('#personal-api-key-list tbody')?.textContent.includes('Browser Personal Key') === true`)
 	if strings.Contains(b.EvalString(`document.body.textContent`), personalToken) ||
 		b.EvalInt(`document.querySelectorAll('#apikey-created').length`) != 0 {
@@ -279,7 +302,7 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	b.WaitPredicate(`document.querySelector('#personal-api-key-form-errors [data-field="expires_at"]') !== null`)
 
 	// 通过原生 <dialog> 吊销个人密钥，列表状态立即变为 Revoked。
-	b.Navigate(env.URL + "/profile#api-keys")
+	reloadAPIKeysPage(b)
 	b.WaitPredicate(`!!document.querySelector('button[data-dialog-open^="apikeys-revoke-"]')`)
 	dialogID := b.EvalString(`document.querySelector('button[data-dialog-open^="apikeys-revoke-"]').dataset.dialogOpen`)
 	b.Click(`button[data-dialog-open="` + dialogID + `"]`)
@@ -288,6 +311,42 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	b.WaitPredicate(`document.querySelector('#personal-api-key-list tbody')?.textContent.includes('Revoked') === true`)
 	if strings.Contains(b.EvalString(`document.body.textContent`), personalToken) {
 		t.Fatal("personal token leaked after revoke")
+	}
+
+	// 混合状态（活跃 + 已吊销）表格列数一致，吊销时间用 <time datetime> 输出。
+	b.SetValue("#personal-api-key-form-name", "Second Active Key")
+	b.SetValue("#personal-api-key-form-expires_at", time.Now().UTC().Add(30*24*time.Hour).Format(page.APIKeyDateTimeLocalFmt))
+	b.Click(`#personal-api-key-form-perm-containerlist`)
+	b.Click(`#personal-api-key-form button[type=submit]`)
+	b.WaitPredicate(`!!document.querySelector('#apikey-created [data-token-value]')`)
+	reloadAPIKeysPage(b)
+	b.WaitPredicate(`document.querySelectorAll('#personal-api-key-list tbody tr').length === 2`)
+	if !b.EvalBool(`(() => {
+		const t = document.querySelector('#personal-api-key-list table');
+		const cols = t.querySelectorAll('thead th').length;
+		const rows = Array.from(t.querySelectorAll('tbody tr'));
+		return rows.length === 2 && rows.every((r) => r.querySelectorAll('td').length === cols) &&
+			!!t.querySelector('tbody time[datetime]');
+	})()`) {
+		t.Fatal("mixed-state personal table columns or revoked <time> wrong")
+	}
+
+	// 无 JS 表单提交（移除 hx-post）→ 303 PRG → 跟随 GET 一次性展示令牌 → 刷新不残留且不重复创建。
+	detachHTMXFromForm(b, "personal-api-key-form")
+	b.SetValue("#personal-api-key-form-name", "NoJS PRG Key")
+	b.SetValue("#personal-api-key-form-expires_at", time.Now().UTC().Add(30*24*time.Hour).Format(page.APIKeyDateTimeLocalFmt))
+	b.Click(`#personal-api-key-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#apikey-created')?.textContent.includes('API Key token (shown once)') === true`)
+	prgToken := b.EvalString(`document.querySelector('#apikey-created [data-token-value]').textContent.trim()`)
+	if !strings.HasPrefix(prgToken, "cnx_") || len(prgToken) != 47 ||
+		!strings.Contains(b.EvalString(`location.pathname + location.hash`), "/profile#api-keys") {
+		t.Fatalf("no-JS PRG token/settlement wrong: %q", prgToken)
+	}
+	reloadAPIKeysPage(b)
+	b.WaitPredicate(`document.querySelector('#personal-api-key-list tbody')?.textContent.includes('NoJS PRG Key') === true`)
+	if strings.Contains(b.EvalString(`document.body.textContent`), prgToken) ||
+		b.EvalInt(`Array.from(document.querySelectorAll('#personal-api-key-list tbody tr')).filter((r) => r.textContent.includes('NoJS PRG Key')).length`) != 1 {
+		t.Fatal("no-JS PRG reload leaked token or duplicated key")
 	}
 
 	// 团队 manager：权限上限禁用项与成功创建受限团队密钥。
@@ -307,6 +366,21 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	if b.EvalBool(`document.querySelector('#team-api-key-form-perm-containerlist')?.disabled === true`) {
 		t.Fatal("grantable team action disabled")
 	}
+	// permissions 缺失 422：错误汇总锚点存在且 fieldset/复选框具备 aria-invalid/describedby。
+	b.SetValue("#team-api-key-form-name", "No Perms Team Key")
+	b.Click(`#team-api-key-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#team-api-key-form-errors [data-field="permissions"]') !== null`)
+	if !b.EvalBool(`(() => {
+		const fs = document.getElementById('team-api-key-form-permissions');
+		const cb = document.querySelector('#team-api-key-form input[name="permissions"]');
+		return !!fs && fs.getAttribute('aria-invalid') === 'true' &&
+			cb.getAttribute('aria-invalid') === 'true' &&
+			(fs.getAttribute('aria-describedby') || '').includes('team-api-key-form-errors') &&
+			(cb.getAttribute('aria-describedby') || '').includes('team-api-key-form-errors') &&
+			document.activeElement?.id === 'team-api-key-form-errors';
+	})()`) {
+		t.Fatal("permissions 422 anchor or a11y association wrong")
+	}
 	b.SetValue("#team-api-key-form-name", "Browser Team Key")
 	b.Click(`#team-api-key-form-perm-containerlist`)
 	b.Click(`#team-api-key-form button[type=submit]`)
@@ -315,10 +389,27 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	if !strings.HasPrefix(teamToken, "cnx_") || len(teamToken) != 47 {
 		t.Fatalf("team token = %q", teamToken)
 	}
-	b.Navigate(detailURL)
+	reloadAPIKeysPage(b)
 	b.WaitPredicate(`document.querySelector('#team-api-key-list tbody')?.textContent.includes('Browser Team Key') === true`)
 	if strings.Contains(b.EvalString(`document.body.textContent`), teamToken) {
 		t.Fatal("team token persisted after reload")
+	}
+	// 团队无 JS PRG：303 → 跟随 GET 一次性展示令牌 → 刷新无残留且不重复创建。
+	detachHTMXFromForm(b, "team-api-key-form")
+	b.SetValue("#team-api-key-form-name", "NoJS Team PRG Key")
+	b.Click(`#team-api-key-form-perm-containerlist`)
+	b.Click(`#team-api-key-form button[type=submit]`)
+	b.WaitPredicate(`document.querySelector('#apikey-created')?.textContent.includes('API Key token (shown once)') === true`)
+	teamPRGToken := b.EvalString(`document.querySelector('#apikey-created [data-token-value]').textContent.trim()`)
+	if !strings.HasPrefix(teamPRGToken, "cnx_") || len(teamPRGToken) != 47 ||
+		!strings.HasPrefix(b.EvalString(`location.pathname + location.hash`), page.TeamsAction(env.TeamID)+"#team-apikeys") {
+		t.Fatalf("team no-JS PRG token/settlement wrong: %q", teamPRGToken)
+	}
+	reloadAPIKeysPage(b)
+	b.WaitPredicate(`document.querySelectorAll('#team-api-key-list tbody tr').length === 2`)
+	if strings.Contains(b.EvalString(`document.body.textContent`), teamPRGToken) ||
+		b.EvalInt(`Array.from(document.querySelectorAll('#team-api-key-list tbody tr')).filter((r) => r.textContent.includes('NoJS Team PRG Key')).length`) != 1 {
+		t.Fatal("team no-JS PRG reload leaked token or duplicated key")
 	}
 	teamDialog := b.EvalString(`document.querySelector('button[data-dialog-open^="apikeys-revoke-"]')?.dataset.dialogOpen || ''`)
 	if teamDialog == "" {
@@ -328,6 +419,15 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 	b.WaitPredicate(`document.getElementById("` + teamDialog + `")?.open === true`)
 	b.Click(`#` + teamDialog + `-form button[type=submit]`)
 	b.WaitPredicate(`document.querySelector('#team-api-key-list tbody')?.textContent.includes('Revoked') === true`)
+	if !b.EvalBool(`(() => {
+		const t = document.querySelector('#team-api-key-list table');
+		const cols = t.querySelectorAll('thead th').length;
+		const rows = Array.from(t.querySelectorAll('tbody tr'));
+		return rows.length === 2 && rows.every((r) => r.querySelectorAll('td').length === cols) &&
+			!!t.querySelector('tbody time[datetime]');
+	})()`) {
+		t.Fatal("mixed-state team table columns or revoked <time> wrong")
+	}
 
 	// 直接探针：团队权限上限 422、403 非 manager、API Key Bearer 访问管理页 401。
 	resp := env.postForm(t, env.Manager, page.TeamsAction(env.TeamID)+"/api-keys", url.Values{
@@ -362,7 +462,7 @@ func TestAPIKeyPersonalAndTeamBrowserFlow(t *testing.T) {
 
 	// 非 manager 浏览器视图：不显示团队管理入口/按钮，但个人中心入口仍可用。
 	env.setCookies(b, env.Viewer)
-	b.Navigate(detailURL)
+	reloadAPIKeysPage(b)
 	b.WaitPredicate(`document.body.textContent.includes('Key Team')`)
 	if b.EvalInt(`document.querySelectorAll('#team-api-key-form, #team-apikeys').length`) != 0 {
 		t.Fatal("viewer sees team API key management")
