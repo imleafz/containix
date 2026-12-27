@@ -216,7 +216,9 @@ type FormProps struct {
 	Class    string
 	Errors   *FormErrorsProps // 非 htmx 422 整页回退时预渲染错误汇总
 	Status409 string           // 额外 hx-status:409 定向交换约定（如版本冲突提示容器）
+	Status412 string           // 额外 hx-status:412 定向交换约定（如 ETag 前置条件失败）
 	Status428 string           // 额外 hx-status:428 定向交换约定（如缺少版本前置条件）
+	Status4xx string           // 额外 hx-status:4xx 定向交换约定（4xx 通用错误回退）
 }
 
 templ Form(p FormProps, children templ.Component) {
@@ -233,8 +235,14 @@ templ Form(p FormProps, children templ.Component) {
 			if p.Status409 != "" {
 				hx-status:409={ p.Status409 }
 			}
+			if p.Status412 != "" {
+				hx-status:412={ p.Status412 }
+			}
 			if p.Status428 != "" {
 				hx-status:428={ p.Status428 }
+			}
+			if p.Status4xx != "" {
+				hx-status:4xx={ p.Status4xx }
 			}
 			hx-disable="findAll button[type=submit], findAll input[type=submit]"
 			hx-sync="this:drop"

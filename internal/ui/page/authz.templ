@@ -1,0 +1,1091 @@
+package page
+
+import (
+	"context"
+	"strconv"
+	"strings"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/layout"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+// 整页文档组件：统一包裹 layout.AppShell（nonce/CSRF 继承头/导航/skip link）。
+templ TeamsDocument(vm TeamsViewModel) {
+	@layout.AppShell(vm.Shell, TeamsPage(vm))
+}
+
+templ TeamDetailDocument(vm TeamDetailViewModel) {
+	@layout.AppShell(vm.Shell, TeamDetailPage(vm))
+}
+
+templ RolesDocument(vm RolesViewModel) {
+	@layout.AppShell(vm.Shell, RolesPage(vm))
+}
+
+templ EnvAccessDocument(vm EnvAccessViewModel) {
+	@layout.AppShell(vm.Shell, EnvAccessPage(vm))
+}
+
+func authzErrorsTarget(formID string) string {
+	return "swap:outerHTML target:#" + formID + "-errors"
+}
+
+// authzFieldError 返回整页 422 回退时某字段的本地化错误文案（不泄露内部错误）。
+func authzFieldError(summary *primitive.FormErrorsProps, field string) string {
+	if summary == nil {
+		return ""
+	}
+	for _, f := range summary.Fields {
+		if f.Field == field {
+			return f.Message
+		}
+	}
+	return ""
+}
+
+func authzFieldInvalid(summary *primitive.FormErrorsProps, field string) bool {
+	return authzFieldError(summary, field) != ""
+}
+
+// ---- 团队列表 ----
+
+templ TeamsPage(vm TeamsViewModel) {
+	<div id="teams-content" class="cx-stack">
+		if vm.PageErrors != nil {
+			@primitive.FormErrors(*vm.PageErrors)
+		}
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "teams.title") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "teams.subtitle") }</p>
+		</header>
+		if vm.CanCreate {
+			@TeamsCreateForm(vm)
+		}
+		<section class="cx-panel" aria-labelledby="teams-filter-title">
+			<h2 id="teams-filter-title">{ i18n.T(ctx, "filter.title") }</h2>
+			@primitive.FilterBar(primitive.FilterBarProps{
+				ID:          "teams-filter-form",
+				Action:      TeamsPath,
+				HXGet:       TeamsPath,
+				HXTarget:    "#" + TeamsListID,
+				HXSwap:      "outerHTML",
+				HXStatus422: authzErrorsTarget("teams-filter-form"),
+				SubmitLabel: i18n.T(ctx, "common.search"),
+				ResetHref:   TeamsPath,
+				Legend:      i18n.T(ctx, "filter.title"),
+				Fields: []primitive.FilterField{
+					{Name: "q", Label: i18n.T(ctx, "authz.field.q"), Type: "text", Value: vm.Query, Width: "cx-field-md"},
+				},
+			})
+		</section>
+		@TeamsResultsFragment(vm)
+	</div>
+}
+
+templ TeamsCreateForm(vm TeamsViewModel) {
+	<section class="cx-panel" aria-labelledby="team-create-title">
+		<h2 id="team-create-title">{ i18n.T(ctx, "teams.create_title") }</h2>
+		@primitive.Form(primitive.FormProps{
+			ID:        TeamCreateFormID,
+			Action:    TeamsPath,
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget(TeamCreateFormID),
+			Errors:    vm.CreateState.Errors,
+		}, teamCreateFields(vm))
+	</section>
+}
+
+templ teamCreateFields(vm TeamsViewModel) {
+	@primitive.InputField(primitive.InputProps{
+		ID:    TeamCreateFormID + "-name",
+		Name:  "name",
+		Label: i18n.T(ctx, "authz.field.name"),
+		Value: vm.CreateName,
+		Required: true,
+		MaxLength: 100,
+		Invalid:  authzFieldInvalid(vm.CreateState.Errors, "name"),
+		Error:    authzFieldError(vm.CreateState.Errors, "name"),
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:    TeamCreateFormID + "-description",
+		Name:  "description",
+		Label: i18n.T(ctx, "authz.field.description"),
+		Type:  "textarea",
+		Rows:  2,
+		Value: vm.CreateDesc,
+		MaxLength: 1000,
+		Invalid:  authzFieldInvalid(vm.CreateState.Errors, "description"),
+		Error:    authzFieldError(vm.CreateState.Errors, "description"),
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "teams.submit")})
+	</div>
+}
+
+templ TeamsResultsFragment(vm TeamsViewModel) {
+	<div id={ TeamsListID } class="cx-stack">
+		@primitive.Table(primitive.TableProps{
+			ID:          "teams-table",
+			Caption:     i18n.T(ctx, "teams.table.caption"),
+			State:       authzTableState(len(vm.Items)),
+			Columns:     authzColumns(ctx, []string{"teams.column.name", "teams.column.description", "teams.column.created_at", "teams.column.actions"}),
+			Rows:        teamTableRows(vm.Items),
+			Empty: &primitive.EmptyStateProps{
+				Title:       i18n.T(ctx, "teams.empty.title"),
+				Description: i18n.T(ctx, "teams.empty.description"),
+			},
+		})
+		if vm.Pagination.HasMore || vm.Pagination.Offset > 0 {
+			@primitive.Pagination(vm.Pagination)
+		}
+	</div>
+}
+
+func teamTableRows(items []TeamRowView) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, primitive.TableRow{
+			ID: item.ID,
+			Cells: []primitive.TableCell{
+				{Text: item.Name, Href: item.Href},
+				{Text: item.Description, Muted: true},
+				{Text: item.CreatedText, Datetime: item.CreatedAt},
+				{Text: "teams.table.view"},
+			},
+		})
+	}
+	return rows
+}
+
+// ---- 团队详情 ----
+
+templ TeamDetailPage(vm TeamDetailViewModel) {
+	<div id="team-detail-content" class="cx-stack">
+		if vm.PageErrors != nil {
+			@primitive.FormErrors(*vm.PageErrors)
+		}
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "teams.detail.title") }: { vm.Team.Name }</h1>
+			if vm.Notice != "" {
+				<p class="cx-muted" role="status" aria-live="polite">{ vm.Notice }</p>
+			}
+		</header>
+		<section class="cx-panel" aria-labelledby="team-edit-title">
+			<h2 id="team-edit-title">{ i18n.T(ctx, "teams.detail.edit_title") }</h2>
+			if vm.CanEdit {
+				@TeamEditForm(vm)
+			} else {
+				<p class="cx-muted">{ i18n.T(ctx, "authz.common.readonly") }</p>
+				<p>{ vm.Team.Name }</p>
+				<p class="cx-muted">{ vm.Team.Description }</p>
+			}
+		</section>
+		if vm.CanDelete {
+			<div class="cx-form-actions">
+				@primitive.Button(primitive.ButtonProps{
+					ID:         TeamDeleteFormID + "-open",
+					Variant:    primitive.VariantDanger,
+					Label:      i18n.T(ctx, "teams.detail.delete_title"),
+					DialogOpen: TeamDeleteFormID + "-dialog",
+				})
+			</div>
+			@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
+				ID:          TeamDeleteFormID + "-dialog",
+				Title:       i18n.T(ctx, "teams.detail.delete_title"),
+				Description: i18n.T(ctx, "teams.detail.delete_desc"),
+				Action:      TeamsAction(vm.Team.ID) + "/delete",
+				CSRF:        vm.Shell.CSRF,
+				SubmitLabel: i18n.T(ctx, "teams.detail.delete_submit"),
+				CancelLabel: i18n.T(ctx, "common.cancel"),
+			})
+		}
+		@TeamMembersFragment(vm)
+		<section id={ TeamRolesID } class="cx-panel" aria-labelledby="team-roles-title">
+			<h2 id="team-roles-title">{ i18n.T(ctx, "teams.detail.roles_title") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "teams.roles.readonly_hint") }</p>
+			@primitive.Table(primitive.TableProps{
+				ID:      "team-roles-table",
+				Caption: i18n.T(ctx, "teams.detail.roles_title"),
+				State:   authzTableState(len(vm.Roles)),
+				Columns: authzColumns(ctx, []string{"roles.column.name", "roles.column.template", "roles.column.permissions"}),
+				Rows:    teamRoleRows(vm.Roles),
+				Empty: &primitive.EmptyStateProps{Title: i18n.T(ctx, "roles.empty.title")},
+			})
+			@primitive.Button(primitive.ButtonProps{Href: RolesPath + "?team_id=" + vm.Team.ID, Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "teams.roles.link")})
+		</section>
+		<section id={ TeamAPIKeysID } class="cx-panel" aria-labelledby="team-apikeys-title">
+			<h2 id="team-apikeys-title">{ i18n.T(ctx, "teams.detail.apikeys_title") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "teams.detail.apikeys_placeholder") }</p>
+		</section>
+	</div>
+}
+
+func teamRoleRows(items []RoleRowView) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
+			{Text: item.Name},
+			{Text: item.TemplateLabel, Muted: true},
+			{Text: item.Permissions},
+		}})
+	}
+	return rows
+}
+
+templ TeamEditForm(vm TeamDetailViewModel) {
+	@primitive.Form(primitive.FormProps{
+		ID:        TeamEditFormID,
+		Action:    TeamsAction(vm.Team.ID) + "/update",
+		CSRF:      vm.Shell.CSRF,
+		Status4xx: authzErrorsTarget(TeamEditFormID),
+		Errors:    vm.EditState.Errors,
+	}, teamEditFields(vm))
+}
+
+templ TeamEditFormFragment(vm TeamDetailViewModel) {
+	@TeamEditForm(vm)
+}
+
+templ teamEditFields(vm TeamDetailViewModel) {
+	<input type="hidden" name="_etag" value={ vm.ETag }/>
+	@primitive.InputField(primitive.InputProps{
+		ID:       TeamEditFormID + "-name",
+		Name:     "name",
+		Label:    i18n.T(ctx, "authz.field.name"),
+		Value:    vm.EditName,
+		Required: true,
+		MaxLength: 100,
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       TeamEditFormID + "-description",
+		Name:     "description",
+		Label:    i18n.T(ctx, "authz.field.description"),
+		Type:     "textarea",
+		Rows:     2,
+		Value:    vm.EditDesc,
+		MaxLength: 1000,
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "teams.detail.save")})
+	</div>
+}
+
+templ TeamMembersFragment(vm TeamDetailViewModel) {
+	<div id={ TeamMembersID } class="cx-stack">
+		<section class="cx-panel" aria-labelledby="team-members-title">
+			<h2 id="team-members-title">{ i18n.T(ctx, "teams.detail.members_title") }</h2>
+			@primitive.Table(primitive.TableProps{
+				ID:      "team-members-table",
+				Caption: i18n.T(ctx, "teams.detail.members_title"),
+				State:   authzTableState(len(vm.Members)),
+				Columns: authzColumns(ctx, []string{"teams.member.column.user", "teams.member.column.role", "teams.member.column.team_roles", "teams.member.column.actions"}),
+				Rows:    teamMemberTableRows(vm, vm.Members),
+				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "teams.member.empty_title")},
+			})
+		</section>
+		if vm.CanManageMembers {
+			@TeamAddMemberForm(vm)
+			for _, member := range vm.Members {
+				@teamMemberRoleForm(vm, member)
+				@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
+					ID:          "team-member-remove-" + SanitizeID(member.UserID) + "-dialog",
+					Title:       i18n.T(ctx, "teams.member.remove_title"),
+					Description: i18n.T(ctx, "teams.member.remove_desc"),
+					Action:      TeamsAction(vm.Team.ID) + "/members/" + member.UserID + "/delete",
+					CSRF:        vm.Shell.CSRF,
+					SubmitLabel: i18n.T(ctx, "teams.member.remove_submit"),
+					CancelLabel: i18n.T(ctx, "common.cancel"),
+				})
+			}
+		} else {
+			<p class="cx-muted">{ i18n.T(ctx, "authz.common.readonly") }</p>
+		}
+	</div>
+}
+
+func teamMemberTableRows(vm TeamDetailViewModel, items []TeamMemberView) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(items))
+	for _, item := range items {
+		cells := []primitive.TableCell{
+			{Text: item.DisplayName + " <" + item.Email + "> " + item.UserID},
+			{Text: item.RoleLabel},
+			{Text: item.TeamRoles, Muted: true},
+		}
+		actions := ""
+		if vm.CanManageMembers {
+			actions = "update|" + item.UserID + "|remove"
+		}
+		cells = append(cells, primitive.TableCell{Text: actions})
+		rows = append(rows, primitive.TableRow{ID: item.UserID, Cells: cells})
+	}
+	return rows
+}
+
+templ teamMemberRoleForm(vm TeamDetailViewModel, member TeamMemberView) {
+	<section class="cx-panel" aria-labelledby={ "team-member-role-" + SanitizeID(member.UserID) + "-title" }>
+		<h3 id={ "team-member-role-" + SanitizeID(member.UserID) + "-title" }>{ i18n.T(ctx, "teams.member.update_title") }: { member.DisplayName }</h3>
+		@primitive.Form(primitive.FormProps{
+			ID:        "team-member-role-" + SanitizeID(member.UserID),
+			Action:    TeamsAction(vm.Team.ID) + "/members/" + member.UserID + "/update",
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget("team-member-role-" + SanitizeID(member.UserID)),
+			Errors:    vm.MemberErrors[member.UserID],
+		}, teamMemberRoleFields(member))
+		@primitive.Button(primitive.ButtonProps{
+			Variant:    primitive.VariantDanger,
+			Label:      i18n.T(ctx, "teams.member.remove_title"),
+			DialogOpen: "team-member-remove-" + SanitizeID(member.UserID) + "-dialog",
+		})
+	</section>
+}
+
+templ teamMemberRoleFields(member TeamMemberView) {
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       "team-member-role-" + SanitizeID(member.UserID) + "-role",
+		Name:     "role",
+		Label:    i18n.T(ctx, "authz.field.role"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "member", Label: i18n.T(ctx, "teams.member.role.member"), Selected: member.Role == "member"},
+			{Value: "owner", Label: i18n.T(ctx, "teams.member.role.owner"), Selected: member.Role == "owner"},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:    "team-member-role-" + SanitizeID(member.UserID) + "-role_ids",
+		Name:  "role_ids",
+		Label: i18n.T(ctx, "authz.field.role_ids"),
+		Value: member.TeamRoleIDs,
+		Help:  i18n.T(ctx, "teams.roles.readonly_hint"),
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "common.save")})
+	</div>
+}
+
+templ TeamAddMemberForm(vm TeamDetailViewModel) {
+	<section class="cx-panel" aria-labelledby="team-member-add-title">
+		<h2 id="team-member-add-title">{ i18n.T(ctx, "teams.member.add_title") }</h2>
+		@primitive.Form(primitive.FormProps{
+			ID:        TeamMemberAddFormID,
+			Action:    TeamsAction(vm.Team.ID) + "/members",
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget(TeamMemberAddFormID),
+			Errors:    vm.AddMemberState.Errors,
+		}, teamAddMemberFields(vm))
+	</section>
+}
+
+templ TeamAddMemberFormFragment(vm TeamDetailViewModel) {
+	@TeamAddMemberForm(vm)
+}
+
+templ teamAddMemberFields(vm TeamDetailViewModel) {
+	@primitive.InputField(primitive.InputProps{
+		ID:       TeamMemberAddFormID + "-user_id",
+		Name:     "user_id",
+		Label:    i18n.T(ctx, "authz.field.user_id"),
+		Value:    vm.AddUserID,
+		Required: true,
+	})
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       TeamMemberAddFormID + "-role",
+		Name:     "role",
+		Label:    i18n.T(ctx, "authz.field.role"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "member", Label: i18n.T(ctx, "teams.member.role.member")},
+			{Value: "owner", Label: i18n.T(ctx, "teams.member.role.owner")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:    TeamMemberAddFormID + "-role_ids",
+		Name:  "role_ids",
+		Label: i18n.T(ctx, "authz.field.role_ids"),
+		Help:  i18n.T(ctx, "teams.roles.readonly_hint"),
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "teams.member.add_title")})
+	</div>
+}
+
+// ---- 角色页面 ----
+
+templ RolesPage(vm RolesViewModel) {
+	<div id="roles-content" class="cx-stack">
+		if vm.PageErrors != nil {
+			@primitive.FormErrors(*vm.PageErrors)
+		}
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "roles.title") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "roles.subtitle") }</p>
+		</header>
+		if vm.CanManage {
+			@RoleCreateForm(vm)
+		}
+		<section class="cx-panel" aria-labelledby="roles-catalog-title">
+			<h2 id="roles-catalog-title">{ i18n.T(ctx, "roles.catalog_title") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "roles.catalog_hint") }</p>
+			<p class="cx-muted">{ i18n.T(ctx, "roles.builtin_notice") }</p>
+			<details>
+				<summary>{ i18n.T(ctx, "roles.catalog_title") }</summary>
+				<ul>
+					for _, action := range vm.Catalog {
+						<li>
+							<code>{ action.Expression }</code>
+							if action.TeamForbidden {
+								<span class="cx-badge">{ i18n.T(ctx, "authz.scope.platform") }</span>
+							}
+						</li>
+					}
+				</ul>
+			</details>
+		</section>
+		@RolesResultsFragment(vm)
+	</div>
+}
+
+templ RoleCreateForm(vm RolesViewModel) {
+	<section class="cx-panel" aria-labelledby="role-create-title">
+		<h2 id="role-create-title">{ i18n.T(ctx, "roles.create_title") }</h2>
+		@primitive.Form(primitive.FormProps{
+			ID:        RoleCreateFormID,
+			Action:    RolesPath,
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget(RoleCreateFormID),
+			Errors:    vm.CreateState.Errors,
+		}, roleCreateFields(vm))
+	</section>
+}
+
+templ roleCreateFields(vm RolesViewModel) {
+	@primitive.InputField(primitive.InputProps{
+		ID:       RoleCreateFormID + "-name",
+		Name:     "name",
+		Label:    i18n.T(ctx, "authz.field.name"),
+		Value:    vm.CreateName,
+		Required: true,
+		MaxLength: 100,
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       RoleCreateFormID + "-description",
+		Name:     "description",
+		Label:    i18n.T(ctx, "authz.field.description"),
+		Type:     "textarea",
+		Rows:     2,
+		Value:    vm.CreateDesc,
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:    RoleCreateFormID + "-team_id",
+		Name:  "team_id",
+		Label: i18n.T(ctx, "authz.field.team_id"),
+		Value: vm.CreateTeamID,
+		Help:  i18n.T(ctx, "roles.scope.platform"),
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       RoleCreateFormID + "-permissions",
+		Name:     "permissions",
+		Label:    i18n.T(ctx, "authz.field.permissions"),
+		Type:     "textarea",
+		Rows:     3,
+		Required: true,
+		Help:     i18n.T(ctx, "roles.catalog_hint"),
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "roles.submit")})
+	</div>
+}
+
+templ RolesResultsFragment(vm RolesViewModel) {
+	<div id={ RolesListID } class="cx-stack">
+		@primitive.Table(primitive.TableProps{
+			ID:      "roles-table",
+			Caption: i18n.T(ctx, "roles.table.caption"),
+			State:   authzTableState(len(vm.Roles)),
+			Columns: authzColumns(ctx, []string{"roles.column.name", "roles.column.scope", "roles.column.template", "roles.column.permissions", "roles.column.actions"}),
+			Rows:    roleTableRows(i18n.LocaleFromContext(ctx), vm),
+			Empty: &primitive.EmptyStateProps{
+				Title:       i18n.T(ctx, "roles.empty.title"),
+				Description: i18n.T(ctx, "roles.empty.description"),
+			},
+		})
+		if vm.Pagination.HasMore || vm.Pagination.Offset > 0 {
+			@primitive.Pagination(vm.Pagination)
+		}
+		@roleManageForms(vm)
+	</div>
+}
+
+func roleTableRows(locale string, vm RolesViewModel) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(vm.Roles))
+	for _, item := range vm.Roles {
+		action := ""
+		if vm.CanManage {
+			if item.IsBuiltin {
+				action = i18n.TFor(locale, "authz.common.readonly")
+			} else {
+				action = i18n.TFor(locale, "common.actions")
+			}
+		}
+		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
+			{Text: item.Name},
+			{Text: item.ScopeLabel},
+			{Text: item.TemplateLabel, Muted: true},
+			{Text: item.Permissions},
+			{Text: action},
+		}})
+	}
+	return rows
+}
+
+templ roleManageForms(vm RolesViewModel) {
+	for _, item := range vm.Roles {
+		if !item.IsBuiltin && vm.CanManage {
+			<section class="cx-panel" aria-labelledby={ "role-edit-" + SanitizeID(item.ID) + "-title" }>
+				<h3 id={ "role-edit-" + SanitizeID(item.ID) + "-title" }>{ i18n.T(ctx, "roles.edit_title") }: { item.Name }</h3>
+				@primitive.Form(primitive.FormProps{
+					ID:        "role-edit-" + SanitizeID(item.ID),
+					Action:    RolesPath + "/" + item.ID + "/update",
+					CSRF:      vm.Shell.CSRF,
+					Status4xx: authzErrorsTarget("role-edit-" + SanitizeID(item.ID)),
+					Errors:    vm.RoleErrors[item.ID],
+				}, roleEditFields(item))
+				@primitive.Button(primitive.ButtonProps{
+					Variant:    primitive.VariantDanger,
+					Label:      i18n.T(ctx, "roles.delete_title"),
+					DialogOpen: "role-delete-" + SanitizeID(item.ID) + "-dialog",
+				})
+				@primitive.ConfirmDialog(primitive.ConfirmDialogProps{
+					ID:          "role-delete-" + SanitizeID(item.ID) + "-dialog",
+					Title:       i18n.T(ctx, "roles.delete_title"),
+					Description: i18n.T(ctx, "roles.delete_desc"),
+					Action:      RolesPath + "/" + item.ID + "/delete",
+					CSRF:        vm.Shell.CSRF,
+					SubmitLabel: i18n.T(ctx, "roles.delete_submit"),
+					CancelLabel: i18n.T(ctx, "common.cancel"),
+				})
+			</section>
+		}
+	}
+}
+
+templ roleEditFields(item RoleRowView) {
+	@primitive.InputField(primitive.InputProps{
+		ID:       "role-edit-" + SanitizeID(item.ID) + "-name",
+		Name:     "name",
+		Label:    i18n.T(ctx, "authz.field.name"),
+		Value:    item.Name,
+		Required: true,
+		MaxLength: 100,
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       "role-edit-" + SanitizeID(item.ID) + "-description",
+		Name:     "description",
+		Label:    i18n.T(ctx, "authz.field.description"),
+		Type:     "textarea",
+		Rows:     2,
+		Value:    item.Description,
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       "role-edit-" + SanitizeID(item.ID) + "-permissions",
+		Name:     "permissions",
+		Label:    i18n.T(ctx, "authz.field.permissions"),
+		Type:     "textarea",
+		Rows:     3,
+		Value:    item.Permissions,
+		Required: true,
+		Help:     i18n.T(ctx, "roles.catalog_hint"),
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "roles.save")})
+	</div>
+}
+
+// ---- 环境访问页面 ----
+
+templ EnvAccessPage(vm EnvAccessViewModel) {
+	<div id={ EnvAccessContentID } class="cx-stack">
+		if vm.PageErrors != nil {
+			@primitive.FormErrors(*vm.PageErrors)
+		}
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "envaccess.title") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "envaccess.subtitle") }</p>
+			if !vm.CanManage {
+				<p class="cx-muted" role="status">{ i18n.T(ctx, "envaccess.readonly_hint") }</p>
+			}
+			if vm.Notice != "" {
+				<p class="cx-muted" role="status" aria-live="polite">{ vm.Notice }</p>
+			}
+		</header>
+		@EnvTagsForm(vm)
+		@EnvGrantsFragment(vm)
+		@EnvExceptionsFragment(vm)
+	</div>
+}
+
+templ EnvTagsForm(vm EnvAccessViewModel) {
+	<section class="cx-panel" aria-labelledby="env-tags-title">
+		<h2 id="env-tags-title">{ i18n.T(ctx, "envaccess.tags_title") }</h2>
+		if vm.CanManage {
+			@primitive.Form(primitive.FormProps{
+				ID:        EnvTagsFormID,
+				Action:    EnvironmentAccessPath(vm.EnvID) + "/tags",
+				CSRF:      vm.Shell.CSRF,
+				Status409: authzErrorsTarget(EnvTagsFormID),
+				Status412: authzErrorsTarget(EnvTagsFormID),
+				Status428: authzErrorsTarget(EnvTagsFormID),
+				Status4xx: authzErrorsTarget(EnvTagsFormID),
+				Errors:    vm.TagsState.Errors,
+			}, envTagsFields(vm))
+		} else {
+			<p class="cx-muted">{ authzTagsText(vm.Tags) }</p>
+		}
+	</section>
+}
+
+templ EnvTagsFormFragment(vm EnvAccessViewModel) {
+	@EnvTagsForm(vm)
+}
+
+templ envTagsFields(vm EnvAccessViewModel) {
+	<input type="hidden" name="_etag" value={ vm.ETag }/>
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvTagsFormID + "-tags",
+		Name:     "tags",
+		Label:    i18n.T(ctx, "authz.field.tags"),
+		Value:    vm.TagsText,
+		Help:     i18n.T(ctx, "envaccess.tag_help"),
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "envaccess.tags_save")})
+	</div>
+}
+
+func authzTagsText(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	return strings.Join(tags, ", ")
+}
+
+templ EnvGrantsFragment(vm EnvAccessViewModel) {
+	<div id={ EnvGrantsID } class="cx-stack">
+		if vm.BatchSummary != "" {
+			<p class="cx-muted" role="status" aria-live="polite">{ vm.BatchSummary }</p>
+		}
+		<section class="cx-panel" aria-labelledby="env-grants-title">
+			<h2 id="env-grants-title">{ i18n.T(ctx, "envaccess.grants_title") }</h2>
+			@primitive.Table(primitive.TableProps{
+				ID:      "env-grants-table",
+				Caption: i18n.T(ctx, "envaccess.grants_title"),
+				State:   authzTableState(len(vm.Grants)),
+				Columns: authzColumns(ctx, []string{"envaccess.grants_column.subject", "envaccess.grants_column.permission", "envaccess.grants_column.actions"}),
+				Rows:    envGrantTableRows(vm),
+				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "envaccess.grants_empty")},
+			})
+		</section>
+		if vm.CanManage {
+			@EnvGrantForm(vm)
+			@EnvGrantBatchForm(vm)
+		}
+	</div>
+}
+
+func envGrantTableRows(vm EnvAccessViewModel) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(vm.Grants))
+	for _, item := range vm.Grants {
+		action := ""
+		if vm.CanManage {
+			action = "revoke|" + item.DeleteHref
+		}
+		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
+			{Text: item.SubjectType + ":" + item.SubjectID},
+			{Text: item.Permission},
+			{Text: action},
+		}})
+	}
+	return rows
+}
+
+templ EnvGrantForm(vm EnvAccessViewModel) {
+	<section class="cx-panel" aria-labelledby="env-grant-add-title">
+		<h2 id="env-grant-add-title">{ i18n.T(ctx, "envaccess.grants_add_title") }</h2>
+		@primitive.Form(primitive.FormProps{
+			ID:        EnvGrantFormID,
+			Action:    EnvironmentAccessPath(vm.EnvID) + "/grants",
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget(EnvGrantFormID),
+			Errors:    vm.GrantState.Errors,
+		}, envGrantFields(vm))
+	</section>
+}
+
+templ EnvGrantFormFragment(vm EnvAccessViewModel) {
+	@EnvGrantForm(vm)
+}
+
+templ envGrantFields(vm EnvAccessViewModel) {
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvGrantFormID + "-subject_type",
+		Name:     "subject_type",
+		Label:    i18n.T(ctx, "authz.field.subject_type"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "user", Label: i18n.T(ctx, "authz.subject.user")},
+			{Value: "team", Label: i18n.T(ctx, "authz.subject.team")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvGrantFormID + "-subject_id",
+		Name:     "subject_id",
+		Label:    i18n.T(ctx, "authz.field.subject_id"),
+		Required: true,
+	})
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvGrantFormID + "-permission",
+		Name:     "permission",
+		Label:    i18n.T(ctx, "authz.field.permission"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "environment:read", Label: i18n.T(ctx, "authz.level.read")},
+			{Value: "environment:use", Label: i18n.T(ctx, "authz.level.use")},
+			{Value: "environment:manage", Label: i18n.T(ctx, "authz.level.manage")},
+		},
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "envaccess.grants_add_title")})
+	</div>
+}
+
+templ EnvGrantBatchForm(vm EnvAccessViewModel) {
+	<section class="cx-panel" aria-labelledby="env-grant-batch-title">
+		<h2 id="env-grant-batch-title">{ i18n.T(ctx, "envaccess.grants_batch_title") }</h2>
+		@primitive.Form(primitive.FormProps{
+			ID:        EnvGrantBatchFormID,
+			Action:    EnvironmentAccessPath(vm.EnvID) + "/grants/batch",
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget(EnvGrantBatchFormID),
+			Errors:    vm.BatchState.Errors,
+		}, envGrantBatchFields(vm))
+	</section>
+}
+
+templ EnvGrantBatchFormFragment(vm EnvAccessViewModel) {
+	@EnvGrantBatchForm(vm)
+}
+
+templ envGrantBatchFields(vm EnvAccessViewModel) {
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvGrantBatchFormID + "-tags",
+		Name:     "tags",
+		Label:    i18n.T(ctx, "authz.field.tags"),
+		Help:     i18n.T(ctx, "envaccess.tag_help"),
+		Required: true,
+	})
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvGrantBatchFormID + "-action",
+		Name:     "action",
+		Label:    i18n.T(ctx, "authz.field.action"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "grant", Label: i18n.T(ctx, "authz.action.grant")},
+			{Value: "revoke", Label: i18n.T(ctx, "authz.action.revoke")},
+		},
+	})
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvGrantBatchFormID + "-subject_type",
+		Name:     "subject_type",
+		Label:    i18n.T(ctx, "authz.field.subject_type"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "user", Label: i18n.T(ctx, "authz.subject.user")},
+			{Value: "team", Label: i18n.T(ctx, "authz.subject.team")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvGrantBatchFormID + "-subject_id",
+		Name:     "subject_id",
+		Label:    i18n.T(ctx, "authz.field.subject_id"),
+		Required: true,
+	})
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvGrantBatchFormID + "-permission",
+		Name:     "permission",
+		Label:    i18n.T(ctx, "authz.field.permission"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "environment:read", Label: i18n.T(ctx, "authz.level.read")},
+			{Value: "environment:use", Label: i18n.T(ctx, "authz.level.use")},
+			{Value: "environment:manage", Label: i18n.T(ctx, "authz.level.manage")},
+		},
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "authz.action.grant")})
+	</div>
+}
+
+templ EnvExceptionsFragment(vm EnvAccessViewModel) {
+	<div id={ EnvExceptionsID } class="cx-stack">
+		<section class="cx-panel" aria-labelledby="env-exceptions-title">
+			<h2 id="env-exceptions-title">{ i18n.T(ctx, "envaccess.exceptions_title") }</h2>
+			@primitive.Table(primitive.TableProps{
+				ID:      "env-exceptions-table",
+				Caption: i18n.T(ctx, "envaccess.exceptions_title"),
+				State:   authzTableState(len(vm.Exceptions)),
+				Columns: authzColumns(ctx, []string{"envaccess.exceptions_column.subject", "envaccess.exceptions_column.permission", "envaccess.exceptions_column.reason", "envaccess.exceptions_column.expires_at", "envaccess.exceptions_column.status", "envaccess.exceptions_column.actions"}),
+				Rows:    envExceptionTableRows(vm),
+				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "envaccess.exceptions_empty")},
+			})
+		</section>
+		if vm.CanManage {
+			@EnvExceptionForm(vm)
+		}
+	</div>
+}
+
+func envExceptionTableRows(vm EnvAccessViewModel) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(vm.Exceptions))
+	for _, item := range vm.Exceptions {
+		action := ""
+		if vm.CanManage && item.StatusKey == "envaccess.exception.active" {
+			action = "revoke|" + item.DeleteHref
+		}
+		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
+			{Text: item.SubjectType + ":" + item.SubjectID},
+			{Text: item.Permission},
+			{Text: item.Reason},
+			{Text: item.ExpiresText, Datetime: item.ExpiresAt},
+			{Text: item.Status},
+			{Text: action},
+		}})
+	}
+	return rows
+}
+
+templ EnvExceptionForm(vm EnvAccessViewModel) {
+	<section class="cx-panel" aria-labelledby="env-exception-add-title">
+		<h2 id="env-exception-add-title">{ i18n.T(ctx, "envaccess.exceptions_add_title") }</h2>
+		@primitive.Form(primitive.FormProps{
+			ID:        EnvExceptionFormID,
+			Action:    EnvironmentAccessPath(vm.EnvID) + "/exceptions",
+			CSRF:      vm.Shell.CSRF,
+			Status4xx: authzErrorsTarget(EnvExceptionFormID),
+			Errors:    vm.ExceptionState.Errors,
+		}, envExceptionFields(vm))
+	</section>
+}
+
+templ EnvExceptionFormFragment(vm EnvAccessViewModel) {
+	@EnvExceptionForm(vm)
+}
+
+templ envExceptionFields(vm EnvAccessViewModel) {
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvExceptionFormID + "-subject_type",
+		Name:     "subject_type",
+		Label:    i18n.T(ctx, "authz.field.subject_type"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "user", Label: i18n.T(ctx, "authz.subject.user")},
+			{Value: "team", Label: i18n.T(ctx, "authz.subject.team")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvExceptionFormID + "-subject_id",
+		Name:     "subject_id",
+		Label:    i18n.T(ctx, "authz.field.subject_id"),
+		Required: true,
+	})
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       EnvExceptionFormID + "-permission",
+		Name:     "permission",
+		Label:    i18n.T(ctx, "authz.field.permission"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "environment:read", Label: i18n.T(ctx, "authz.level.read")},
+			{Value: "environment:use", Label: i18n.T(ctx, "authz.level.use")},
+			{Value: "environment:manage", Label: i18n.T(ctx, "authz.level.manage")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvExceptionFormID + "-expires_at",
+		Name:     "expires_at",
+		Label:    i18n.T(ctx, "authz.field.expires_at"),
+		Help:     i18n.T(ctx, "envaccess.expires_at_help"),
+		Required: true,
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       EnvExceptionFormID + "-reason",
+		Name:     "reason",
+		Label:    i18n.T(ctx, "authz.field.reason"),
+		Type:     "textarea",
+		Rows:     2,
+		Required: true,
+		MaxLength: 500,
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "envaccess.exceptions_add_title")})
+	</div>
+}
+
+// ---- 可复用对象访问卡片（M4 详情页可直接嵌入） ----
+
+templ ObjectAccessCard(p ObjectAccessCardProps) {
+	<section id={ ObjectAccessCardID(p.Kind, p.ObjectID) } class="cx-stack" aria-labelledby={ ObjectAccessCardID(p.Kind, p.ObjectID) + "-title" }>
+		<header class="cx-page-header">
+			<h2 id={ ObjectAccessCardID(p.Kind, p.ObjectID) + "-title" }>{ i18n.T(ctx, "objectaccess.title") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "objectaccess.kind." + p.Kind) }: <code>{ p.ObjectID }</code></p>
+			if p.Notice != "" {
+				<p class="cx-muted" role="status" aria-live="polite">{ p.Notice }</p>
+			}
+		</header>
+		<section class="cx-panel" aria-labelledby={ ObjectAccessCardID(p.Kind, p.ObjectID) + "-owner-title" }>
+			<h3 id={ ObjectAccessCardID(p.Kind, p.ObjectID) + "-owner-title" }>{ i18n.T(ctx, "objectaccess.ownership_title") }</h3>
+			if p.Ownership == nil {
+				<p class="cx-muted">{ i18n.T(ctx, "authz.common.no_owner") }</p>
+			} else {
+				<p>{ i18n.T(ctx, "objectaccess.owner") }: { p.Ownership.OwnerType }:<code>{ p.Ownership.OwnerID }</code></p>
+			}
+			if p.CanClaim {
+				@primitive.Form(primitive.FormProps{
+					ID:        ObjectAccessCardID(p.Kind, p.ObjectID) + "-claim",
+					Action:    objectClaimAction(p.Kind, p.ObjectID, p.EnvID),
+					CSRF:      p.CSRF,
+					Status4xx: authzErrorsTarget(ObjectAccessCardID(p.Kind, p.ObjectID) + "-claim"),
+					Errors:    p.ClaimErr,
+				}, objectClaimFields(p))
+			} else {
+				<p class="cx-muted">{ i18n.T(ctx, "authz.common.readonly") }</p>
+			}
+		</section>
+		<section class="cx-panel" aria-labelledby={ ObjectAccessCardID(p.Kind, p.ObjectID) + "-shares-title" }>
+			<h3 id={ ObjectAccessCardID(p.Kind, p.ObjectID) + "-shares-title" }>{ i18n.T(ctx, "objectaccess.shares_title") }</h3>
+			<p class="cx-muted">{ i18n.T(ctx, "objectaccess.reference_hint") }</p>
+			if p.Kind == "config" || p.Kind == "secret" {
+				<p class="cx-muted">{ i18n.T(ctx, "objectaccess.platform_only_hint") }</p>
+			}
+			@primitive.Table(primitive.TableProps{
+				ID:      ObjectAccessCardID(p.Kind, p.ObjectID) + "-shares-table",
+				Caption: i18n.T(ctx, "objectaccess.shares_title"),
+				State:   authzTableState(len(p.Shares)),
+				Columns: authzColumns(ctx, []string{"objectaccess.shares_column.grantee", "objectaccess.shares_column.permission", "objectaccess.shares_column.actions"}),
+				Rows:    objectShareTableRows(p),
+				Empty:   &primitive.EmptyStateProps{Title: i18n.T(ctx, "objectaccess.shares_empty")},
+			})
+			if p.CanShare {
+				@primitive.Form(primitive.FormProps{
+					ID:        ObjectAccessCardID(p.Kind, p.ObjectID) + "-share",
+					Action:    objectSharesAction(p.Kind, p.ObjectID, p.EnvID),
+					CSRF:      p.CSRF,
+					Status4xx: authzErrorsTarget(ObjectAccessCardID(p.Kind, p.ObjectID) + "-share"),
+					Errors:    p.ShareErr,
+				}, objectShareFields(p))
+			}
+		</section>
+	</section>
+}
+
+func objectClaimAction(kind, objectID, envID string) string {
+	_, claim, _, _ := ObjectAccessRoutes(kind, objectID, envID)
+	return claim
+}
+
+func objectSharesAction(kind, objectID, envID string) string {
+	_, _, shares, _ := ObjectAccessRoutes(kind, objectID, envID)
+	return shares
+}
+
+func objectClaimFormID(p ObjectAccessCardProps) string {
+	return ObjectAccessCardID(p.Kind, p.ObjectID) + "-claim"
+}
+
+func objectShareFormID(p ObjectAccessCardProps) string {
+	return ObjectAccessCardID(p.Kind, p.ObjectID) + "-share"
+}
+
+templ objectClaimFields(p ObjectAccessCardProps) {
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       objectClaimFormID(p) + "-owner_type",
+		Name:     "owner_type",
+		Label:    i18n.T(ctx, "authz.field.owner_type"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "user", Label: i18n.T(ctx, "authz.subject.user")},
+			{Value: "team", Label: i18n.T(ctx, "authz.subject.team")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       objectClaimFormID(p) + "-owner_id",
+		Name:     "owner_id",
+		Label:    i18n.T(ctx, "authz.field.owner_id"),
+		Required: true,
+	})
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "objectaccess.claim_submit")})
+	</div>
+}
+
+templ objectShareFields(p ObjectAccessCardProps) {
+	@primitive.SelectField(primitive.SelectProps{
+		ID:       objectShareFormID(p) + "-grantee_type",
+		Name:     "grantee_type",
+		Label:    i18n.T(ctx, "authz.field.grantee_type"),
+		Required: true,
+		Options: []primitive.SelectOption{
+			{Value: "user", Label: i18n.T(ctx, "authz.subject.user")},
+			{Value: "team", Label: i18n.T(ctx, "authz.subject.team")},
+		},
+	})
+	@primitive.InputField(primitive.InputProps{
+		ID:       objectShareFormID(p) + "-grantee_id",
+		Name:     "grantee_id",
+		Label:    i18n.T(ctx, "authz.field.grantee_id"),
+		Required: true,
+	})
+	<input type="hidden" name="permission" value="reference"/>
+	<div class="cx-form-actions">
+		@primitive.Button(primitive.ButtonProps{Type: "submit", Variant: primitive.VariantPrimary, Label: i18n.T(ctx, "objectaccess.shares_add_title")})
+	</div>
+}
+
+func objectShareTableRows(p ObjectAccessCardProps) []primitive.TableRow {
+	rows := make([]primitive.TableRow, 0, len(p.Shares))
+	for _, item := range p.Shares {
+		action := ""
+		if p.CanShare {
+			action = "revoke|" + item.DeleteHref
+		}
+		rows = append(rows, primitive.TableRow{ID: item.ID, Cells: []primitive.TableCell{
+			{Text: item.GranteeType + ":" + item.GranteeID},
+			{Text: item.Permission},
+			{Text: action},
+		}})
+	}
+	return rows
+}
+
+// DeletedTeamFragment 是团队删除成功后的安全占位片段（不展示已删除数据）。
+templ DeletedTeamFragment(message string) {
+	<div id="team-detail-content" class="cx-stack">
+		<p class="cx-muted" role="status" aria-live="polite">{ message }</p>
+		@primitive.Button(primitive.ButtonProps{Href: TeamsPath, Variant: primitive.VariantSecondary, Label: i18n.T(ctx, "common.back")})
+	</div>
+}
+
+// ---- 通用展示辅助 ----
+
+func authzTableState(count int) primitive.ViewState {
+	if count == 0 {
+		return primitive.StateEmpty
+	}
+	return primitive.StateReady
+}
+
+func authzColumns(ctx context.Context, keys []string) []primitive.Column {
+	out := make([]primitive.Column, 0, len(keys))
+	for i, key := range keys {
+		out = append(out, primitive.Column{Key: strconv.Itoa(i), Label: i18n.T(ctx, key)})
+	}
+	return out
+}

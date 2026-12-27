@@ -290,6 +290,20 @@ func loadShare(ctx context.Context, q querier, envID, kind, objectID, shareID st
 	return share, true, nil
 }
 
+// GetObjectOwnership 在共享管理授权通过后返回对象归属唯一事实源行（无归属行返回 found=false）。
+// 供 #61 对象访问卡片复用，与 ListObjectShares 共用 authorizeObjectShare 判定。
+func (s *Service) GetObjectOwnership(ctx context.Context, actor httpx.Principal, envID, kindRaw, objectID string) (ObjectOwnership, bool, *core.Error) {
+	_, kind, appErr := s.authorizeObjectShare(ctx, actor, envID, kindRaw, objectID)
+	if appErr != nil {
+		return ObjectOwnership{}, false, appErr
+	}
+	ownership, found, err := loadOwnership(ctx, s.db, envID, kind, objectID)
+	if err != nil {
+		return ObjectOwnership{}, false, errInternal(err)
+	}
+	return ownership, found, nil
+}
+
 // ListObjectShares 列出对象引用共享（仅归属者/管理者且具备资源 :share 动作可读）。
 func (s *Service) ListObjectShares(ctx context.Context, actor httpx.Principal, envID, kindRaw, objectID string, limit, offset int) (ObjectShareListData, *core.Error) {
 	_, kind, appErr := s.authorizeObjectShare(ctx, actor, envID, kindRaw, objectID)

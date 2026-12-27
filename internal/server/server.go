@@ -358,6 +358,7 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 		settings:     so.settings,
 		identity:     so.identity,
 		webDeps:      webDeps,
+		authzAdmin:   so.authzAdmin,
 	}
 	reg := httpx.NewRegistry(httpx.RegistryOptions{
 		Logger:       log,
