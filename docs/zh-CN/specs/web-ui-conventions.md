@@ -154,6 +154,8 @@
 
 依赖方向固定：`page → layout/feature → primitive`；`layout` 不依赖 `feature`/`page`；`primitive` 仅依赖标准库、`templ`、`internal/i18n` 与常量包。`go list` 依赖检查/测试断言禁止循环与 handler 依赖；所有组件通过显式 Props 传值，不读取数据库/HTTP 请求全局。
 
+**#55 认证页面实现注记**：`internal/web` 为页面/片段薄 handler 层（由 `internal/server` 注册全部 `RouteMeta`），与 `internal/api` 共用 `internal/identity`/`internal/settings` service 及 `internal/identity/httpflow.go` 的 Cookie/CSRF 轮换与预认证挑战提取流程。TOTP setup 二维码由 `otpauth` URI 在服务端渲染为 SVG `<rect>` 点阵（`page.TOTPQRModules`），不使用 `data:` URI（templ URL 消毒会拒绝 `data:` `src`），也无内联样式/脚本；`security.otp_enabled=false` 时 `/totp` 与写路由返回 403 `FEATURE_DISABLED` 说明。MFA 登录分支在登录成功后以 2xx `HX-Redirect`/303 跳转到 `/login?mfa=1&return_to=...` 整页，使轮换后的预认证 CSRF token 同时写入 `<body hx-headers:inherited>` 与表单隐藏 `_csrf`（避免仅交换片段导致继承头陈旧引发 403）；`return_to` 在查询串中仅还原 `/` 编码、不引入新的编码分隔符，保持 `core.ValidateReturnTo` 的同源约束。TOTP UI 在 setup 后直接调用 `EnableTOTP`（与 API `/totp/verify`+`/totp/enable` 共用同一验证码校验与重放语义），不单独暴露 verify UI 步骤；`/api/v1/totp/verify` 仍供 API 客户端使用。
+
 ### 4.2 Props 规范
 
 - 每个组件以 Go 导出结构体 `XxxProps`（或页面 `XxxView`）作为唯一业务参数；字段只含展示所需的已解析数据、已校验/编码的站内 URL、布尔/枚举状态与可选子组件；primitive 如需要透传 HTML 属性，只接受显式白名单/`templ.Attributes` 且不得包含 `style`、`on*`、`hx-on*`、`js:`；禁止 `any`/`map[string]any` 作为 Props 入口或 catch-all 字段。

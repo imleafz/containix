@@ -1,0 +1,680 @@
+package page
+
+import (
+	"strconv"
+
+	"github.com/imleafz/containix/internal/i18n"
+	"github.com/imleafz/containix/internal/ui/layout"
+	"github.com/imleafz/containix/internal/ui/primitive"
+)
+
+// ---------------- 登录 / MFA ----------------
+
+templ LoginPage(shell layout.ShellProps, vm LoginView) {
+	@layout.AuthShell(shell, LoginForm(vm))
+}
+
+templ LoginForm(vm LoginView) {
+	<section class="cx-stack" id="login-form-wrap">
+		<h1 class="cx-auth-heading">{ i18n.T(ctx, "login.heading") }</h1>
+		<p class="cx-muted">{ i18n.T(ctx, "login.subtitle") }</p>
+		if vm.Notice != "" {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelInfo, Message: vm.Notice, ID: "login-notice"})
+		}
+		@LoginFormFragment(vm)
+		@loginLinks(vm)
+		@loginSSOHint()
+	</section>
+}
+
+templ loginLinks(vm LoginView) {
+	<nav class="cx-auth-links" aria-label={ i18n.T(ctx, "nav.main") }>
+		if !vm.HasUsers || vm.RegistrationEnabled {
+			<a href="/register">{ i18n.T(ctx, "login.register_link") }</a>
+		}
+	</nav>
+}
+
+templ loginSSOHint() {
+	<section class="cx-auth-sso" aria-labelledby="login-sso-heading">
+		<h2 id="login-sso-heading">{ i18n.T(ctx, "login.sso_title") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "login.sso_placeholder") }</p>
+	</section>
+}
+
+templ LoginFormFragment(vm LoginView) {
+	if vm.MFA {
+		<form
+			id={ LoginFormID }
+			method="post"
+			action="/login/verify-mfa"
+			class="cx-form"
+			hx-post="/login/verify-mfa"
+			hx-target={ "#" + LoginFormID }
+			hx-swap="outerHTML"
+			hx-status:422={ "swap:outerHTML target:#" + LoginFormID + "-errors" }
+			hx-disable="findAll button[type=submit], findAll input[type=submit]"
+			hx-sync="this:drop"
+			hx-indicator={ "#" + LoginFormID + "-indicator" }
+		>
+			@primitive.HiddenCSRF(vm.CSRF)
+			<input type="hidden" name="return_to" value={ vm.ReturnTo }/>
+			<input type="hidden" name="challenge_token" value={ vm.ChallengeToken }/>
+			@loginErrors(vm)
+			<h2>{ i18n.T(ctx, "login.mfa_step") }</h2>
+			<p class="cx-muted">{ i18n.T(ctx, "login.mfa_hint") }</p>
+			@primitive.InputField(primitive.InputProps{
+				ID: LoginFormID + "-totp_code", Name: "totp_code",
+				Label: i18n.T(ctx, "form.totp_code"), Help: i18n.T(ctx, "form.totp_code_help"),
+				Error: AuthFieldError(vm.InitialFieldErrors, "totp_code"), Invalid: AuthFieldError(vm.InitialFieldErrors, "totp_code") != "",
+				Type: "text", Required: true, Autocomplete: "one-time-code",
+				MaxLength: 6, MinLength: 6,
+			})
+			<div class="cx-form-actions">
+				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "login.mfa_submit") }</button>
+				<a class="cx-link" href="/login">{ i18n.T(ctx, "login.back_to_password") }</a>
+			</div>
+			<div id={ LoginFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+				@primitive.Spinner()
+				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+			</div>
+		</form>
+	} else {
+		<form
+			id={ LoginFormID }
+			method="post"
+			action="/login"
+			class="cx-form"
+			hx-post="/login"
+			hx-target={ "#" + LoginFormID }
+			hx-swap="outerHTML"
+			hx-status:422={ "swap:outerHTML target:#" + LoginFormID + "-errors" }
+			hx-disable="findAll button[type=submit], findAll input[type=submit]"
+			hx-sync="this:drop"
+			hx-indicator={ "#" + LoginFormID + "-indicator" }
+		>
+			@primitive.HiddenCSRF(vm.CSRF)
+			<input type="hidden" name="return_to" value={ vm.ReturnTo }/>
+			@loginErrors(vm)
+			<h2>{ i18n.T(ctx, "login.email_password_step") }</h2>
+			@primitive.InputField(primitive.InputProps{
+				ID: LoginFormID + "-email", Name: "email",
+				Label: i18n.T(ctx, "form.email"), Type: "email",
+				Value: vm.Email, Required: true, Autocomplete: "username",
+				Error: AuthFieldError(vm.InitialFieldErrors, "email"), Invalid: AuthFieldError(vm.InitialFieldErrors, "email") != "",
+			})
+			@primitive.InputField(primitive.InputProps{
+				ID: LoginFormID + "-password", Name: "password",
+				Label: i18n.T(ctx, "form.password"), Type: "password",
+				Required: true, Autocomplete: "current-password",
+				Error: AuthFieldError(vm.InitialFieldErrors, "password"), Invalid: AuthFieldError(vm.InitialFieldErrors, "password") != "",
+			})
+			<div class="cx-form-actions">
+				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "login.submit") }</button>
+			</div>
+			<div id={ LoginFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+				@primitive.Spinner()
+				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+			</div>
+		</form>
+	}
+}
+
+templ loginErrors(vm LoginView) {
+	if vm.Alert != nil {
+		@primitive.Alert(*vm.Alert)
+	}
+	if len(vm.InitialFieldErrors) > 0 {
+		@primitive.FormErrors(*AuthFormErrorsProps(LoginFormID, i18n.LocaleFromContext(ctx), vm.InitialFieldErrors))
+	} else {
+		<div
+			id={ LoginFormID + "-errors" }
+			class="cx-form-errors"
+			role="alert"
+			aria-live="assertive"
+			aria-atomic="true"
+		></div>
+	}
+}
+
+// ---------------- 注册 ----------------
+
+templ RegisterPage(shell layout.ShellProps, vm RegisterView) {
+	@layout.AuthShell(shell, RegisterContent(vm))
+}
+
+templ RegisterContent(vm RegisterView) {
+	<section class="cx-stack">
+		<h1>{ i18n.T(ctx, "register.heading") }</h1>
+		if vm.FirstAdmin {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelInfo, Title: i18n.T(ctx, "register.heading"), Message: i18n.T(ctx, "register.first_admin_notice"), ID: "register-mode-notice"})
+		} else if vm.RegistrationEnabled {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelInfo, Message: i18n.T(ctx, "register.enabled_notice"), ID: "register-mode-notice"})
+		} else {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelWarning, Message: i18n.T(ctx, "register.disabled_notice"), ID: "register-mode-notice"})
+		}
+		if vm.Notice != "" {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelSuccess, Message: vm.Notice, ID: "register-notice"})
+		}
+		if !vm.FirstAdmin && !vm.RegistrationEnabled {
+			@RegisterDisabledFragment(vm)
+		} else {
+			@RegisterFormFragment(vm)
+		}
+		<nav class="cx-auth-links" aria-label={ i18n.T(ctx, "nav.main") }>
+			<a href="/login">{ i18n.T(ctx, "register.login_link") }</a>
+		</nav>
+	</section>
+}
+
+templ RegisterDisabledFragment(vm RegisterView) {
+	<section id="register-form" class="cx-panel" role="alert" aria-live="assertive" data-registration-disabled="true">
+		@primitive.Alert(primitive.AlertProps{Level: primitive.LevelWarning, Message: i18n.T(ctx, "register.disabled_notice"), ID: "register-disabled-alert"})
+		<p class="cx-muted">{ i18n.T(ctx, "register.disabled_error") }</p>
+	</section>
+}
+
+templ RegisterFormFragment(vm RegisterView) {
+	<form
+		id={ RegisterFormID }
+		method="post"
+		action="/register"
+		class="cx-form"
+		hx-post="/register"
+		hx-target={ "#" + RegisterFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + RegisterFormID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + RegisterFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.CSRF)
+		@registerErrors(vm)
+		@primitive.InputField(primitive.InputProps{
+			ID: RegisterFormID + "-email", Name: "email",
+			Label: i18n.T(ctx, "form.email"), Help: i18n.T(ctx, "form.email_help"),
+			Error: AuthFieldError(vm.InitialFieldErrors, "email"), Invalid: AuthFieldError(vm.InitialFieldErrors, "email") != "",
+			Type: "email", Value: vm.Email, Required: true, Autocomplete: "username",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: RegisterFormID + "-display_name", Name: "display_name",
+			Label: i18n.T(ctx, "form.display_name"), Help: i18n.T(ctx, "form.display_name_help"),
+			Error: AuthFieldError(vm.InitialFieldErrors, "display_name"), Invalid: AuthFieldError(vm.InitialFieldErrors, "display_name") != "",
+			Type: "text", Value: vm.DisplayName, Required: true, Autocomplete: "name",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: RegisterFormID + "-password", Name: "password",
+			Label: i18n.T(ctx, "form.password"), Help: i18n.T(ctx, "form.password_help"),
+			Error: AuthFieldError(vm.InitialFieldErrors, "password"), Invalid: AuthFieldError(vm.InitialFieldErrors, "password") != "",
+			Type: "password", Required: true, Autocomplete: "new-password",
+		})
+		<div class="cx-form-actions">
+			<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "register.submit") }</button>
+		</div>
+		<div id={ RegisterFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ registerErrors(vm RegisterView) {
+	if vm.Alert != nil {
+		@primitive.Alert(*vm.Alert)
+	}
+	if len(vm.InitialFieldErrors) > 0 {
+		@primitive.FormErrors(*AuthFormErrorsProps(RegisterFormID, i18n.LocaleFromContext(ctx), vm.InitialFieldErrors))
+	} else {
+		<div
+			id={ RegisterFormID + "-errors" }
+			class="cx-form-errors"
+			role="alert"
+			aria-live="assertive"
+			aria-atomic="true"
+		></div>
+	}
+}
+
+// ---------------- 个人中心 ----------------
+
+templ ProfilePage(shell layout.ShellProps, vm ProfileView) {
+	@layout.AppShell(shell, ProfileContent(vm))
+}
+
+templ ProfileContent(vm ProfileView) {
+	<div class="cx-stack" id="profile-content">
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "profile.heading") }</h1>
+			<p class="cx-muted">{ i18n.T(ctx, "profile.subtitle") }</p>
+		</header>
+		if vm.Notice != "" {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelSuccess, Message: vm.Notice, ID: "profile-notice"})
+		}
+		if vm.Alert != nil {
+			@primitive.Alert(*vm.Alert)
+		}
+		<section class="cx-panel" aria-labelledby="profile-info-heading">
+			<h2 id="profile-info-heading">{ i18n.T(ctx, "profile.info_heading") }</h2>
+			@ProfileFormFragment(vm)
+		</section>
+		<section class="cx-panel" aria-labelledby="profile-avatar-heading">
+			<h2 id="profile-avatar-heading">{ i18n.T(ctx, "profile.avatar_heading") }</h2>
+			@AvatarCardFragment(AvatarView{CSRF: vm.CSRF, ETag: vm.User.ETag, URL: vm.User.AvatarURL})
+		</section>
+		<section class="cx-panel" aria-labelledby="profile-password-heading">
+			<h2 id="profile-password-heading">{ i18n.T(ctx, "profile.password_heading") }</h2>
+			@PasswordFormFragment(PasswordView{CSRF: vm.CSRF, RequireTOTP: vm.ShowTOTP && vm.TOTPState == "enabled"})
+		</section>
+		<section class="cx-panel" aria-labelledby="profile-security-heading">
+			<h2 id="profile-security-heading">{ i18n.T(ctx, "profile.security_heading") }</h2>
+			<ul class="cx-link-list">
+				<li>
+					<a href="/totp">{ i18n.T(ctx, "profile.totp_entry") }</a>
+					<span class="cx-badge cx-badge-info">
+						if vm.TOTPState == "enabled" {
+							{ i18n.T(ctx, "profile.totp_enabled") }
+						} else {
+							{ i18n.T(ctx, "profile.totp_disabled_state") }
+						}
+					</span>
+					<a class="cx-link" href="/totp">{ i18n.T(ctx, "profile.totp_manage") }</a>
+				</li>
+			</ul>
+			<div id="api-keys">
+				<h3>{ i18n.T(ctx, "nav.api_keys") }</h3>
+				<p class="cx-muted"><a href="/profile#api-keys">{ i18n.T(ctx, "nav.api_keys") }</a> · { i18n.T(ctx, "profile.api_keys_placeholder") }</p>
+			</div>
+		</section>
+		<section class="cx-panel" aria-labelledby="profile-logout-heading">
+			<h2 id="profile-logout-heading">{ i18n.T(ctx, "profile.logout_heading") }</h2>
+			<div class="cx-form-actions">
+				<form method="post" action="/logout" class="cx-inline-form">
+					@primitive.HiddenCSRF(vm.CSRF)
+					<button type="submit" class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "profile.logout") }</button>
+				</form>
+				<form method="post" action="/logout-all" class="cx-inline-form">
+					@primitive.HiddenCSRF(vm.CSRF)
+					<button type="submit" class="cx-btn cx-btn-ghost">{ i18n.T(ctx, "profile.logout_all") }</button>
+				</form>
+			</div>
+		</section>
+	</div>
+}
+
+templ ProfileFormFragment(vm ProfileView) {
+	<form
+		id={ ProfileFormID }
+		method="post"
+		action="/profile"
+		class="cx-form"
+		hx-post="/profile"
+		hx-target={ "#" + ProfileFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + ProfileFormID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + ProfileFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.CSRF)
+		<input type="hidden" name="_etag" value={ vm.User.ETag }/>
+		@profileFormErrors(vm)
+		@primitive.InputField(primitive.InputProps{
+			ID: ProfileFormID + "-display_name", Name: "display_name",
+			Label: i18n.T(ctx, "form.display_name"), Help: i18n.T(ctx, "form.display_name_help"),
+			Error: AuthFieldError(vm.InitialErrors, "display_name"), Invalid: AuthFieldError(vm.InitialErrors, "display_name") != "",
+			Type: "text", Value: vm.User.DisplayName, Required: true, Autocomplete: "name",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: ProfileFormID + "-email", Name: "email",
+			Label: i18n.T(ctx, "form.email"), Type: "email",
+			Error: AuthFieldError(vm.InitialErrors, "email"), Invalid: AuthFieldError(vm.InitialErrors, "email") != "",
+			Value: vm.User.Email, Required: true, Autocomplete: "username",
+		})
+		<div class="cx-form-actions">
+			<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "common.save") }</button>
+		</div>
+		<div id={ ProfileFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ profileFormErrors(vm ProfileView) {
+	if vm.Alert != nil {
+		@primitive.Alert(*vm.Alert)
+	}
+	if len(vm.InitialErrors) > 0 {
+		@primitive.FormErrors(*AuthFormErrorsProps(ProfileFormID, i18n.LocaleFromContext(ctx), vm.InitialErrors))
+	} else {
+		<div
+			id={ ProfileFormID + "-errors" }
+			class="cx-form-errors"
+			role="alert"
+			aria-live="assertive"
+			aria-atomic="true"
+		></div>
+	}
+}
+
+templ PasswordFormFragment(vm PasswordView) {
+	<form
+		id={ PasswordFormID }
+		method="post"
+		action="/profile/password"
+		class="cx-form"
+		hx-post="/profile/password"
+		hx-target={ "#" + PasswordFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + PasswordFormID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + PasswordFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.CSRF)
+		@passwordFormErrors(vm)
+		@primitive.InputField(primitive.InputProps{
+			ID: PasswordFormID + "-current_password", Name: "current_password",
+			Label: i18n.T(ctx, "form.current_password"), Type: "password",
+			Error: AuthFieldError(vm.InitialErrors, "current_password"), Invalid: vm.Alert != nil || AuthFieldError(vm.InitialErrors, "current_password") != "",
+			Required: true, Autocomplete: "current-password",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: PasswordFormID + "-new_password", Name: "new_password",
+			Label: i18n.T(ctx, "form.new_password"), Help: i18n.T(ctx, "form.password_help"),
+			Error: AuthFieldError(vm.InitialErrors, "new_password"), Invalid: AuthFieldError(vm.InitialErrors, "new_password") != "",
+			Type: "password", Required: true, Autocomplete: "new-password",
+		})
+		if vm.RequireTOTP {
+			<p class="cx-help">{ i18n.T(ctx, "profile.password_totp_hint") }</p>
+			@primitive.InputField(primitive.InputProps{
+				ID: PasswordFormID + "-totp_code", Name: "totp_code",
+				Label: i18n.T(ctx, "form.totp_code"), Type: "text",
+				Error: AuthFieldError(vm.InitialErrors, "totp_code"), Invalid: vm.Alert != nil || AuthFieldError(vm.InitialErrors, "totp_code") != "",
+				Required: true, Autocomplete: "one-time-code", MaxLength: 6, MinLength: 6,
+			})
+		}
+		<div class="cx-form-actions">
+			<button type="submit" class="cx-btn cx-btn-secondary">{ i18n.T(ctx, "profile.password_submit") }</button>
+		</div>
+		<div id={ PasswordFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ passwordFormErrors(vm PasswordView) {
+	if vm.Alert != nil {
+		@primitive.Alert(*vm.Alert)
+	}
+	if len(vm.InitialErrors) > 0 {
+		@primitive.FormErrors(*AuthFormErrorsProps(PasswordFormID, i18n.LocaleFromContext(ctx), vm.InitialErrors))
+	} else {
+		<div
+			id={ PasswordFormID + "-errors" }
+			class="cx-form-errors"
+			role="alert"
+			aria-live="assertive"
+			aria-atomic="true"
+		></div>
+	}
+}
+
+templ PasswordPageFragment(shell layout.ShellProps, vm PasswordView) {
+	@layout.AppShell(shell, passwordSection(vm))
+}
+
+templ passwordSection(vm PasswordView) {
+	<section class="cx-panel">
+		<h1>{ i18n.T(ctx, "profile.password_heading") }</h1>
+		@PasswordFormFragment(vm)
+	</section>
+}
+
+templ AvatarCardPageFragment(shell layout.ShellProps, vm AvatarView) {
+	@layout.AppShell(shell, avatarSection(vm))
+}
+
+templ avatarSection(vm AvatarView) {
+	<section class="cx-panel">
+		<h1>{ i18n.T(ctx, "profile.avatar_heading") }</h1>
+		@AvatarCardFragment(vm)
+	</section>
+}
+
+templ AvatarCardFragment(vm AvatarView) {
+	<div id="avatar-card" class="cx-avatar-card">
+		if vm.Alert != nil {
+			@primitive.Alert(*vm.Alert)
+		}
+		if len(vm.FieldErrors) > 0 {
+			@primitive.FormErrors(primitive.FormErrorsProps{
+				FormID: AvatarFormID, ErrorCode: "VALIDATION_ERROR",
+				Title: i18n.T(ctx, "form.errors_title"), Fields: vm.FieldErrors,
+			})
+		}
+		if vm.URL != "" {
+			<img class="cx-avatar" src={ primitive.SafePath(vm.URL) } alt={ i18n.T(ctx, "profile.avatar_current") } width="96" height="96"/>
+		} else {
+			<p class="cx-muted">{ i18n.T(ctx, "profile.avatar_no_image") }</p>
+		}
+		<form
+			id={ AvatarFormID }
+			method="post"
+			action="/profile/avatar"
+			enctype="multipart/form-data"
+			class="cx-form"
+			hx-post="/profile/avatar"
+			hx-target="#avatar-card"
+			hx-swap="outerHTML"
+			hx-status:422={ "swap:outerHTML target:#avatar-card" }
+			hx-disable="findAll button[type=submit], findAll input[type=submit]"
+			hx-sync="this:drop"
+			hx-indicator={ "#" + AvatarFormID + "-indicator" }
+		>
+			@primitive.HiddenCSRF(vm.CSRF)
+			@primitive.InputField(primitive.InputProps{
+				ID: AvatarFormID + "-avatar", Name: "avatar",
+				Label: i18n.T(ctx, "form.avatar"), Help: i18n.T(ctx, "form.avatar_help"),
+				Error: AuthFieldError(vm.FieldErrors, "avatar"), Invalid: AuthFieldError(vm.FieldErrors, "avatar") != "",
+				Type: "file", Required: true,
+			})
+			<div class="cx-form-actions">
+				<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "profile.avatar_upload") }</button>
+			</div>
+			<div id={ AvatarFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+				@primitive.Spinner()
+				<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+			</div>
+		</form>
+		if vm.URL != "" {
+			<form
+				id={ AvatarDeleteID }
+				method="post"
+				action="/profile/avatar/delete"
+				class="cx-inline-form"
+				hx-post="/profile/avatar/delete"
+				hx-target="#avatar-card"
+				hx-swap="outerHTML"
+				hx-disable="findAll button[type=submit]"
+				hx-sync="this:drop"
+			>
+				@primitive.HiddenCSRF(vm.CSRF)
+				<input type="hidden" name="_etag" value={ vm.ETag }/>
+				<button type="submit" class="cx-btn cx-btn-ghost">{ i18n.T(ctx, "profile.avatar_delete") }</button>
+			</form>
+		}
+	</div>
+}
+
+// ---------------- TOTP ----------------
+
+templ TOTPPage(shell layout.ShellProps, vm TOTPView) {
+	@layout.AppShell(shell, TOTPContent(vm))
+}
+
+templ TOTPContent(vm TOTPView) {
+	<div class="cx-stack" id="totp-content">
+		<header class="cx-page-header">
+			<h1>{ i18n.T(ctx, "totp.heading") }</h1>
+			<a class="cx-link" href="/profile">{ i18n.T(ctx, "totp.back_to_profile") }</a>
+		</header>
+		if vm.Notice != "" {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelSuccess, Message: vm.Notice, ID: "totp-notice"})
+		}
+		@TOTPPanelFragment(vm)
+	</div>
+}
+
+templ TOTPPanelFragment(vm TOTPView) {
+	<section id="totp-panel" class="cx-stack">
+		if !vm.FeatureEnabled {
+			@primitive.Alert(primitive.AlertProps{Level: primitive.LevelWarning, Title: i18n.T(ctx, "totp.title"), Message: i18n.T(ctx, "totp.feature_disabled"), ID: "totp-disabled-feature"})
+		} else if vm.Alert != nil {
+			@primitive.Alert(*vm.Alert)
+		}
+		if vm.FeatureEnabled && vm.Setup != nil {
+			@TOTPSetupFragment(*vm.Setup, vm.CSRF, vm.InitialErrors)
+		} else if vm.FeatureEnabled && vm.Enabled {
+			<div class="cx-panel">
+				<p>{ i18n.T(ctx, "totp.enabled_state") }</p>
+				@TOTPDisableFormFragment(TOTPView{CSRF: vm.CSRF, FeatureEnabled: true, Enabled: true, InitialErrors: vm.InitialErrors})
+			</div>
+		} else if vm.FeatureEnabled {
+			<div class="cx-panel">
+				if vm.Configured {
+					@primitive.Alert(primitive.AlertProps{Level: primitive.LevelInfo, Message: i18n.T(ctx, "totp.pending_state"), ID: "totp-pending"})
+				}
+				<h2>{ i18n.T(ctx, "totp.setup_heading") }</h2>
+				<p class="cx-muted">{ i18n.T(ctx, "totp.setup_intro") }</p>
+				<form
+					id="totp-setup-form"
+					method="post"
+					action="/totp/setup"
+					hx-post="/totp/setup"
+					hx-target="#totp-panel"
+					hx-swap="outerHTML"
+					hx-disable="findAll button[type=submit]"
+					hx-sync="this:drop"
+				>
+					@primitive.HiddenCSRF(vm.CSRF)
+					<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "totp.setup_submit") }</button>
+				</form>
+			</div>
+		}
+	</section>
+}
+
+templ TOTPSetupFragment(setup TOTPSetupView, csrf string, initialErrors []primitive.FieldErrorView) {
+	<div id="totp-setup" class="cx-panel cx-stack">
+		<h2>{ i18n.T(ctx, "totp.setup_heading") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "totp.setup_intro") }</p>
+		if modules := TOTPQRModules(setup.OTPAuthURI); len(modules) > 0 {
+			<svg class="cx-totp-qr" role="img" aria-label={ i18n.T(ctx, "totp.qr_alt") } viewBox={ TOTPQRViewBox(modules) }>
+				<rect x="0" y="0" width={ strconv.Itoa(len(modules)) } height={ strconv.Itoa(len(modules)) } fill="var(--cx-color-surface)"/>
+				for y, row := range modules {
+					for x, on := range row {
+						if on {
+							<rect x={ strconv.Itoa(x) } y={ strconv.Itoa(y) } width="1" height="1" fill="currentColor"/>
+						}
+					}
+				}
+			</svg>
+		}
+		<dl class="cx-kv">
+			<dt>{ i18n.T(ctx, "totp.secret_label") }</dt>
+			<dd><code>{ setup.Secret }</code></dd>
+			<dt>{ i18n.T(ctx, "totp.otpauth_label") }</dt>
+			<dd><code>{ setup.OTPAuthURI }</code></dd>
+		</dl>
+		<h3>{ i18n.T(ctx, "totp.enable_heading") }</h3>
+		@TOTPEnableFormFragment(TOTPView{CSRF: csrf, FeatureEnabled: true, InitialErrors: initialErrors})
+	</div>
+}
+
+templ TOTPEnableFormFragment(vm TOTPView) {
+	<form
+		id={ TOTPEnableFormID }
+		method="post"
+		action="/totp/enable"
+		class="cx-form"
+		hx-post="/totp/enable"
+		hx-target={ "#" + TOTPEnableFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + TOTPEnableFormID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + TOTPEnableFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.CSRF)
+		@totpFormErrors(TOTPEnableFormID, vm)
+		@primitive.InputField(primitive.InputProps{
+			ID: TOTPEnableFormID + "-totp_code", Name: "totp_code",
+			Label: i18n.T(ctx, "form.totp_code"), Help: i18n.T(ctx, "form.totp_code_help"),
+			Error: AuthTOTPFieldError(TOTPEnableFormID, vm, "totp_code"), Invalid: vm.Alert != nil || AuthTOTPFieldError(TOTPEnableFormID, vm, "totp_code") != "",
+			Type: "text", Required: true, Autocomplete: "one-time-code", MaxLength: 6, MinLength: 6,
+		})
+		<div class="cx-form-actions">
+			<button type="submit" class="cx-btn cx-btn-primary">{ i18n.T(ctx, "totp.enable_submit") }</button>
+		</div>
+		<div id={ TOTPEnableFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ TOTPDisableFormFragment(vm TOTPView) {
+	<form
+		id={ TOTPDisableFormID }
+		method="post"
+		action="/totp/disable"
+		class="cx-form"
+		hx-post="/totp/disable"
+		hx-target={ "#" + TOTPDisableFormID }
+		hx-swap="outerHTML"
+		hx-status:422={ "swap:outerHTML target:#" + TOTPDisableFormID + "-errors" }
+		hx-disable="findAll button[type=submit], findAll input[type=submit]"
+		hx-sync="this:drop"
+		hx-indicator={ "#" + TOTPDisableFormID + "-indicator" }
+	>
+		@primitive.HiddenCSRF(vm.CSRF)
+		@totpFormErrors(TOTPDisableFormID, vm)
+		<h2>{ i18n.T(ctx, "totp.disable_heading") }</h2>
+		<p class="cx-muted">{ i18n.T(ctx, "totp.disable_intro") }</p>
+		@primitive.InputField(primitive.InputProps{
+			ID: TOTPDisableFormID + "-current_password", Name: "current_password",
+			Label: i18n.T(ctx, "form.current_password"), Type: "password",
+			Error: AuthTOTPFieldError(TOTPDisableFormID, vm, "current_password"), Invalid: vm.Alert != nil || AuthTOTPFieldError(TOTPDisableFormID, vm, "current_password") != "",
+			Required: true, Autocomplete: "current-password",
+		})
+		@primitive.InputField(primitive.InputProps{
+			ID: TOTPDisableFormID + "-totp_code", Name: "totp_code",
+			Label: i18n.T(ctx, "form.totp_code"), Type: "text",
+			Error: AuthFieldError(vm.InitialErrors, "totp_code"), Invalid: vm.Alert != nil || AuthFieldError(vm.InitialErrors, "totp_code") != "",
+			Required: true, Autocomplete: "one-time-code", MaxLength: 6, MinLength: 6,
+		})
+		<div class="cx-form-actions">
+			<button type="submit" class="cx-btn cx-btn-danger">{ i18n.T(ctx, "totp.disable_submit") }</button>
+		</div>
+		<div id={ TOTPDisableFormID + "-indicator" } class="htmx-indicator" role="status" aria-live="polite">
+			@primitive.Spinner()
+			<span class="cx-sr-only">{ i18n.T(ctx, "common.loading") }</span>
+		</div>
+	</form>
+}
+
+templ totpFormErrors(formID string, vm TOTPView) {
+	if fields := AuthTOTPErrorFields(formID, vm); len(fields) > 0 {
+		@primitive.FormErrors(*AuthFormErrorsProps(formID, i18n.LocaleFromContext(ctx), fields))
+	} else {
+		<div
+			id={ formID + "-errors" }
+			class="cx-form-errors"
+			role="alert"
+			aria-live="assertive"
+			aria-atomic="true"
+		></div>
+	}
+}

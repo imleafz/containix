@@ -351,6 +351,19 @@ a { color: var(--cx-color-primary); }
 .cx-upload-dragover { border-color: var(--cx-color-primary); background: var(--cx-color-muted); }
 .cx-upload-hint { margin: 0 0 0.5rem; color: var(--cx-color-muted-foreground); font-size: 0.9rem; }
 
+/* 认证、个人中心与 TOTP 页面：仅语义类与 CSS 变量，不使用内联样式。 */
+.cx-auth-heading { margin-bottom: 0.25rem; }
+.cx-auth-links { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 0.75rem; font-size: 0.9rem; }
+.cx-auth-sso { margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--cx-color-border); }
+.cx-auth-sso h2 { font-size: 0.95rem; }
+.cx-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 0.75rem; }
+.cx-link-list { list-style: none; margin: 0 0 0.75rem; padding: 0; }
+.cx-link-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; padding: 0.4rem 0; }
+.cx-avatar-card { display: flex; flex-direction: column; gap: 0.75rem; }
+.cx-avatar { border: 1px solid var(--cx-color-border); border-radius: var(--cx-radius-control); object-fit: cover; }
+.cx-totp-qr { display: block; max-width: 100%; height: auto; border: 1px solid var(--cx-color-border); border-radius: var(--cx-radius-control); }
+.cx-kv dd code { overflow-wrap: anywhere; }
+
 @media (max-width: 48rem) {
   .cx-layout { grid-template-columns: minmax(0, 1fr); }
   .cx-sidebar { border-right: 0; border-bottom: 1px solid var(--cx-color-border); }

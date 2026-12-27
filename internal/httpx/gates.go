@@ -189,6 +189,7 @@ const (
 	sessionCookieName      = "__Host-containix_session"
 	preAuthCookieName      = "__Host-containix_preauth"
 	verifyMFARouteID       = "api.auth.verify_mfa"
+	pageVerifyMFARouteID   = "page.auth.login.mfa.post"
 	internalTokenHeader    = "X-Containix-Internal-Token"
 	legacyAPIKeyHeader     = "X-API-Key"
 	elevationReasonHeader  = "X-Containix-Elevation-Reason"
@@ -203,6 +204,17 @@ type principalKey struct{}
 type servicesKey struct{}
 type originPolicyKey struct{}
 type elevationKey struct{}
+type sessionClearedKey struct{}
+
+// SessionClearedFromContext 报告网关是否已因会话失效/无效清除了浏览器会话与 CSRF Cookie。
+// 页面渲染器据此轮换并重发预认证 CSRF Cookie，避免页面隐藏字段与浏览器 Cookie 不一致。
+func SessionClearedFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	cleared, _ := ctx.Value(sessionClearedKey{}).(bool)
+	return cleared
+}
 
 // RouteMetaFromContext 返回已匹配路由的元数据（未经注册表匹配时返回 false）。
 func RouteMetaFromContext(ctx context.Context) (RouteMeta, bool) {
@@ -305,7 +317,7 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	// verify-mfa 的预认证 Cookie 在成功/失败/过期后都必须清除；网关在进入 handler
 	// 之前产生的 4xx（CSRF/Origin 403、限流 429 等）也要下发删除 Cookie。handler
 	// 已自行写出删除 Cookie 时包装器不重复追加。
-	if meta.ID == verifyMFARouteID {
+	if isVerifyMFARoute(meta.ID) {
 		w = &preAuthFailureCookieWriter{ResponseWriter: w}
 	}
 	ctx := contextWithServices(r.Context(), g.services)
@@ -340,7 +352,9 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 	principal, appErr := g.authenticate(r, meta)
 	if appErr != nil {
 		mixed := errors.Is(appErr, errMixedCredentials)
-		g.clearInvalidSessionCookie(w, r, meta)
+		if g.clearInvalidSessionCookie(w, r, meta) {
+			r = r.WithContext(context.WithValue(r.Context(), sessionClearedKey{}, true))
+		}
 		// 安全基线 §4：仅对格式合法且实际到达凭据校验的凭据写逐次失败事件；
 		// 缺失/非法格式不写审计（仅按 §8.3 走结构化日志/指标与统一 401）。
 		if meta.HasAuditToken(AuditTokenAuth) || meta.HasAuditToken(AuditTokenDenial) {
@@ -361,28 +375,39 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 		}
 	} else if meta.Auth == MetaAuthPublic {
 		// 公开路由（含登录/登出）携带的会话 Cookie 无效时按匿名处理并清除残留 Cookie。
-		g.clearInvalidSessionCookie(w, r, meta)
+		if g.clearInvalidSessionCookie(w, r, meta) {
+			r = r.WithContext(context.WithValue(r.Context(), sessionClearedKey{}, true))
+		}
 	}
 
 	// 4. CSRF/Origin：仅 csrf=required 的非安全方法；API Key 生效认证跳过 CSRF。
 	if meta.CSRF == MetaCSRFRequired && IsUnsafeMethod(meta.Method) {
 		skip := false
-		if (meta.ID == "api.auth.logout" || meta.ID == "api.auth.logout_all") && !principal.Authenticated() {
-			skip = true // ADR 0016 无有效会话登出幂等 204 例外
+		if isLogoutRoute(meta.ID) && !principal.Authenticated() {
+			skip = true // ADR 0016 无有效会话登出幂等例外（API 204；页面清 Cookie 并跳登录）
 		}
 		if principal.Method == AuthMethodAPIKey || principal.Method == AuthMethodMachineToken || principal.Method == AuthMethodInternalToken {
 			skip = true // Bearer API Key/机器凭据不使用 Cookie，不做 CSRF
 		}
 		if !skip {
 			if csrfErr, reason := g.checkCSRFOrigin(r, principal); csrfErr != nil {
-				if meta.HasAuditToken(AuditTokenDenial) {
-					if auditErr := g.audit(r, meta, principal, "csrf_failed", reason, Elevation{}, "", ""); auditErr != nil {
-						g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
-						return
+				// 专属上限路由的表单解析因 MaxBytesError 失败：这不是 CSRF 攻击，
+				// 交由 handler 按端点响应面返回本地化 413（不改变任何服务端状态）。
+				if BodyLimitOverridden(r.Context()) && RequestBodyTooLarge(r.Context()) {
+					if st := StateFromContext(r.Context()); st != nil {
+						st.SetOutcome("rejected")
+						st.SetErrorCode(string(core.CodePayloadTooLarge))
 					}
+				} else {
+					if meta.HasAuditToken(AuditTokenDenial) {
+						if auditErr := g.audit(r, meta, principal, "csrf_failed", reason, Elevation{}, "", ""); auditErr != nil {
+							g.writeGateError(w, r, core.New(core.CodeServiceUnavailable), "error")
+							return
+						}
+					}
+					g.writeGateError(w, r, csrfErr, "denied")
+					return
 				}
-				g.writeGateError(w, r, csrfErr, "denied")
-				return
 			}
 		}
 	}
@@ -630,18 +655,32 @@ func hasSessionCookie(r *http.Request) bool {
 //   - auth=session_or_api_key：仅当本次选择 Cookie 路径（无 Authorization/混合凭据）时；
 //   - auth=api_key/machine_token/internal_token/ops_token/none：会话 Cookie 未参与认证，
 //     不得因这些路由的认证失败误清有效会话/CSRF Cookie（例如带会话 Cookie 访问 /metrics）。
-func (g *gateEnv) clearInvalidSessionCookie(w http.ResponseWriter, r *http.Request, meta RouteMeta) {
+func (g *gateEnv) clearInvalidSessionCookie(w http.ResponseWriter, r *http.Request, meta RouteMeta) bool {
 	if g == nil || g.services.Authenticator == nil || r == nil {
-		return
+		return false
 	}
 	if !sessionCookieChecked(r, meta) {
-		return
+		return false
 	}
 	cleaner, ok := g.services.Authenticator.(SessionCookieCleaner)
 	if !ok || cleaner == nil {
-		return
+		return false
 	}
 	cleaner.ClearSessionCookie(w, r)
+	return true
+}
+
+func isVerifyMFARoute(id string) bool {
+	return id == verifyMFARouteID || id == pageVerifyMFARouteID
+}
+
+func isLogoutRoute(id string) bool {
+	switch id {
+	case "api.auth.logout", "api.auth.logout_all", "page.auth.logout", "page.auth.logout_all":
+		return true
+	default:
+		return false
+	}
 }
 
 func sessionCookieChecked(r *http.Request, meta RouteMeta) bool {
