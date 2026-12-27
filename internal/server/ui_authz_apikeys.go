@@ -57,7 +57,7 @@ func uiTeamAPIKeysCreateHandler(d uiDeps, svc *authzadmin.Service, log *slog.Log
 		}
 		if !htmxresp.IsPartial(r) {
 			// 非 htmx 303 PRG：一次性明文经短时 HttpOnly Secure Cookie 在重定向 GET 中展示一次并清除。
-			web.SetOneTimeAPIKeyCookie(w, page.TeamsAction(id), created.Token)
+			web.SetOneTimeAPIKeyCookie(w, r, p.principal.ActorID, created.Token)
 			p.writeSuccess(w, r, "apikeys.created_toast", nil, web.TeamAPIKeyRedirectPath(id))
 			return
 		}

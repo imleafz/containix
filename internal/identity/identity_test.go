@@ -1002,18 +1002,19 @@ func TestAuthenticatorAndCookieHelpers(t *testing.T) {
 	clearRec := httptest.NewRecorder()
 	identity.ClearAuthCookies(clearRec)
 	clearCookies := clearRec.Result().Cookies()
-	if len(clearCookies) != 3 {
+	if len(clearCookies) != 4 {
 		t.Fatalf("clear cookies=%d", len(clearCookies))
 	}
 	for _, c := range clearCookies {
-		if c.MaxAge >= 0 || c.Value != "" || !c.Secure || c.Path != "/" || c.Domain != "" {
+		if c.MaxAge >= 0 || c.Value != "" || !c.Secure || c.Path != "/" || c.Domain != "" ||
+			c.Expires.Year() != 1970 {
 			t.Fatalf("clear cookie attrs = %+v", c)
 		}
 	}
 
 	clientRec := httptest.NewRecorder()
 	env.svc.ClearSessionCookie(clientRec, req)
-	if got := clientRec.Result().Cookies(); len(got) != 2 {
+	if got := clientRec.Result().Cookies(); len(got) != 3 {
 		t.Fatalf("ClearSessionCookie cookies=%d", len(got))
 	}
 }

@@ -84,7 +84,7 @@ func profileGetHandler(d Deps) http.HandlerFunc {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 			return
 		}
-		if token := ConsumeOneTimeAPIKeyCookie(w, r, "/profile"); token != "" {
+		if token := ConsumeOneTimeAPIKeyCookie(w, r, user.ID); token != "" {
 			vm.APIKeys.Created = page.OneTimeAPIKeyCreatedView(token, locale)
 		}
 		shell, _ := d.shell(w, r, locale, i18n.T(ctx, "profile.title"))

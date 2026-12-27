@@ -66,6 +66,7 @@ func (s *Service) TOTPStatus(ctx context.Context, userID string) (TOTPStatus, *c
 // 返回当前响应应使用的 CSRF token（MFA 分支为轮换后的预认证 token，
 // 普通登录为会话派生 token）；随机源失败时返回 500 且不写认证 Cookie。
 func (s *Service) ApplyLoginResult(w http.ResponseWriter, r *http.Request, result LoginResult) (string, *core.Error) {
+	ClearOneTimeAPIKeyCookieIfPresent(w, r)
 	if result.MFARequired {
 		csrfToken, err := s.PreAuthCSRFToken()
 		if err != nil {
@@ -85,6 +86,7 @@ func (s *Service) ApplyLoginResult(w http.ResponseWriter, r *http.Request, resul
 
 // ApplyMFASuccess 将 VerifyMFA 成功后的新会话 Cookie 与 CSRF 轮换写入响应。
 func (s *Service) ApplyMFASuccess(w http.ResponseWriter, r *http.Request, result VerifyMFAResult) string {
+	ClearOneTimeAPIKeyCookieIfPresent(w, r)
 	ClearCookie(w, PreAuthCookieName, true)
 	return SetSessionCookies(w, result.Session.Token)
 }
@@ -125,6 +127,7 @@ func (s *Service) ResolvePreAuthChallengeToken(r *http.Request, fieldToken strin
 
 // ApplySessionRotation 将 TOTP 启用/禁用后的新会话与 CSRF Cookie 写入响应。
 func (s *Service) ApplySessionRotation(w http.ResponseWriter, r *http.Request, session Session) string {
+	ClearOneTimeAPIKeyCookieIfPresent(w, r)
 	ClearPreAuthCookieIfPresent(w, r)
 	return SetSessionCookies(w, session.Token)
 }

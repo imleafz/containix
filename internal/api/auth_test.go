@@ -439,7 +439,7 @@ func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
 	if rec.Header().Get("Clear-Site-Data") != identity.ClearSiteDataValue || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("logout headers = %v", rec.Header())
 	}
-	if len(rec.Result().Cookies()) != 3 {
+	if len(rec.Result().Cookies()) != 4 {
 		t.Fatalf("logout cleared cookies=%d", len(rec.Result().Cookies()))
 	}
 	rec = s.do(http.MethodGet, "/api/v1/auth/me", authRequestOptions{
@@ -455,7 +455,7 @@ func TestAuthRegisterLoginMeLogoutFlow(t *testing.T) {
 			t.Fatalf("idempotent logout = %d headers=%v", rec.Code, rec.Header())
 		}
 		clearedIdempotent := cookiesFrom(rec)
-		for _, name := range []string{identity.SessionCookieName, identity.CSRFCookieName, identity.PreAuthCookieName} {
+		for _, name := range []string{identity.SessionCookieName, identity.CSRFCookieName, identity.PreAuthCookieName, identity.OneTimeAPIKeyCookieName} {
 			c := clearedIdempotent[name]
 			if c == nil || c.MaxAge >= 0 || c.Value != "" {
 				t.Fatalf("idempotent logout did not clear %s: %v", name, clearedIdempotent)

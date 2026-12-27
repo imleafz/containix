@@ -18,6 +18,7 @@ import (
 	"github.com/imleafz/containix/internal/config"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/crypto"
+	"github.com/imleafz/containix/internal/httpx"
 	"github.com/imleafz/containix/internal/identity"
 	"github.com/imleafz/containix/internal/server"
 	"github.com/imleafz/containix/internal/settings"
@@ -90,8 +91,12 @@ func newAPIKeyUIFixture(t *testing.T) *authzUIFixture {
 	seed.env(envID)
 	roleTeamOwner := authzUUID(204)
 	seed.builtinRole(roleTeamOwner, teamID, authz.TemplateTeamOwner)
+	plainRole := authzUUID(205)
+	seed.customRole(plainRole, teamID, "custom", []string{"team:read"})
 	seed.assign(adminReg.User.ID, roleTeamOwner)
+	seed.assign(plainReg.User.ID, plainRole)
 	seed.member(teamID, adminReg.User.ID, "owner")
+	seed.member(teamID, plainReg.User.ID, "member")
 
 	cfg := serverTestConfig(config.RoleAll)
 	cfg.PublicOrigin = "https://app.example.com"
@@ -408,28 +413,38 @@ func TestAPIKeyUITeamVisibilityPermissionsRevokeAndDenials(t *testing.T) {
 	}
 }
 
-// authzUIDoWithOneTimeCookie 在会话 Cookie 之外附带一次性明文 Cookie（模拟浏览器跟随 303 后的 GET）。
-func authzUIDoWithOneTimeCookie(h http.Handler, target string, s authzUISession, token string) *httptest.ResponseRecorder {
+// authzUIDoWithOneTimeCookie 在指定会话 Cookie 之外附带一次性签名 Cookie（模拟同浏览器跨用户/跨会话）。
+func authzUIDoWithOneTimeCookie(h http.Handler, target string, s authzUISession, onceValue string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodGet, "https://app.example.com"+target, nil)
-	req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: s.token})
-	req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: s.csrf})
-	req.AddCookie(&http.Cookie{Name: web.OneTimeAPIKeyCookieName, Value: token})
+	if s.token != "" {
+		req.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: s.token})
+	}
+	if s.csrf != "" {
+		req.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: s.csrf})
+	}
+	req.AddCookie(&http.Cookie{Name: identity.OneTimeAPIKeyCookieName, Value: onceValue})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
 }
 
-func assertOneTimeCookie(t *testing.T, rec *httptest.ResponseRecorder, path string) string {
+func assertOneTimeCookie(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
 	for _, line := range rec.Header().Values("Set-Cookie") {
-		if strings.HasPrefix(line, web.OneTimeAPIKeyCookieName+"=") {
+		if strings.HasPrefix(line, identity.OneTimeAPIKeyCookieName+"=") {
 			if !strings.Contains(line, "HttpOnly") || !strings.Contains(line, "Secure") ||
-				!strings.Contains(line, "Max-Age=60") || !strings.Contains(line, "Path="+path) {
+				!strings.Contains(line, "SameSite=Lax") || !strings.Contains(line, "Max-Age=60") ||
+				!strings.Contains(line, "Path=/") || strings.Contains(line, "Domain=") {
 				t.Fatalf("one-time cookie attributes wrong: %s", line)
 			}
-			start := len(web.OneTimeAPIKeyCookieName) + 1
+			start := len(identity.OneTimeAPIKeyCookieName) + 1
 			end := strings.Index(line, ";")
-			return line[start:end]
+			value := line[start:end]
+			parts := strings.Split(value, ".")
+			if len(parts) != 2 || !httpx.IsValidAPIKeyToken(parts[0]) || len(parts[1]) != 64 {
+				t.Fatalf("one-time cookie must be token.HMAC-SHA256: %q", value)
+			}
+			return value
 		}
 	}
 	t.Fatalf("missing one-time cookie in %v", rec.Header().Values("Set-Cookie"))
@@ -440,13 +455,14 @@ func assertClearedOneTimeCookie(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
 	found := false
 	for _, line := range rec.Header().Values("Set-Cookie") {
-		if strings.HasPrefix(line, web.OneTimeAPIKeyCookieName+"=") &&
-			(strings.Contains(line, "Max-Age=0") || strings.Contains(line, "Max-Age=-1")) {
+		if strings.HasPrefix(line, identity.OneTimeAPIKeyCookieName+"=") &&
+			strings.Contains(line, "Max-Age=0") &&
+			strings.Contains(line, "Expires=Thu, 01 Jan 1970 00:00:01 GMT") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("one-time cookie not cleared in %v", rec.Header().Values("Set-Cookie"))
+		t.Fatalf("one-time cookie not cleared with Max-Age=0 + 1970 Expires in %v", rec.Header().Values("Set-Cookie"))
 	}
 }
 
@@ -500,16 +516,18 @@ func TestAPIKeyUIPersonalPRGMixedTableAndPermissions422(t *testing.T) {
 		t.Fatalf("personal PRG = %d loc=%q body tokens=%d", post.Code, post.Header().Get("Location"),
 			len(apiKeyPlaintextPattern.FindAllString(post.Body.String(), -1)))
 	}
-	onceToken := assertOneTimeCookie(t, post, "/profile")
+	onceValue := assertOneTimeCookie(t, post)
+	onceToken := strings.SplitN(onceValue, ".", 2)[0]
 	if keyCount(t, f) != 1 || f.auditCount(identity.AuditActionAPIKeyCreated) != 1 {
 		t.Fatal("PRG created duplicate keys or audit rows")
 	}
 	apiKeyAuditDetailsCheck(t, f, identity.AuditActionAPIKeyCreated)
 
-	follow := authzUIDoWithOneTimeCookie(f.h, "/profile", f.admin, onceToken)
+	follow := authzUIDoWithOneTimeCookie(f.h, "/profile", f.admin, onceValue)
 	if follow.Code != http.StatusOK || follow.Header().Get("Cache-Control") != "no-store" ||
 		len(apiKeyPlaintextPattern.FindAllString(follow.Body.String(), -1)) != 1 ||
-		!strings.Contains(follow.Body.String(), onceToken) {
+		!strings.Contains(follow.Body.String(), onceToken) ||
+		strings.Contains(follow.Body.String(), onceValue) {
 		t.Fatal("PRG follow-up GET must display the token exactly once")
 	}
 	assertClearedOneTimeCookie(t, follow)
@@ -588,13 +606,14 @@ func TestAPIKeyUITeamPRGPermissions422AndAdminNonMemberHidden(t *testing.T) {
 		len(apiKeyPlaintextPattern.FindAllString(post.Body.String(), -1)) != 0 {
 		t.Fatalf("team PRG = %d loc=%q", post.Code, post.Header().Get("Location"))
 	}
-	onceToken := assertOneTimeCookie(t, post, detailPath)
+	onceValue := assertOneTimeCookie(t, post)
+	onceToken := strings.SplitN(onceValue, ".", 2)[0]
 	if keyCount(t, f) != 1 || f.auditCount(identity.AuditActionAPIKeyCreated) != 1 {
 		t.Fatal("team PRG duplicate creation")
 	}
-	follow := authzUIDoWithOneTimeCookie(f.h, detailPath, f.admin, onceToken)
+	follow := authzUIDoWithOneTimeCookie(f.h, detailPath, f.admin, onceValue)
 	if follow.Code != http.StatusOK || len(apiKeyPlaintextPattern.FindAllString(follow.Body.String(), -1)) != 1 ||
-		!strings.Contains(follow.Body.String(), onceToken) {
+		!strings.Contains(follow.Body.String(), onceToken) || strings.Contains(follow.Body.String(), onceValue) {
 		t.Fatal("team PRG follow-up GET must display token exactly once")
 	}
 	assertClearedOneTimeCookie(t, follow)
@@ -617,6 +636,73 @@ func TestAPIKeyUITeamPRGPermissions422AndAdminNonMemberHidden(t *testing.T) {
 	if denied.Code != http.StatusForbidden {
 		t.Fatalf("platform admin non-member direct create = %d, want 403", denied.Code)
 	}
+}
+
+func TestAPIKeyUIPRGOneTimeCookieSessionBindingAndClearing(t *testing.T) {
+	f := newAPIKeyUIFixture(t)
+	// 用户 A 非 htmx 创建个人密钥（303 PRG 设置会话绑定的一次性 Cookie，保留不跟随 GET）。
+	post := authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "Bound Key", "permissions", "container:list"), false, nil)
+	if post.Code != http.StatusSeeOther {
+		t.Fatalf("PRG = %d", post.Code)
+	}
+	onceValue := assertOneTimeCookie(t, post)
+	token := strings.SplitN(onceValue, ".", 2)[0]
+
+	// 同浏览器用户 B 带 A 的 Cookie 访问 /profile 与团队详情：不得展示 token，Cookie 一律清除。
+	for _, path := range []string{"/profile", page.TeamsAction(f.teamID)} {
+		rec := authzUIDoWithOneTimeCookie(f.h, path, f.plain, onceValue)
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), token) ||
+			strings.Contains(rec.Body.String(), "data-token-value") {
+			t.Fatalf("cross-user once cookie leaked token on %s", path)
+		}
+		assertClearedOneTimeCookie(t, rec)
+	}
+
+	// 同用户另一会话：绑定不匹配，不得展示且清除。
+	secondAdmin := authzLoginUI(t, f.identity, "admin@example.com")
+	rec := authzUIDoWithOneTimeCookie(f.h, "/profile", secondAdmin, onceValue)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), token) {
+		t.Fatal("cross-session once cookie leaked token")
+	}
+	assertClearedOneTimeCookie(t, rec)
+
+	// 篡改签名与非法格式 Cookie：一律不展示且清除。
+	for _, bad := range []string{
+		onceValue[:len(onceValue)-1] + "0",
+		token, // 无 HMAC 签名
+		"garbage",
+	} {
+		rec := authzUIDoWithOneTimeCookie(f.h, "/profile", f.admin, bad)
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), token) {
+			t.Fatalf("invalid once cookie %q leaked token", bad)
+		}
+		assertClearedOneTimeCookie(t, rec)
+	}
+
+	// 原用户原会话持有合法绑定 Cookie：仅 GET 一次展示明文，随后清除；再次 GET 无明文。
+	rec = authzUIDoWithOneTimeCookie(f.h, "/profile", f.admin, onceValue)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), token) ||
+		strings.Contains(rec.Body.String(), onceValue) {
+		t.Fatal("bound once cookie failed to display token once")
+	}
+	assertClearedOneTimeCookie(t, rec)
+	if again := authzUIDo(f.h, http.MethodGet, "/profile", f.admin, nil, false, nil); strings.Contains(again.Body.String(), token) {
+		t.Fatal("token persisted on second GET")
+	}
+
+	// 登出路径同步清除一次性 Cookie。
+	post = authzUIDo(f.h, http.MethodPost, "/profile/api-keys", f.admin,
+		authzUIForm("name", "Logout Key", "permissions", "container:list"), false, nil)
+	logoutOnce := assertOneTimeCookie(t, post)
+	logoutReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/logout", strings.NewReader(url.Values{"_csrf": {f.admin.csrf}}.Encode()))
+	logoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	logoutReq.AddCookie(&http.Cookie{Name: identity.SessionCookieName, Value: f.admin.token})
+	logoutReq.AddCookie(&http.Cookie{Name: identity.CSRFCookieName, Value: f.admin.csrf})
+	logoutReq.AddCookie(&http.Cookie{Name: identity.OneTimeAPIKeyCookieName, Value: logoutOnce})
+	logoutRec := httptest.NewRecorder()
+	f.h.ServeHTTP(logoutRec, logoutReq)
+	assertClearedOneTimeCookie(t, logoutRec)
 }
 
 func TestAPIKeyUIUnauthenticatedAndNonHTMXFallback(t *testing.T) {

@@ -235,10 +235,9 @@ func uiTeamsDetailHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
 		}
-		if vm.CanManageAPIKeys {
-			if token := web.ConsumeOneTimeAPIKeyCookie(w, r, page.TeamsAction(id)); token != "" {
-				vm.APIKeys.Created = page.OneTimeAPIKeyCreatedView(token, p.locale)
-			}
+		// 无论是否具备团队密钥管理权限，团队页 GET 一律读取并清除一次性令牌 Cookie。
+		if token := web.ConsumeOneTimeAPIKeyCookie(w, r, p.principal.ActorID); token != "" && vm.CanManageAPIKeys {
+			vm.APIKeys.Created = page.OneTimeAPIKeyCreatedView(token, p.locale)
 		}
 		renderAuthzDual(p.ctx, w, r, log, "page.render_failed", page.TeamDetailDocument(vm), page.TeamMembersFragment(vm))
 	}

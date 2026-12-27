@@ -2,7 +2,11 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/imleafz/containix/internal/core"
@@ -16,22 +20,32 @@ import (
 
 const (
 	apiKeyPersonalRevokeBase = "/profile/api-keys"
-	// OneTimeAPIKeyCookieName 承载非 htmx 303 PRG 后一次性展示的明文令牌。
-	// 采用 __Secure- 前缀、HttpOnly/Secure/SameSite=Lax、短时（60 秒）并限定 Path，
-	// 读取后立即清除，不需要跨副本共享服务端状态；绝不进入 URL/日志/审计或长期存储。
-	OneTimeAPIKeyCookieName = "__Secure-containix_apikey_once"
-	oneTimeAPIKeyCookieTTL  = 60 * time.Second
+	// oneTimeAPIKeyCookieTTL 是一次性明文展示的浏览器 60s UX 窗口（非服务端防重放保证）。
+	oneTimeAPIKeyCookieTTL = 60 * time.Second
 )
 
-// SetOneTimeAPIKeyCookie 为非 htmx 创建成功（303 PRG）写入短时一次性令牌 Cookie。
-func SetOneTimeAPIKeyCookie(w http.ResponseWriter, path, token string) {
-	if path == "" || !httpx.IsValidAPIKeyToken(token) {
+// apiKeyOnceMAC 以当前会话令牌为密钥对 "apikey-once:"+userID+":"+token 计算 HMAC-SHA256，
+// 将一次性 Cookie 值与当前用户与会话强绑定，防止同浏览器另一用户/另一会话读取明文。
+func apiKeyOnceMAC(sessionToken, userID, token string) []byte {
+	mac := hmac.New(sha256.New, []byte(sessionToken))
+	_, _ = mac.Write([]byte("apikey-once:" + userID + ":" + token))
+	return mac.Sum(nil)
+}
+
+// SetOneTimeAPIKeyCookie 为非 htmx 创建成功（303 PRG）写入短时、会话绑定的一次性令牌 Cookie。
+// __Host- 前缀要求 Path=/、无 Domain、Secure、HttpOnly、SameSite=Lax；令牌绝不进入 URL/日志/审计。
+func SetOneTimeAPIKeyCookie(w http.ResponseWriter, r *http.Request, userID, token string) {
+	if r == nil || userID == "" || !httpx.IsValidAPIKeyToken(token) {
+		return
+	}
+	session, err := r.Cookie(identity.SessionCookieName)
+	if err != nil || session.Value == "" {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     OneTimeAPIKeyCookieName,
-		Value:    token,
-		Path:     path,
+		Name:     identity.OneTimeAPIKeyCookieName,
+		Value:    token + "." + hex.EncodeToString(apiKeyOnceMAC(session.Value, userID, token)),
+		Path:     "/",
 		MaxAge:   int(oneTimeAPIKeyCookieTTL.Seconds()),
 		HttpOnly: true,
 		Secure:   true,
@@ -39,22 +53,37 @@ func SetOneTimeAPIKeyCookie(w http.ResponseWriter, path, token string) {
 	})
 }
 
-// ConsumeOneTimeAPIKeyCookie 读取并立即清除一次性令牌 Cookie；仅合法格式令牌才返回。
-func ConsumeOneTimeAPIKeyCookie(w http.ResponseWriter, r *http.Request, path string) string {
-	c, err := r.Cookie(OneTimeAPIKeyCookieName)
-	if err != nil || !httpx.IsValidAPIKeyToken(c.Value) {
+// ConsumeOneTimeAPIKeyCookie 无论 Cookie 是否存在/合法/绑定是否匹配一律清除（Max-Age=0 + 1970 Expires）；
+// 仅在一次性 Cookie 的用户与会话 HMAC 与当前会话一致时才返回明文令牌，防止跨用户/跨会话泄露。
+func ConsumeOneTimeAPIKeyCookie(w http.ResponseWriter, r *http.Request, userID string) string {
+	identity.ClearCookie(w, identity.OneTimeAPIKeyCookieName, true)
+	if r == nil || userID == "" {
 		return ""
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     OneTimeAPIKeyCookieName,
-		Value:    "",
-		Path:     path,
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	return c.Value
+	p, ok := sessionActor(r)
+	if !ok || p.ActorID == "" || p.ActorID != userID {
+		return ""
+	}
+	session, err := r.Cookie(identity.SessionCookieName)
+	if err != nil || session.Value == "" {
+		return ""
+	}
+	c, err := r.Cookie(identity.OneTimeAPIKeyCookieName)
+	if err != nil {
+		return ""
+	}
+	token, sig, ok := strings.Cut(c.Value, ".")
+	if !ok || !httpx.IsValidAPIKeyToken(token) {
+		return ""
+	}
+	got, err := hex.DecodeString(sig)
+	if err != nil || len(got) != sha256.Size {
+		return ""
+	}
+	if !hmac.Equal(got, apiKeyOnceMAC(session.Value, userID, token)) {
+		return ""
+	}
+	return token
 }
 
 // PersonalAPIKeyRedirectPath 返回个人密钥区块的同源锚点路径（303 PRG 目标）。
@@ -359,7 +388,7 @@ func personalAPIKeysCreateHandler(d Deps) http.HandlerFunc {
 		}
 		// 非 htmx 成功按 API 契约 §6.1/ADR 0020 返回 303 PRG，一次性明文经短时
 		// HttpOnly Secure Cookie 在重定向后的 GET 中展示一次并立即清除，杜绝刷新重复创建。
-		SetOneTimeAPIKeyCookie(w, "/profile", created.Token)
+		SetOneTimeAPIKeyCookie(w, r, sessionActorID(r), created.Token)
 		successRedirect(w, r, PersonalAPIKeyRedirectPath())
 	}
 }

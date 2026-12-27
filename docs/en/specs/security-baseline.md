@@ -44,6 +44,7 @@
 | `__Host-containix_session` | Authenticated session | `HttpOnly; Secure; SameSite=Lax; Path=/`; no `Domain` | Session cookie (no `Max-Age`/`Expires`); server-side absolute 12h / idle 60m |
 | `__Host-containix_csrf` | CSRF token (read by templates and htmx) | `Secure; SameSite=Lax; Path=/`; no `Domain`; not `HttpOnly` | Session cookie; rotated/cleared on auth state change, login and logout |
 | `__Host-containix_preauth` | Login MFA pre-auth challenge | `HttpOnly; Secure; SameSite=Lax; Path=/`; no `Domain` | `Max-Age=300`; cleared on success/failure/expiry |
+| `__Host-containix_apikey_once` | One-time API Key plaintext delivery after non-htmx 303 PRG (#65) | `HttpOnly; Secure; SameSite=Lax; Path=/`; no `Domain`; value HMAC-SHA256 bound to current user and session token | `Max-Age=60`; cleared on read (`Max-Age=0` + 1970 `Expires`) and on login/session rotation/logout/invalid-session cleanup; browser UX-level short-lived delivery only, no server-side replay protection |
 
 Deployments must provide HTTPS via an external TLS reverse proxy; local development may use `http://localhost` (browser exception for Secure cookies on localhost). Never set `SameSite=None` or `Domain`. Session cookies are non-persistent by default.
 
