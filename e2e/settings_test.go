@@ -302,8 +302,25 @@ func TestSettingsPageFullPageConflictFlow(t *testing.T) {
 	b.Navigate(env.Fixture.URL + page.SettingsAction)
 	b.WaitVisible("#settings-form")
 	b.WaitPredicate(`document.documentElement.dataset.uiReady === 'true'`)
-	// 移除 hx-post 使表单以原生非 htmx POST 提交，走整页 422/409 回退路径。
-	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
+	// 以原生非 htmx POST 提交表单，走整页 422/409/303 PRG 回退路径：
+	// - 直接调用 HTMLFormElement.submit() 绕过 submit 事件监听，避免 htmx 4 初始化时序
+	//   导致 removeAttribute('hx-post') 后仍被拦截；
+	// - 原生提交会整页替换文档，必须等待新文档就绪后再断言/点击后续节点，避免旧页面
+	//   已满足条件而提前通过并与导航竞争节点（-32000）。
+	submitNative := func() {
+		t.Helper()
+		b.WaitForPageReload(func() {
+			if !b.EvalBool(`(() => {
+				const form = document.querySelector('#settings-form');
+				if (!(form instanceof HTMLFormElement)) return false;
+				form.removeAttribute('hx-post');
+				HTMLFormElement.prototype.submit.call(form);
+				return true;
+			})()`) {
+				t.Fatal("failed to trigger native settings form submit")
+			}
+		})
+	}
 
 	external := "External Update"
 	if _, appErr := env.Settings.Update(context.Background(), settings.UpdateInput{
@@ -316,24 +333,22 @@ func TestSettingsPageFullPageConflictFlow(t *testing.T) {
 
 	// 1) 全页 422：隐藏 version 仍为提交的 2，非最新 3。
 	b.SetValue("#settings-form-system_name", "   ")
-	b.Click("#settings-save")
+	submitNative()
 	b.WaitPredicate(`document.querySelector('#settings-form-errors')?.textContent.includes('Please correct the following errors') === true`)
 	if got := b.EvalInt(`Number(document.querySelector('#settings-form input[name=version]')?.value || 0)`); got != 2 {
 		t.Fatalf("full 422 advanced hidden version to %d", got)
 	}
 	// 2) 修正字段后仍按原 version=2 判 409。
 	b.SetValue("#settings-form-system_name", "After 422 Fix")
-	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
-	b.Click("#settings-save")
+	submitNative()
 	b.WaitPredicate(`document.querySelector('#settings-conflict')?.dataset.conflictKind === 'version_conflict'`)
 	if got := b.EvalInt(`Number(document.querySelector('#settings-form input[name=version]')?.value || 0)`); got != 2 ||
 		b.EvalString(`document.querySelector('#settings-conflict')?.dataset.currentVersion || ''`) != "3" {
 		t.Fatalf("full 409 version state wrong: hidden=%d current=%q", got,
 			b.EvalString(`document.querySelector('#settings-conflict')?.dataset.currentVersion || ''`))
 	}
-	// 3) 再次原生提交仍 409，不覆盖外部更新。
-	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
-	b.Click("#settings-save")
+	// 3) 再次原生提交仍 409，不覆盖外部更新；旧页已满足冲突条件，必须等待新文档再点击刷新。
+	submitNative()
 	b.WaitPredicate(`document.querySelector('#settings-conflict')?.dataset.conflictKind === 'version_conflict'`)
 	latest, _ := env.Settings.Get(context.Background())
 	if latest.Version != 3 || latest.SystemName != external {
@@ -341,11 +356,12 @@ func TestSettingsPageFullPageConflictFlow(t *testing.T) {
 	}
 	// 4) 显式刷新载入 version=3 权威快照后，原生提交 303 PRG 成功。
 	b.WaitVisible("#settings-conflict-refresh")
+	// 刷新按钮走 htmx GET；等待 htmx 完成初始化/绑定后再点击，避免整页重载后早于 setTimeout 初始化。
+	b.WaitPredicate(`document.querySelector('#settings-conflict-refresh')?.dataset.htmxPowered === 'true'`)
 	b.Click("#settings-conflict-refresh")
 	b.WaitPredicate(`document.querySelector('#settings-form input[name=version]')?.value === '3'`)
-	b.EvalBool(`(() => { document.querySelector('#settings-form').removeAttribute('hx-post'); return true; })()`)
 	b.SetValue("#settings-form-system_name", "After Refresh")
-	b.Click("#settings-save")
+	submitNative()
 	b.WaitPredicate(`document.querySelector('#settings-notice')?.textContent.includes('Settings saved (version 4).') === true`)
 	after, _ := env.Settings.Get(context.Background())
 	if after.Version != 4 || after.SystemName != "After Refresh" {
