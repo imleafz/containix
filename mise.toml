@@ -94,7 +94,7 @@ run = ["go mod download", "go mod verify", "pnpm -C web audit --audit-level high
 
 [tasks.vulncheck]
 description = "Check Go code and dependencies against the vulnerability database"
-run = "go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./..."
+run = "go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./..."
 
 [tasks.docs-check]
 description = "Validate bilingual docs and links"

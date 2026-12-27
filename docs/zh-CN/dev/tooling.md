@@ -18,7 +18,7 @@
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | 见下文锁定版本 |
-| govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.1.4 |
+| govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.11.0 |
 | Helm CLI（服务端镜像内置） | https://helm.sh/docs/helm/helm/ · https://github.com/helm/helm/releases/tag/v4.3.3 | 4.3.3 |
 | Trivy CLI（服务端镜像内置） | https://github.com/aquasecurity/trivy/releases/tag/v0.77.0 · https://github.com/aquasecurity/trivy/tree/v0.77.0/docs/guide | 0.77.0 |
 | PostgreSQL（CI/开发/恢复基线） | https://www.postgresql.org/docs/18/ | 18.x（`postgres:18-alpine`） |
@@ -48,7 +48,7 @@
 | `docker/login-action` | `v4.8.0` | https://github.com/docker/login-action/releases/tag/v4.8.0 |
 | `docker/build-push-action` | `v7.4.0` | https://github.com/docker/build-push-action/releases/tag/v7.4.0 |
 
-mise 在 GitHub Actions 的官方用法（`jdx/mise-action` 与按 `mise.lock` 键控下载缓存）见 https://mise.jdx.dev/continuous-integration.html。govulncheck 版本见 https://github.com/golang/vuln/releases/tag/v1.1.4。
+mise 在 GitHub Actions 的官方用法（`jdx/mise-action` 与按 `mise.lock` 键控下载缓存）见 https://mise.jdx.dev/continuous-integration.html。govulncheck 1.11.0（2026-12-27 核对 pkg.go.dev 最新稳定版与 release tag；内置 `golang.org/x/tools` v0.54.0，兼容 Go 1.27.5）见 https://github.com/golang/vuln/releases/tag/v1.11.0。
 
 本机若存在个人全局 mise 配置并引入额外工具，可在 `mise install --locked` 前设置 `MISE_IGNORED_CONFIG_PATHS="$HOME/.config/mise"`；CI runner 没有该配置。
 

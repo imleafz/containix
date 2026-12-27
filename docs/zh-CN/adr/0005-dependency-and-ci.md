@@ -14,7 +14,7 @@ mise 锁定工具版本与任务；npm、Go 模块、Actions 与基础镜像锁�
 - mise 下载缓存以 `mise.lock` 为键，Go 缓存以 `go.sum` 为键，pnpm store 以 `web/pnpm-lock.yaml` 为键；Actions 固定到已记录来源的最新稳定版本。
 - `web` 上传 `web-assets` 供 `go` 复用，`go` 上传 `containix-binaries`；CI 与 nightly 提供 PostgreSQL service，E2E 在运行前校验预装 Chrome。
 - `ci-ok` 要求 `changes` 成功且路径矩阵命中的 job 全部成功；仅未命中路径允许 `skipped`，`failure`/`cancelled`/必需 job 被跳过都会失败。
-- nightly 运行 `govulncheck`（1.1.4）、依赖审计、race 测试与关键 E2E。
+- nightly 运行 `govulncheck`（1.11.0）、依赖审计、race 测试与关键 E2E。
 
 ## 备选方案
 
@@ -26,4 +26,4 @@ mise 锁定工具版本与任务；npm、Go 模块、Actions 与基础镜像锁�
 
 ## 来源
 
-https://mise.jdx.dev · https://mise.jdx.dev/continuous-integration.html · https://docs.github.com/actions
+https://mise.jdx.dev · https://mise.jdx.dev/continuous-integration.html · https://docs.github.com/actions · https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck · https://github.com/golang/vuln/releases/tag/v1.11.0
