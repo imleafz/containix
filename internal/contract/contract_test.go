@@ -153,6 +153,36 @@ func goldenEnvelopeCases(t *testing.T) []goldenCase {
 			headers:  headers(nil),
 		},
 		{
+			name: "error_409_idempotency_key_reused", status: 409,
+			wantJSON: `{"success":false,"code":"IDEMPOTENCY_KEY_REUSED","message":"Idempotency key reused with a different payload.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
+			headers:  headers(nil),
+		},
+		{
+			name: "error_412_precondition_failed", status: 412,
+			wantJSON: `{"success":false,"code":"PRECONDITION_FAILED","message":"Precondition failed.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
+			headers:  headers(nil),
+		},
+		{
+			name: "error_428_precondition_required", status: 428,
+			wantJSON: `{"success":false,"code":"PRECONDITION_REQUIRED","message":"Precondition required.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
+			headers:  headers(nil),
+		},
+		{
+			name: "error_403_csrf_failed", status: 403,
+			wantJSON: `{"success":false,"code":"CSRF_FAILED","message":"CSRF validation failed.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
+			headers:  headers(nil),
+		},
+		{
+			name: "error_415_unsupported_media_type", status: 415,
+			wantJSON: `{"success":false,"code":"UNSUPPORTED_MEDIA_TYPE","message":"Unsupported media type.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
+			headers:  headers(nil),
+		},
+		{
+			name: "error_502_identity_provider_unreachable", status: 502,
+			wantJSON: `{"success":false,"code":"IDENTITY_PROVIDER_UNREACHABLE","message":"Identity provider unreachable.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
+			headers:  headers(nil),
+		},
+		{
 			name: "error_429_rate_limit", status: 429,
 			wantJSON: `{"success":false,"code":"RATE_LIMIT_EXCEEDED","message":"Rate limit exceeded.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`,
 			headers:  headers(http.Header{"Retry-After": {"30"}}),
@@ -253,6 +283,12 @@ func goldenEnvelopeValues(t *testing.T) []core.Envelope {
 		), fixedRequestID, now),
 		core.NewErrorEnvelope(core.New(core.CodeOperationNotAllowed, core.WithData(core.RestrictionData{Restriction: "allow_host_network"})), fixedRequestID, now),
 		core.NewErrorEnvelope(core.New(core.CodeVersionConflict, core.WithData(core.CurrentVersionData{CurrentVersion: 7})), fixedRequestID, now),
+		core.NewErrorEnvelope(core.New(core.CodeIdempotencyKeyReused), fixedRequestID, now),
+		core.NewErrorEnvelope(core.New(core.CodePreconditionFailed), fixedRequestID, now),
+		core.NewErrorEnvelope(core.New(core.CodePreconditionRequired), fixedRequestID, now),
+		core.NewErrorEnvelope(core.New(core.CodeCSRFailed), fixedRequestID, now),
+		core.NewErrorEnvelope(core.New(core.CodeUnsupportedMediaType), fixedRequestID, now),
+		core.NewErrorEnvelope(core.New(core.CodeIdentityProviderUnreachable), fixedRequestID, now),
 		core.NewErrorEnvelope(core.New(core.CodeRateLimitExceeded, core.WithRetryAfter(30)), fixedRequestID, now),
 		core.NewErrorEnvelope(core.New(core.CodeInvalidCursor), fixedRequestID, now),
 		core.NewErrorEnvelope(core.New(core.CodeAgentUnavailable, core.WithRetryAfter(5)), fixedRequestID, now),
@@ -398,6 +434,173 @@ func TestHandlerBoundaryCheck(t *testing.T) {
 	problems = contract.CheckHandlerBoundaries(dir)
 	if len(problems) == 0 || !strings.Contains(problems[0], "database/sql") {
 		t.Fatalf("expected forbidden import detection, got %v", problems)
+	}
+}
+
+func TestUnknownResponseFieldsAllowed(t *testing.T) {
+	doc := testDocument(t)
+	body := []byte(`{"success":true,"code":"OK","message":"OK","data":{"version":"0.1.0","future_data_field":123},"future_envelope_field":"ignored","request_id":"` +
+		fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	in := contract.ResponseInput{
+		Method: "GET", Path: "/api/v1/version", Status: 200,
+		ContentType: core.ContentTypeJSON, Body: body,
+		Headers: http.Header{"X-Request-Id": {fixedRequestID}},
+	}
+	if err := doc.ValidateResponse(in); err != nil {
+		t.Fatalf("unknown response fields must not fail: %v", err)
+	}
+	if err := doc.ValidateEnvelope(in); err != nil {
+		t.Fatalf("unknown envelope fields must not fail: %v", err)
+	}
+	// DTO 零值默认允许未知字段；只有显式 DisallowAdditional 才写 false。
+	isolated := contract.NewRegistry()
+	type dto struct {
+		Version string `json:"version"`
+	}
+	if err := isolated.RegisterDTO(contract.DTODefinition{
+		Name: "OpenDTO", GoType: reflect.TypeOf(dto{}),
+		Fields: []contract.DTOField{{Name: "version", Type: "string", Constraint: contract.Constraint{Required: true}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	schema, ok := isolated.SchemaOf("OpenDTO")
+	if !ok || schema["additionalProperties"] != true {
+		t.Fatalf("expected additionalProperties=true by default, got %v", schema)
+	}
+	if err := isolated.RegisterDTO(contract.DTODefinition{
+		Name: "ClosedDTO", GoType: reflect.TypeOf(dto{}), DisallowAdditional: true,
+		Fields: []contract.DTOField{{Name: "version", Type: "string", Constraint: contract.Constraint{Required: true}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closed, _ := isolated.SchemaOf("ClosedDTO")
+	if closed["additionalProperties"] != false {
+		t.Fatalf("expected additionalProperties=false when explicitly disallowed, got %v", closed)
+	}
+}
+
+func TestAccessSurfaceDataRequiredNullableFields(t *testing.T) {
+	doc := testDocument(t)
+	schema, ok := doc.Components.Schemas["AccessSurfaceData"]
+	if !ok {
+		t.Fatal("missing AccessSurfaceData schema")
+	}
+	required, _ := schema["required"].([]string)
+	for _, name := range []string{"scope", "team_id", "env_id", "allowed", "permissions", "menu"} {
+		found := false
+		for _, r := range required {
+			if r == name {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("AccessSurfaceData required missing %q: %v", name, required)
+		}
+	}
+	for _, name := range []string{"team_id", "env_id"} {
+		prop := schema["properties"].(map[string]any)[name].(contract.Schema)
+		if types, ok := prop["type"].([]string); !ok || len(types) != 2 || types[0] != "string" || types[1] != "null" {
+			t.Errorf("%s must be nullable string, got %v", name, prop["type"])
+		}
+		if prop["pattern"] != contract.UUIDv7Pattern {
+			t.Errorf("%s must enforce UUIDv7 pattern when non-null, got %v", name, prop["pattern"])
+		}
+	}
+	baseData := func(extra string) []byte {
+		return []byte(`{"success":true,"code":"OK","message":"OK","data":{"scope":"platform","team_id":null,"env_id":null,"allowed":[],"permissions":[],"menu":[]` + extra + `},"request_id":"` +
+			fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	}
+	input := func(body []byte) contract.ResponseInput {
+		return contract.ResponseInput{
+			Method: "GET", Path: "/api/v1/access-surface", Status: 200,
+			ContentType: core.ContentTypeJSON, Body: body,
+			Headers: http.Header{"X-Request-Id": {fixedRequestID}},
+		}
+	}
+	if err := doc.ValidateResponse(input(baseData(""))); err != nil {
+		t.Fatalf("nullable null fields must pass: %v", err)
+	}
+	validUUID := `"019bf3d0-7c8a-7b2e-9a41-2f6c1d8e9a10"`
+	withUUID := []byte(`{"success":true,"code":"OK","message":"OK","data":{"scope":"team","team_id":` + validUUID + `,"env_id":null,"allowed":[],"permissions":[],"menu":[]},"request_id":"` +
+		fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	if err := doc.ValidateResponse(input(withUUID)); err != nil {
+		t.Fatalf("valid UUIDv7 team_id must pass: %v", err)
+	}
+	missingTeam := []byte(`{"success":true,"code":"OK","message":"OK","data":{"scope":"platform","env_id":null,"allowed":[],"permissions":[],"menu":[]},"request_id":"` +
+		fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	if err := doc.ValidateResponse(input(missingTeam)); err == nil || !strings.Contains(err.Error(), "team_id") {
+		t.Fatalf("missing team_id must fail, got %v", err)
+	}
+	invalidTeam := []byte(`{"success":true,"code":"OK","message":"OK","data":{"scope":"team","team_id":"not-uuid","env_id":null,"allowed":[],"permissions":[],"menu":[]},"request_id":"` +
+		fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	if err := doc.ValidateResponse(input(invalidTeam)); err == nil {
+		t.Fatal("invalid non-null team_id must fail UUIDv7 pattern")
+	}
+}
+
+func TestRetryAfterByErrorCodeAndBatchSummary(t *testing.T) {
+	doc := testDocument(t)
+	body := []byte(`{"success":false,"code":"AGENT_UNAVAILABLE","message":"Agent unavailable.","request_id":"` + fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	in := contract.ResponseInput{
+		Method: "GET", Path: "/api/v1/version", Status: 503,
+		ContentType: core.ContentTypeJSON, Body: body,
+		Headers: http.Header{"X-Request-Id": {fixedRequestID}},
+	}
+	if err := doc.ValidateResponse(in); err == nil || !strings.Contains(err.Error(), "Retry-After") {
+		t.Fatalf("AGENT_UNAVAILABLE requires Retry-After, got %v", err)
+	}
+	in.Headers.Set("Retry-After", "5")
+	if err := doc.ValidateResponse(in); err != nil {
+		t.Fatalf("valid AGENT_UNAVAILABLE rejected: %v", err)
+	}
+	// BATCH_PARTIAL_FAILURE 要求 summary.failed > 0 且 total == succeeded + failed。
+	badBatch := []byte(`{"success":true,"code":"BATCH_PARTIAL_FAILURE","message":"Batch partially failed.","data":{"items":[],"summary":{"total":0,"succeeded":0,"failed":0}},"request_id":"` +
+		fixedRequestID + `","timestamp":"` + fixedTimestamp + `"}`)
+	batchIn := contract.ResponseInput{
+		Method: "GET", Path: "/api/v1/version", Status: 200,
+		ContentType: core.ContentTypeJSON, Body: badBatch,
+		Headers: http.Header{"X-Request-Id": {fixedRequestID}},
+	}
+	if err := doc.ValidateEnvelope(batchIn); err == nil {
+		t.Fatal("BATCH_PARTIAL_FAILURE with failed=0 must fail")
+	}
+}
+
+func TestValidateSSEResponseItemSchema(t *testing.T) {
+	// 使用要求 id 字段的 itemSchema 验证 SSE 事件对象字段级校验。
+	strict := contract.ObjectSchema([]string{"event", "data", "id"}, map[string]contract.Schema{
+		"event": {"type": "string"},
+		"data":  {"type": "string"},
+		"id":    {"type": "string"},
+	})
+	routes := testRoutes(t)
+	doc, err := contract.DocumentOf(routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Paths["/api/v1/events/stream"] = map[string]contract.OperationSpec{
+		"get": {
+			OperationID: "streamEvents",
+			Responses: map[string]any{"200": contract.ResponseSpec{
+				Content: map[string]contract.MediaTypeSpec{
+					"text/event-stream": {ItemSchema: strict},
+				},
+			}},
+			Security: []map[string][]string{{"cookieSession": {}}},
+		},
+	}
+	base := contract.ResponseInput{
+		Method: "GET", Path: "/api/v1/events/stream", Status: 200,
+		ContentType: "text/event-stream",
+		Headers:     http.Header{"X-Request-Id": {fixedRequestID}},
+	}
+	base.Body = []byte("event: ping\ndata: {\"x\":1}\nid: 7\n\n")
+	if err := doc.ValidateResponse(base); err != nil {
+		t.Fatalf("valid SSE event must pass: %v", err)
+	}
+	base.Body = []byte("event: ping\ndata: {\"x\":1}\n\n")
+	if err := doc.ValidateResponse(base); err == nil || !strings.Contains(err.Error(), "id") {
+		t.Fatalf("SSE event missing required id must fail, got %v", err)
 	}
 }
 

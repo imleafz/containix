@@ -208,10 +208,11 @@ func buildOperation(d OperationDescriptor, meta httpx.RouteMeta) (OperationSpec,
 		responses[fmt.Sprintf("%d", code)] = override
 	}
 
-	sec := d.Security
-	if sec == nil {
-		sec = SecurityForAuth(meta.Auth, d.Pagination == PaginationSCIM)
+	if d.Security != nil && !SecurityMatchesAuth(d.Security, meta.Auth, d.Path) {
+		return OperationSpec{}, fmt.Errorf("contract: %s %s descriptor Security conflicts with route auth %q (scim=%t)",
+			d.Method, d.Path, meta.Auth, IsSCIMPath(d.Path))
 	}
+	sec := SecurityForAuth(meta.Auth, d.Path)
 	if sec == nil {
 		return OperationSpec{}, fmt.Errorf("contract: %s %s auth %q cannot be mapped to security", d.Method, d.Path, meta.Auth)
 	}

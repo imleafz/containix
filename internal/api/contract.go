@@ -44,8 +44,12 @@ func init() {
 			{Name: "scope", Type: "string", Constraint: contract.Constraint{
 				Required: true, Enum: []string{"platform", "team", "environment"},
 			}},
-			{Name: "team_id", Type: "string", Constraint: contract.Constraint{Nullable: true}},
-			{Name: "env_id", Type: "string", Constraint: contract.Constraint{Nullable: true}},
+			{Name: "team_id", Type: "string", Constraint: contract.Constraint{
+				Required: true, Nullable: true, Pattern: contract.UUIDv7Pattern,
+			}},
+			{Name: "env_id", Type: "string", Constraint: contract.Constraint{
+				Required: true, Nullable: true, Pattern: contract.UUIDv7Pattern,
+			}},
 			{Name: "allowed", Type: "array", Constraint: contract.Constraint{
 				Required: true, Items: &contract.Constraint{Type: "string"},
 			}},

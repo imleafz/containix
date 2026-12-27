@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
@@ -129,6 +130,8 @@ func (r *Registry) installCommon() {
 	errorEnv := envelopeBase(false, errorCodes)
 	successEnv["required"] = []string{"success", "code", "request_id", "timestamp"}
 	errorEnv["required"] = []string{"success", "code", "message", "request_id", "timestamp"}
+	successEnv["additionalProperties"] = true
+	errorEnv["additionalProperties"] = true
 	r.schemas["SuccessEnvelope"] = successEnv
 	r.schemas["ErrorEnvelope"] = errorEnv
 
@@ -268,8 +271,15 @@ func ErrorContent() map[string]MediaTypeSpec {
 // DefaultMaxBodyBytes 返回契约默认请求体上限。
 func DefaultMaxBodyBytes() int64 { return opsbaseline.DefaultMaxBodyBytes }
 
-// SecurityForAuth 将 RouteMeta.Auth 映射为 OpenAPI security 数组；不公开访问面返回 nil。
-func SecurityForAuth(auth httpx.MetaAuth, scim bool) []map[string][]string {
+// SCIMPathPrefix 是 SCIM RFC 7644 端点的固定路径前缀（API 契约 §3.6）。
+const SCIMPathPrefix = "/api/v1/scim/v2/"
+
+// IsSCIMPath 按路径前缀判定 SCIM 端点（列表/详情/写路由一致，与分页模式无关）。
+func IsSCIMPath(path string) bool { return strings.HasPrefix(path, SCIMPathPrefix) }
+
+// SecurityForAuth 将 RouteMeta.Auth 与路径前缀映射为 OpenAPI security 数组；不公开访问面返回 nil。
+// SCIM 路径下 machine_token 使用 bearerScim，其他 machine_token 使用 bearerMachine。
+func SecurityForAuth(auth httpx.MetaAuth, path string) []map[string][]string {
 	switch auth {
 	case httpx.MetaAuthPublic:
 		return []map[string][]string{}
@@ -280,11 +290,37 @@ func SecurityForAuth(auth httpx.MetaAuth, scim bool) []map[string][]string {
 	case httpx.MetaAuthSessionOrAPIKey:
 		return []map[string][]string{{"cookieSession": {}}, {"bearerApiKey": {}}}
 	case httpx.MetaAuthMachineToken:
-		if scim {
+		if IsSCIMPath(path) {
 			return []map[string][]string{{"bearerScim": {}}}
 		}
 		return []map[string][]string{{"bearerMachine": {}}}
 	default:
 		return nil
 	}
+}
+
+// SCIMErrorResponses 生成 SCIM RFC 7644 错误响应覆盖（application/scim+json + SCIMError），
+// 供 SCIM 路由 owner 直接放入 OperationDescriptor.StatusOverrides，降低覆盖成本。
+// statuses 为空时返回全部常见 SCIM 错误状态码。
+func SCIMErrorResponses(statuses ...int) map[int]ResponseSpec {
+	if len(statuses) == 0 {
+		statuses = []int{
+			http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+			http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusConflict,
+			http.StatusPreconditionFailed, http.StatusRequestEntityTooLarge,
+			http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity,
+			http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusServiceUnavailable,
+		}
+	}
+	out := make(map[int]ResponseSpec, len(statuses))
+	for _, status := range statuses {
+		out[status] = ResponseSpec{
+			Description: "SCIM RFC 7644 Error",
+			Content: map[string]MediaTypeSpec{
+				"application/scim+json": {Schema: Ref("SCIMError")},
+			},
+		}
+	}
+	return out
 }

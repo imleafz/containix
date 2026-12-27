@@ -298,6 +298,131 @@ func TestErrorResponseFailureConditions(t *testing.T) {
 	expectProblem(t, problems, "SCIM error must use application/scim+json and SCIMError schema")
 }
 
+func TestCommonErrorComponentBodyTampering(t *testing.T) {
+	base, routes := baseline(t)
+	// §7.2 条件 5：解析通用错误组件后，组件本体必须符合 ErrorEnvelope。
+	tampered := mutateJSON(t, base, func(d map[string]any) {
+		d["components"].(map[string]any)["responses"].(map[string]any)["Error404"].(map[string]any)["content"] =
+			map[string]any{"application/json; charset=utf-8": map[string]any{"schema": map[string]any{"type": "object"}}}
+	})
+	problems := CheckDocument(tampered, routes)
+	expectProblem(t, problems, "response 404 must reference common error component/ErrorEnvelope")
+
+	tampered422 := mutateJSON(t, base, func(d map[string]any) {
+		d["components"].(map[string]any)["responses"].(map[string]any)["Error422"].(map[string]any)["content"] =
+			map[string]any{"application/json; charset=utf-8": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/ErrorEnvelope"}}}
+	})
+	problems = CheckDocument(tampered422, routes)
+	expectProblem(t, problems, "response 422 must reference ValidationErrorData")
+
+	wrongRef := mutateJSON(t, base, func(d map[string]any) {
+		opOf(d, "/api/v1/version", "get")["responses"].(map[string]any)["404"] = map[string]any{"$ref": "#/components/responses/Error400"}
+	})
+	problems = CheckDocument(wrongRef, routes)
+	expectProblem(t, problems, "want \"#/components/responses/Error404\"")
+}
+
+func TestSCIMSecurityFailureConditions(t *testing.T) {
+	base, origRoutes := baseline(t)
+	// 构造 SCIM 列表/详情/写三条路由（详情与写 PaginationNone），验证 bearerScim 规则。
+	scimRoutes := append([]httpx.RouteMeta(nil), origRoutes...)
+	scimRoutes = append(scimRoutes,
+		scimRouteMeta("api.scim.users.list", "listSCIMUsers", "GET", "/api/v1/scim/v2/Users"),
+		scimRouteMeta("api.scim.users.get", "getSCIMUser", "GET", "/api/v1/scim/v2/Users/{id}"),
+		scimRouteMeta("api.scim.users.create", "createSCIMUser", "POST", "/api/v1/scim/v2/Users"),
+	)
+	type opSpec struct {
+		path, method, routeID, opID, scheme, pagination string
+		listParams, pathParam                           bool
+	}
+	ops := []opSpec{
+		{"/api/v1/scim/v2/Users", "get", "api.scim.users.list", "listSCIMUsers", "bearerScim", "scim", true, false},
+		{"/api/v1/scim/v2/Users/{id}", "get", "api.scim.users.get", "getSCIMUser", "bearerScim", "none", false, true},
+		{"/api/v1/scim/v2/Users", "post", "api.scim.users.create", "createSCIMUser", "bearerScim", "none", false, false},
+	}
+	scimOp := func(doc map[string]any, o opSpec) {
+		params := []any{}
+		if o.listParams {
+			params = append(params,
+				map[string]any{"name": "startIndex", "in": "query", "schema": map[string]any{"type": "integer"}},
+				map[string]any{"name": "count", "in": "query", "schema": map[string]any{"type": "integer"}},
+			)
+		}
+		if o.pathParam {
+			params = append(params, map[string]any{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string"}})
+		}
+		status := "200"
+		if o.method == "post" {
+			status = "201"
+		}
+		pathMap, _ := asMap(doc["paths"])
+		methodMap, ok := asMap(pathMap[o.path])
+		if !ok {
+			methodMap = map[string]any{}
+			pathMap[o.path] = methodMap
+		}
+		methodMap[o.method] = map[string]any{
+			"operationId":                o.opID,
+			"parameters":                 params,
+			"responses":                  map[string]any{status: map[string]any{"content": map[string]any{"application/scim+json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/SCIMListResponse"}}}}},
+			"security":                   []any{map[string]any{o.scheme: []any{}}},
+			"x-containix-route-id":       o.routeID,
+			"x-containix-operation-id":   o.opID,
+			"x-containix-surface":        "machine",
+			"x-containix-module":         "",
+			"x-containix-permission":     "",
+			"x-containix-scope":          "platform",
+			"x-containix-csrf":           "none",
+			"x-containix-elevation":      "none",
+			"x-containix-audit":          []any{"none"},
+			"x-containix-rate-limit":     "api_default",
+			"x-containix-concurrency":    "none",
+			"x-containix-idempotency":    "none",
+			"x-containix-pagination":     o.pagination,
+			"x-containix-batch":          "none",
+			"x-containix-max-body-bytes": 1048576,
+		}
+	}
+	good := mutateJSON(t, base, func(d map[string]any) {
+		for _, o := range ops {
+			scimOp(d, o)
+		}
+	})
+	if problems := CheckDocument(good, scimRoutes); len(problems) != 0 {
+		t.Fatalf("valid SCIM security mapping must pass, got %v", problems)
+	}
+	// SCIM 列表/详情/写错误映射为 bearerMachine 必须失败。
+	for _, tc := range []struct{ path, method string }{
+		{"/api/v1/scim/v2/Users", "get"},
+		{"/api/v1/scim/v2/Users/{id}", "get"},
+		{"/api/v1/scim/v2/Users", "post"},
+	} {
+		bad := mutateJSON(t, good, func(d map[string]any) {
+			opOf(d, tc.path, tc.method)["security"] = []any{map[string]any{"bearerMachine": []any{}}}
+		})
+		problems := CheckDocument(bad, scimRoutes)
+		expectProblem(t, problems, "security does not match route auth/SCIM rule")
+	}
+	// SCIM 列表缺少 startIndex/count 参数必须失败。
+	missingParams := mutateJSON(t, good, func(d map[string]any) {
+		opOf(d, "/api/v1/scim/v2/Users", "get")["x-containix-pagination"] = "scim"
+		opOf(d, "/api/v1/scim/v2/Users", "get")["parameters"] = []any{}
+	})
+	problems := CheckDocument(missingParams, scimRoutes)
+	expectProblem(t, problems, "SCIM list operation must declare startIndex and count")
+}
+
+func scimRouteMeta(id, op, method, path string) httpx.RouteMeta {
+	return httpx.RouteMeta{
+		ID: id, OperationID: op, Method: method, Path: path,
+		Surface: httpx.MetaSurfaceMachine, Auth: httpx.MetaAuthMachineToken,
+		Scope: httpx.MetaScopePlatform, CSRF: httpx.MetaCSRFNone,
+		Elevation: httpx.MetaElevationNone, Audit: []string{"none"},
+		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
+		Idempotency: httpx.MetaIdempotencyNone,
+	}
+}
+
 func TestOpenAPIGenerateDeterministic(t *testing.T) {
 	routes, err := productionRoutes()
 	if err != nil {

@@ -77,12 +77,14 @@ type DTOField struct {
 }
 
 // DTODefinition 是显式描述的资源 DTO Schema；支持 reflect 校验 Go 类型字段存在性。
+// 零值默认允许未知响应字段（客户端必须忽略未知字段，新增响应字段为非破坏性扩展，
+// 见 API 契约 §3.1/§7.4）；仅当显式设置 DisallowAdditional=true 时才禁止额外属性。
 type DTODefinition struct {
-	Name        string
-	GoType      reflect.Type // 可选；提供时校验字段名与 JSON 标签一致
-	Description string
-	Fields      []DTOField
-	Additional  bool // 是否允许未知字段（默认 true：客户端必须忽略未知响应字段）
+	Name               string
+	GoType             reflect.Type // 可选；提供时校验字段名与 JSON 标签一致
+	Description        string
+	Fields             []DTOField
+	DisallowAdditional bool
 }
 
 // RegisterDTO 校验并注册一个命名 DTO Schema（重复名称或非法的 reflect 绑定返回错误）。
@@ -107,7 +109,7 @@ func (r *Registry) RegisterDTO(def DTODefinition) error {
 			}
 		}
 	}
-	schema, err := buildDTOFields(def.Fields, def.Additional)
+	schema, err := buildDTOFields(def.Fields, def.DisallowAdditional)
 	if err != nil {
 		return fmt.Errorf("contract: DTO %s: %w", def.Name, err)
 	}
@@ -166,7 +168,7 @@ func structJSONFields(t reflect.Type) map[string]bool {
 	return out
 }
 
-func buildDTOFields(fields []DTOField, additional bool) (Schema, error) {
+func buildDTOFields(fields []DTOField, disallowAdditional bool) (Schema, error) {
 	props := make(map[string]Schema, len(fields))
 	required := make([]string, 0, len(fields))
 	seen := map[string]bool{}
@@ -200,9 +202,7 @@ func buildDTOFields(fields []DTOField, additional bool) (Schema, error) {
 		}
 	}
 	out := ObjectSchema(required, props)
-	if !additional {
-		out["additionalProperties"] = false
-	}
+	out["additionalProperties"] = !disallowAdditional
 	return out, nil
 }
 

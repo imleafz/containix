@@ -49,7 +49,7 @@ func (d *Document) ValidateEnvelope(in ResponseInput) error {
 		if !ok {
 			return fmt.Errorf("contract: missing common error response for %d", in.Status)
 		}
-		if err := d.validateHeaders(in, resp); err != nil {
+		if err := d.validateHeaders(in, resp, env.Code); err != nil {
 			return err
 		}
 		if in.Status == http.StatusUnprocessableEntity {
@@ -95,7 +95,14 @@ func (d *Document) ValidateResponse(in ResponseInput) error {
 		return fmt.Errorf("contract: %s %s status %d: %w", in.Method, in.Path, in.Status, err)
 	}
 	mediaType := normalizeMediaType(in.ContentType)
-	if err := d.validateHeaders(in, resp); err != nil {
+	var envelopeCode core.Code
+	if !IsSCIMPath(in.Path) && len(in.Body) > 0 {
+		var parsed core.Envelope
+		if err := json.Unmarshal(in.Body, &parsed); err == nil {
+			envelopeCode = parsed.Code
+		}
+	}
+	if err := d.validateHeaders(in, resp, envelopeCode); err != nil {
 		return err
 	}
 	if in.Method == http.MethodHead || in.Status == http.StatusNoContent || in.Status == 101 || in.Status == http.StatusNotModified {
@@ -125,7 +132,7 @@ func (d *Document) ValidateResponse(in ResponseInput) error {
 		if mediaType != "text/event-stream" {
 			return fmt.Errorf("contract: itemSchema is only valid for text/event-stream")
 		}
-		return validateSSEItems(spec.ItemSchema, in.Body, d.Components.Schemas)
+		return d.validateSSEItems(spec.ItemSchema, in.Body)
 	}
 	if spec.Schema == nil {
 		return fmt.Errorf("contract: media type %q missing schema", mediaType)
@@ -138,7 +145,7 @@ func (d *Document) ValidateResponse(in ResponseInput) error {
 		return fmt.Errorf("contract: %s %s status %d: %w", in.Method, in.Path, in.Status, err)
 	}
 	// 公共外壳与状态码/码值语义校验（SCIM RFC 7644 例外）。
-	if strings.HasPrefix(in.Path, "/api/v1/scim/v2/") {
+	if IsSCIMPath(in.Path) {
 		return nil
 	}
 	var env core.Envelope
@@ -223,12 +230,12 @@ func (d *Document) resolveResponse(raw any) (ResponseSpec, error) {
 	}
 }
 
-func (d *Document) validateHeaders(in ResponseInput, resp ResponseSpec) error {
+func (d *Document) validateHeaders(in ResponseInput, resp ResponseSpec, code core.Code) error {
 	h := in.Headers
 	if h == nil {
 		h = make(http.Header)
 	}
-	if !strings.HasPrefix(in.Path, "/api/v1/scim/v2/") {
+	if !IsSCIMPath(in.Path) {
 		if h.Get("X-Request-Id") == "" {
 			return fmt.Errorf("contract: missing X-Request-Id header")
 		}
@@ -241,7 +248,7 @@ func (d *Document) validateHeaders(in ResponseInput, resp ResponseSpec) error {
 		val := h.Get(name)
 		if val == "" {
 			if spec.Required || name == "Allow" && in.Status == http.StatusMethodNotAllowed ||
-				name == "Retry-After" && in.Status == http.StatusTooManyRequests ||
+				name == "Retry-After" && requiresRetryAfter(code, in.Status) ||
 				name == "WWW-Authenticate" && requiresBearerChallenge(in, d) {
 				return fmt.Errorf("contract: missing required header %s for status %d", name, in.Status)
 			}
@@ -252,6 +259,16 @@ func (d *Document) validateHeaders(in ResponseInput, resp ResponseSpec) error {
 		}
 	}
 	return nil
+}
+
+// requiresRetryAfter 按错误码与状态码判定是否必须携带整数秒 Retry-After（API 契约 §3.5）。
+func requiresRetryAfter(code core.Code, status int) bool {
+	switch code {
+	case core.CodeRateLimitExceeded, core.CodeAgentUnavailable, core.CodeInternalForwardUnavailable:
+		return true
+	default:
+		return status == http.StatusTooManyRequests
+	}
 }
 
 func (d *Document) resolveHeader(raw any) (HeaderSpec, error) {
@@ -285,7 +302,7 @@ func (d *Document) resolveHeader(raw any) (HeaderSpec, error) {
 }
 
 func requiresBearerChallenge(in ResponseInput, d *Document) bool {
-	if in.Status != http.StatusUnauthorized || strings.HasPrefix(in.Path, "/api/v1/scim/v2/") {
+	if in.Status != http.StatusUnauthorized {
 		return false
 	}
 	op, ok := d.operationFor(in.Method, in.Path)
@@ -434,27 +451,56 @@ func (d *Document) validateSchemaValue(s Schema, value any, path string) error {
 	return nil
 }
 
-func validateSSEItems(itemSchema Schema, body []byte, _ map[string]Schema) error {
-	found := false
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if !strings.HasPrefix(line, "data:") {
-			continue
+// validateSSEItems 按 WHATWG SSE 行语法解析每个事件（event/data/id），
+// 并用 text/event-stream 的 itemSchema 校验解析后的事件对象。
+func (d *Document) validateSSEItems(itemSchema Schema, body []byte) error {
+	events := 0
+	event := map[string]any{}
+	dataLines := []string{}
+	flush := func() error {
+		if len(dataLines) == 0 {
+			return nil
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" {
-			continue
+		events++
+		if _, ok := event["event"]; !ok {
+			event["event"] = "message"
 		}
-		var value any
-		if err := json.Unmarshal([]byte(data), &value); err != nil {
-			return fmt.Errorf("contract: invalid SSE data JSON: %w", err)
+		event["data"] = strings.Join(dataLines, "\n")
+		if err := d.validateSchemaValue(itemSchema, event, fmt.Sprintf("sse[%d]", events-1)); err != nil {
+			return err
 		}
-		// itemSchema 描述解析后的事件对象；此处只检查合法 JSON 与非空对象/值。
-		found = true
-		_ = itemSchema
-		_ = value
+		event = map[string]any{}
+		dataLines = nil
+		return nil
 	}
-	if !found && len(strings.TrimSpace(string(body))) > 0 {
+	for _, raw := range strings.Split(string(body), "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if line == "" {
+			if err := flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			event["event"] = value
+		case "id":
+			if !strings.ContainsRune(value, '\x00') {
+				event["id"] = value
+			}
+		case "data":
+			dataLines = append(dataLines, value)
+		}
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if events == 0 && len(strings.TrimSpace(string(body))) > 0 {
 		return fmt.Errorf("contract: text/event-stream body contains no data lines")
 	}
 	return nil

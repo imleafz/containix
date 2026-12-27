@@ -196,8 +196,12 @@ func (r *Registry) CheckRouteCoverage(routes []httpx.RouteMeta) []string {
 			continue
 		}
 		registered[key] = meta
-		if _, ok := r.Descriptor(meta.Method, meta.Path); !ok {
+		d, ok := r.Descriptor(meta.Method, meta.Path)
+		if !ok {
 			problems = append(problems, fmt.Sprintf("missing contract descriptor for route %s (%s)", meta.ID, key))
+		} else if d.Security != nil && !SecurityMatchesAuth(d.Security, meta.Auth, meta.Path) {
+			problems = append(problems, fmt.Sprintf("descriptor Security for %s conflicts with route auth %q (scim=%t)",
+				key, meta.Auth, IsSCIMPath(meta.Path)))
 		}
 	}
 	for _, d := range r.Descriptors() {
@@ -207,6 +211,28 @@ func (r *Registry) CheckRouteCoverage(routes []httpx.RouteMeta) []string {
 		}
 	}
 	return problems
+}
+
+// SecurityMatchesAuth 报告 security 数组是否与 RouteMeta.Auth 及路径前缀（含 SCIM）的规则一致。
+func SecurityMatchesAuth(security []map[string][]string, auth httpx.MetaAuth, path string) bool {
+	want := SecurityForAuth(auth, path)
+	if want == nil {
+		return security == nil
+	}
+	if len(security) != len(want) {
+		return false
+	}
+	for i, alt := range security {
+		if len(alt) != len(want[i]) {
+			return false
+		}
+		for name := range want[i] {
+			if _, ok := alt[name]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // MaxBodyBytesOf 返回描述符声明的请求体上限（0 时取默认 1 MiB）。
@@ -256,8 +282,13 @@ func validateDescriptor(d OperationDescriptor) error {
 		}
 		seen[k] = true
 	}
-	if d.Pagination == PaginationSCIM && !strings.HasPrefix(d.Path, "/api/v1/scim/v2/") {
-		return fmt.Errorf("contract: %s scim pagination only allowed under /api/v1/scim/v2/", d.Path)
+	if d.Pagination == PaginationSCIM {
+		if !IsSCIMPath(d.Path) {
+			return fmt.Errorf("contract: %s scim pagination only allowed under %s", d.Path, SCIMPathPrefix)
+		}
+		if !seen["query:startIndex"] || !seen["query:count"] {
+			return fmt.Errorf("contract: %s scim list pagination requires startIndex and count query parameters", d.Path)
+		}
 	}
 	if d.Pagination == PaginationOffset && (!seen["query:limit"] || !seen["query:offset"]) {
 		return fmt.Errorf("contract: %s offset pagination requires limit and offset query parameters", d.Path)

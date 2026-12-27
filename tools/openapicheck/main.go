@@ -553,17 +553,14 @@ func checkExtensionsAndSecurity(doc map[string]any, routes []httpx.RouteMeta) []
 				expectStr["x-containix-pagination"] = string(d.Pagination)
 				expectStr["x-containix-batch"] = string(d.Batch)
 				expectStr["x-containix-max-body-bytes"] = fmt.Sprintf("%d", contract.MaxBodyBytesOf(d))
-				sec := d.Security
-				if sec == nil {
-					sec = contract.SecurityForAuth(meta.Auth, d.Pagination == contract.PaginationSCIM)
+				if d.Security != nil && !contract.SecurityMatchesAuth(d.Security, meta.Auth, meta.Path) {
+					problems = append(problems, fmt.Sprintf("%s: descriptor Security conflicts with route auth %q (scim=%t)",
+						key, meta.Auth, contract.IsSCIMPath(meta.Path)))
 				}
-				if !securityEqual(op["security"], sec) {
-					problems = append(problems, fmt.Sprintf("%s: security does not match route auth/descriptor", key))
-				}
-			} else {
-				if !securityEqual(op["security"], contract.SecurityForAuth(meta.Auth, false)) {
-					problems = append(problems, fmt.Sprintf("%s: security does not match route auth", key))
-				}
+			}
+			// security 始终按 RouteMeta.Auth + 路径前缀（含 SCIM）规则校验，不允许覆盖绕过。
+			if !contract.SecurityMatchesAuth(securityArray(op["security"]), meta.Auth, meta.Path) {
+				problems = append(problems, fmt.Sprintf("%s: security does not match route auth/SCIM rule", key))
 			}
 			for name, want := range expectStr {
 				got, _ := op[name]
@@ -585,15 +582,40 @@ func checkExtensionsAndSecurity(doc map[string]any, routes []httpx.RouteMeta) []
 			if op["operationId"] != meta.OperationID {
 				problems = append(problems, fmt.Sprintf("%s: operationId = %v, want %q", key, op["operationId"], meta.OperationID))
 			}
-			// SCIM 列表操作必须显式声明 x-containix-pagination: "scim"。
+			// SCIM 列表操作必须显式声明 x-containix-pagination: "scim" 与 startIndex/count 分页参数。
 			if meta.Method == "GET" && (path == "/api/v1/scim/v2/Users" || path == "/api/v1/scim/v2/Groups") {
 				if op["x-containix-pagination"] != "scim" {
 					problems = append(problems, fmt.Sprintf("%s: SCIM list operation must declare x-containix-pagination: \"scim\"", key))
+				}
+				params, _ := op["parameters"].([]any)
+				hasStart, hasCount := false, false
+				for _, rawParam := range params {
+					p, ok := asMap(rawParam)
+					if !ok || p["in"] != "query" {
+						continue
+					}
+					if p["name"] == "startIndex" {
+						hasStart = true
+					}
+					if p["name"] == "count" {
+						hasCount = true
+					}
+				}
+				if !hasStart || !hasCount {
+					problems = append(problems, fmt.Sprintf("%s: SCIM list operation must declare startIndex and count query parameters", key))
 				}
 			}
 		}
 	}
 	return problems
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 func scalarString(v any) string {
@@ -603,23 +625,33 @@ func scalarString(v any) string {
 	return fmt.Sprint(v)
 }
 
-func securityEqual(raw any, want []map[string][]string) bool {
-	got, ok := raw.([]any)
-	if !ok || len(got) != len(want) {
-		return false
+func securityArray(raw any) []map[string][]string {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil
 	}
-	for i, item := range got {
+	out := make([]map[string][]string, 0, len(list))
+	for _, item := range list {
 		alt, ok := asMap(item)
-		if !ok || len(alt) != len(want[i]) {
-			return false
+		if !ok {
+			out = append(out, nil)
+			continue
 		}
-		for name := range want[i] {
-			if _, exists := alt[name]; !exists {
-				return false
+		m := make(map[string][]string, len(alt))
+		for name, scopes := range alt {
+			if arr, ok := scopes.([]any); ok {
+				items := make([]string, 0, len(arr))
+				for _, s := range arr {
+					items = append(items, fmt.Sprint(s))
+				}
+				m[name] = items
+			} else {
+				m[name] = nil
 			}
 		}
+		out = append(out, m)
 	}
-	return true
+	return out
 }
 
 func checkErrorResponses(doc map[string]any) []string {
@@ -630,7 +662,7 @@ func checkErrorResponses(doc map[string]any) []string {
 		if !ok {
 			continue
 		}
-		scim := strings.HasPrefix(path, "/api/v1/scim/v2/")
+		scim := contract.IsSCIMPath(path)
 		for method, rawOp := range ops {
 			op, ok := asMap(rawOp)
 			if !ok {
@@ -649,27 +681,39 @@ func checkErrorResponses(doc map[string]any) []string {
 					continue
 				}
 				ref, _ := resp["$ref"].(string)
-				if ref != "" {
-					if resolved, ok := resolveLocalRef(doc, ref); ok {
-						if m, ok := asMap(resolved); ok {
-							resp = m // 同时校验公共错误响应组件本体
-						}
-					}
-				}
-				content, _ := asMap(resp["content"])
 				if scim {
-					if strings.Contains(ref, "ErrorEnvelope") {
+					if strings.Contains(ref, "ErrorEnvelope") || schemaContainsRef(resp, "#/components/schemas/ErrorEnvelope") {
 						problems = append(problems, fmt.Sprintf("%s %s response %s: SCIM must not reference ErrorEnvelope", method, path, status))
 					}
+					resolved := resp
+					if ref != "" {
+						if target, ok := resolveLocalRef(doc, ref); ok {
+							if m, ok := asMap(target); ok {
+								resolved = m
+							}
+						}
+					}
+					content, _ := asMap(resolved["content"])
 					spec, ok := asMap(content["application/scim+json"])
 					if !ok || !schemaHasRef(spec["schema"], "#/components/schemas/SCIMError") {
 						problems = append(problems, fmt.Sprintf("%s %s response %s: SCIM error must use application/scim+json and SCIMError schema", method, path, status))
 					}
 					continue
 				}
-				if !strings.HasPrefix(ref, "#/components/responses/Error") &&
-					!schemaHasRef(resp["schema"], "#/components/schemas/ErrorEnvelope") &&
-					!schemaContainsRef(resp, "#/components/schemas/ErrorEnvelope") {
+				// §7.2 条件 5：非 SCIM 错误必须引用对应状态码的通用错误响应组件，
+				// 且组件本体解析后的 schema 必须包含 ErrorEnvelope（422 还须含 ValidationErrorData）。
+				if ref != "" {
+					wantRef := "#/components/responses/" + contract.ErrorResponseName(atoi(status))
+					if ref != wantRef {
+						problems = append(problems, fmt.Sprintf("%s %s response %s references %q, want %q", method, path, status, ref, wantRef))
+					}
+					if resolved, ok := resolveLocalRef(doc, ref); ok {
+						if m, ok := asMap(resolved); ok {
+							resp = m
+						}
+					}
+				}
+				if !schemaContainsRef(resp, "#/components/schemas/ErrorEnvelope") {
 					problems = append(problems, fmt.Sprintf("%s %s response %s must reference common error component/ErrorEnvelope", method, path, status))
 				}
 				if status == "422" && !schemaContainsRef(resp, "#/components/schemas/ValidationErrorData") {
