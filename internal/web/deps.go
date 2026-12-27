@@ -223,6 +223,11 @@ func itoa(n int) string {
 
 // parseForm 严格解析同源表单：限制体积、拒绝未知字段与重复标量字段。
 func parseForm(w http.ResponseWriter, r *http.Request, maxBytes int64, allowed ...string) (url.Values, *core.Error) {
+	return parseMultiForm(w, r, maxBytes, nil, allowed...)
+}
+
+// parseMultiForm 在 parseForm 基础上允许指定字段出现多值（如权限复选框 permissions）。
+func parseMultiForm(w http.ResponseWriter, r *http.Request, maxBytes int64, multi []string, allowed ...string) (url.Values, *core.Error) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || (mediaType != "application/x-www-form-urlencoded" && mediaType != "multipart/form-data") {
 		return nil, core.New(core.CodeUnsupportedMediaType)
@@ -246,6 +251,10 @@ func parseForm(w http.ResponseWriter, r *http.Request, maxBytes int64, allowed .
 	for _, key := range allowed {
 		known[key] = true
 	}
+	multiSet := make(map[string]bool, len(multi))
+	for _, key := range multi {
+		multiSet[key] = true
+	}
 	keys := make([]string, 0, len(values))
 	for k := range values {
 		keys = append(keys, k)
@@ -259,7 +268,7 @@ func parseForm(w http.ResponseWriter, r *http.Request, maxBytes int64, allowed .
 			fields = append(fields, core.FieldError{Field: k, Code: core.FieldUnknownField})
 			continue
 		}
-		if len(values[k]) > 1 {
+		if !multiSet[k] && len(values[k]) > 1 {
 			valid = false
 			fields = append(fields, core.FieldError{Field: k, Code: core.FieldInvalidType})
 		}

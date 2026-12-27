@@ -15,6 +15,7 @@ import (
 	"github.com/imleafz/containix/internal/ui/layout"
 	"github.com/imleafz/containix/internal/ui/page"
 	"github.com/imleafz/containix/internal/ui/primitive"
+	"github.com/imleafz/containix/internal/web"
 )
 
 var (
@@ -34,6 +35,10 @@ var (
 		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
 	teamMembersRemoveRouteMeta = authzUIRouteMeta(RouteIDTeamMembersRemove, http.MethodPost, page.TeamsPath+"/{id}/members/{userId}/delete",
 		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
+	teamAPIKeysCreateRouteMeta = authzUIRouteMeta(RouteIDTeamAPIKeysCreate, http.MethodPost, page.TeamsPath+"/{id}/api-keys",
+		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
+	teamAPIKeysRevokeRouteMeta = authzUIRouteMeta(RouteIDTeamAPIKeysRevoke, http.MethodPost, page.TeamsPath+"/{id}/api-keys/{keyId}/revoke",
+		"membership:manage", httpx.MetaScopeTeam, httpx.MetaCSRFRequired, authzUIWriteAudit)
 )
 
 func registerTeamsUIRoutes(reg *httpx.Registry, d uiDeps, svc *authzadmin.Service, log *slog.Logger) error {
@@ -49,6 +54,8 @@ func registerTeamsUIRoutes(reg *httpx.Registry, d uiDeps, svc *authzadmin.Servic
 		{teamMembersAddRouteMeta, uiTeamMembersAddHandler(d, svc, log)},
 		{teamMembersUpdateRouteMeta, uiTeamMembersUpdateHandler(d, svc, log)},
 		{teamMembersRemoveRouteMeta, uiTeamMembersRemoveHandler(d, svc, log)},
+		{teamAPIKeysCreateRouteMeta, uiTeamAPIKeysCreateHandler(d, svc, log)},
+		{teamAPIKeysRevokeRouteMeta, uiTeamAPIKeysRevokeHandler(d, svc, log)},
 	}
 	for _, rt := range routes {
 		if err := reg.Register(rt.meta, rt.handler); err != nil {
@@ -184,7 +191,7 @@ func (p *authzPage) buildTeamDetailVM(w http.ResponseWriter, r *http.Request, id
 	for _, role := range roleRows {
 		roleOptions = append(roleOptions, primitive.SelectOption{Value: role.ID, Label: role.Name})
 	}
-	return page.TeamDetailViewModel{
+	vm := page.TeamDetailViewModel{
 		Shell:            teamsShell(p, w, r, i18n.TFor(p.locale, "teams.detail.title"), detail.Name),
 		TeamRoleOptions:  roleOptions,
 		Team:             authzadmin.Team{ID: detail.ID, Name: detail.Name, Description: detail.Description, CreatedAt: detail.CreatedAt, UpdatedAt: detail.UpdatedAt, DeletedAt: detail.DeletedAt},
@@ -194,9 +201,21 @@ func (p *authzPage) buildTeamDetailVM(w http.ResponseWriter, r *http.Request, id
 		CanEdit:          allowed[RouteIDTeamsUpdate],
 		CanDelete:        allowed[RouteIDTeamsDelete],
 		CanManageMembers: allowed[RouteIDTeamMembersAdd],
+		CanManageAPIKeys: allowed[RouteIDTeamAPIKeysCreate],
 		EditName:         detail.Name,
 		EditDesc:         detail.Description,
-	}, nil
+	}
+	if vm.CanManageAPIKeys {
+		section, ok := p.d.webDeps.TeamAPIKeysSection(p.ctx, p.csrf, p.locale, id, p.principal.ActorID, nil, "", nil, "", nil)
+		if !ok {
+			// 访问面允许但服务层无团队授予权限（如平台管理员非该团队成员）时整块隐藏，
+			// 不展示空表单/空列表误导，与 service 403 裁决保持一致。
+			vm.CanManageAPIKeys = false
+		} else {
+			vm.APIKeys = section
+		}
+	}
+	return vm, nil
 }
 
 func uiTeamsDetailHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) http.HandlerFunc {
@@ -215,6 +234,10 @@ func uiTeamsDetailHandler(d uiDeps, svc *authzadmin.Service, log *slog.Logger) h
 		if appErr != nil {
 			httpx.WriteError(w, r, appErr, httpx.RequestID(p.ctx))
 			return
+		}
+		// 无论是否具备团队密钥管理权限，团队页 GET 一律读取并清除一次性令牌 Cookie。
+		if token := web.ConsumeOneTimeAPIKeyCookie(w, r, p.principal.ActorID); token != "" && vm.CanManageAPIKeys {
+			vm.APIKeys.Created = page.OneTimeAPIKeyCreatedView(token, p.locale)
 		}
 		renderAuthzDual(p.ctx, w, r, log, "page.render_failed", page.TeamDetailDocument(vm), page.TeamMembersFragment(vm))
 	}

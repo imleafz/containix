@@ -11,23 +11,28 @@ import (
 
 // 页面/片段路由 id（不进入公开 OpenAPI，均经 RouteMeta.Validate 注册校验）。
 const (
-	RouteIDLoginGet         = "page.auth.login"
-	RouteIDLoginPost        = "page.auth.login.post"
-	RouteIDLoginMFAPost     = "page.auth.login.mfa.post"
-	RouteIDRegisterGet      = "page.auth.register"
-	RouteIDRegisterPost     = "page.auth.register.post"
-	RouteIDProfileGet       = "page.profile"
-	RouteIDProfilePost      = "page.profile.update"
-	RouteIDPasswordPost     = "page.profile.password.change"
-	RouteIDAvatarUploadPost = "page.profile.avatar.upload"
-	RouteIDAvatarDeletePost = "page.profile.avatar.delete"
-	RouteIDLogoutPost       = "page.auth.logout"
-	RouteIDLogoutAllPost    = "page.auth.logout_all"
-	RouteIDTOTPGet          = "page.totp"
-	RouteIDProfileTOTPGet   = "page.profile.totp.redirect"
-	RouteIDTOTPSetupPost    = "page.totp.setup"
-	RouteIDTOTPEnablePost   = "page.totp.enable"
-	RouteIDTOTPDisablePost  = "page.totp.disable"
+	RouteIDLoginGet             = "page.auth.login"
+	RouteIDLoginPost            = "page.auth.login.post"
+	RouteIDLoginMFAPost         = "page.auth.login.mfa.post"
+	RouteIDRegisterGet          = "page.auth.register"
+	RouteIDRegisterPost         = "page.auth.register.post"
+	RouteIDProfileGet           = "page.profile"
+	RouteIDProfilePost          = "page.profile.update"
+	RouteIDPasswordPost         = "page.profile.password.change"
+	RouteIDAvatarUploadPost     = "page.profile.avatar.upload"
+	RouteIDAvatarDeletePost     = "page.profile.avatar.delete"
+	RouteIDLogoutPost           = "page.auth.logout"
+	RouteIDLogoutAllPost        = "page.auth.logout_all"
+	RouteIDTOTPGet              = "page.totp"
+	RouteIDProfileTOTPGet       = "page.profile.totp.redirect"
+	RouteIDTOTPSetupPost        = "page.totp.setup"
+	RouteIDTOTPEnablePost       = "page.totp.enable"
+	RouteIDTOTPDisablePost      = "page.totp.disable"
+	RouteIDProfileAPIKeysCreate = "page.profile.api_keys.create"
+	RouteIDProfileAPIKeysRevoke = "page.profile.api_keys.revoke"
+	// 团队 API Key 页面写路由 id 由 server 层注册，常量放此供访问面显隐判定共用。
+	RouteIDTeamAPIKeysCreate = "page.admin.teams.apikeys.create"
+	RouteIDTeamAPIKeysRevoke = "page.admin.teams.apikeys.revoke"
 )
 
 // 公开页面 GET：只读页面豁免阶段一限流，csrf=none，audit=["none"]。
@@ -98,4 +103,7 @@ var (
 	TOTPSetupPostRouteMeta   = sessionWritePost(RouteIDTOTPSetupPost, "/totp/setup", httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial})
 	TOTPEnablePostRouteMeta  = sessionWritePost(RouteIDTOTPEnablePost, "/totp/enable", httpx.MetaRateLimitAuth, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial})
 	TOTPDisablePostRouteMeta = sessionWritePost(RouteIDTOTPDisablePost, "/totp/disable", httpx.MetaRateLimitAuth, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial})
+
+	ProfileAPIKeysCreateRouteMeta = sessionWritePost(RouteIDProfileAPIKeysCreate, "/profile/api-keys", httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial})
+	ProfileAPIKeysRevokeRouteMeta = sessionWritePost(RouteIDProfileAPIKeysRevoke, "/profile/api-keys/{id}/revoke", httpx.MetaRateLimitAPIDefault, []string{httpx.AuditTokenSuccess, httpx.AuditTokenDenial})
 )

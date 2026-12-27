@@ -46,6 +46,11 @@ func (d Deps) profileView(w http.ResponseWriter, r *http.Request, locale string,
 		if sec, appErr := d.Identity.SecuritySettings(r.Context()); appErr == nil {
 			vm.ShowTOTP = sec.OTPEnabled
 		}
+		section, ok := d.PersonalAPIKeysSection(r.Context(), shell.CSRF, locale, user.ID, nil, "", nil, "", nil)
+		if !ok {
+			return page.ProfileView{}, false
+		}
+		vm.APIKeys = section
 	}
 	return vm, true
 }
@@ -78,6 +83,9 @@ func profileGetHandler(d Deps) http.HandlerFunc {
 		if !ok {
 			httpx.WriteError(w, r, core.New(core.CodeInternalError), httpx.RequestID(r.Context()))
 			return
+		}
+		if token := ConsumeOneTimeAPIKeyCookie(w, r, user.ID); token != "" {
+			vm.APIKeys.Created = page.OneTimeAPIKeyCreatedView(token, locale)
 		}
 		shell, _ := d.shell(w, r, locale, i18n.T(ctx, "profile.title"))
 		d.render(ctx, w, r, http.StatusOK, page.ProfileContent(vm), page.ProfilePage(shell, vm))

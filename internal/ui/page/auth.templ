@@ -269,6 +269,9 @@ templ ProfileContent(vm ProfileView) {
 			<h2 id="profile-security-heading">{ i18n.T(ctx, "profile.security_heading") }</h2>
 			<ul class="cx-link-list">
 				<li>
+					<a href="/profile#api-keys">{ i18n.T(ctx, "nav.api_keys") }</a>
+				</li>
+				<li>
 					<a href="/totp">{ i18n.T(ctx, "profile.totp_entry") }</a>
 					<span class="cx-badge cx-badge-info">
 						if vm.TOTPState == "enabled" {
@@ -280,11 +283,8 @@ templ ProfileContent(vm ProfileView) {
 					<a class="cx-link" href="/totp">{ i18n.T(ctx, "profile.totp_manage") }</a>
 				</li>
 			</ul>
-			<div id="api-keys">
-				<h3>{ i18n.T(ctx, "nav.api_keys") }</h3>
-				<p class="cx-muted"><a href="/profile#api-keys">{ i18n.T(ctx, "nav.api_keys") }</a> · { i18n.T(ctx, "profile.api_keys_placeholder") }</p>
-			</div>
 		</section>
+		@PersonalAPIKeysFragment(vm.APIKeys)
 		<section class="cx-panel" aria-labelledby="profile-logout-heading">
 			<h2 id="profile-logout-heading">{ i18n.T(ctx, "profile.logout_heading") }</h2>
 			<div class="cx-form-actions">

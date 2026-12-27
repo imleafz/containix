@@ -230,6 +230,8 @@ type TeamDetailViewModel struct {
 	CanEdit          bool
 	CanDelete        bool
 	CanManageMembers bool
+	CanManageAPIKeys bool
+	APIKeys          APIKeySectionView
 	Notice           string
 	EditState        AuthzFormState
 	EditName         string

@@ -44,6 +44,7 @@
 | `__Host-containix_session` | 已认证会话 | `HttpOnly; Secure; SameSite=Lax; Path=/`；无 `Domain` | 会话 Cookie（不设 `Max-Age`/`Expires`）；服务端绝对 12h / 空闲 60m |
 | `__Host-containix_csrf` | CSRF token（供模板与 htmx 读取） | `Secure; SameSite=Lax; Path=/`；无 `Domain`；非 `HttpOnly` | 会话 Cookie；认证状态变化、登录、登出时轮换/清除 |
 | `__Host-containix_preauth` | 登录 MFA 预认证挑战 | `HttpOnly; Secure; SameSite=Lax; Path=/`；无 `Domain` | `Max-Age=300`；成功/失败/过期后清除 |
+| `__Host-containix_apikey_once` | 非 htmx 303 PRG 后一次性 API Key 明文展示（#65） | `HttpOnly; Secure; SameSite=Lax; Path=/`；无 `Domain`；值绑定当前用户与会话令牌 HMAC-SHA256 | `Max-Age=60`；读取即清除（`Max-Age=0` + 1970 `Expires`），登录/会话轮换/登出/无效会话同步清除；仅为浏览器 UX 级短时交付，无服务端防重放 |
 
 部署必须由外部 TLS/反向代理提供 HTTPS；本地开发允许 `http://localhost`（浏览器对 localhost 的 Secure Cookie 例外）。不得设置 `SameSite=None` 或 `Domain`。会话 Cookie 默认不持久化。
 

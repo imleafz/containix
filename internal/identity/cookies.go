@@ -100,10 +100,25 @@ func ClearCookie(w http.ResponseWriter, name string, httpOnly bool) {
 	})
 }
 
-// ClearSessionCookies 清除会话与 CSRF Cookie（无效会话/过期会话清理使用）。
+// OneTimeAPIKeyCookieName 是非 htmx 303 PRG 后一次性明文令牌展示 Cookie：
+// __Host- 前缀要求 Secure、Path=/ 且无 Domain；绑定当前用户与会话，读取即清除。
+const OneTimeAPIKeyCookieName = "__Host-containix_apikey_once"
+
+// ClearOneTimeAPIKeyCookieIfPresent 在登录/会话轮换等认证状态变化时清除残留的一次性令牌 Cookie。
+func ClearOneTimeAPIKeyCookieIfPresent(w http.ResponseWriter, r *http.Request) {
+	if r != nil {
+		if _, err := r.Cookie(OneTimeAPIKeyCookieName); err != nil {
+			return
+		}
+	}
+	ClearCookie(w, OneTimeAPIKeyCookieName, true)
+}
+
+// ClearSessionCookies 清除会话、CSRF 与一次性 API Key 令牌 Cookie（无效/过期会话清理使用）。
 func ClearSessionCookies(w http.ResponseWriter) {
 	ClearCookie(w, SessionCookieName, true)
 	ClearCookie(w, CSRFCookieName, false)
+	ClearCookie(w, OneTimeAPIKeyCookieName, true)
 }
 
 // ClearAuthCookies 清除会话、CSRF 与预认证挑战 Cookie（登出/全部登出/认证状态变化）。
