@@ -6,7 +6,6 @@ package api
 import (
 	"net/http"
 
-	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/authzadmin"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
@@ -109,9 +108,14 @@ type apiOptions struct {
 	authzAdmin   *authzadmin.Service
 }
 
-// WithAuditService 注入 AUD-01 共用 service；未注入时默认 fail-closed（503）。
+// WithAuditService 注入 AUD-01 共用 service；未注入或传入 nil 时相关处理器
+// 统一 fail-closed 返回 503 SERVICE_UNAVAILABLE。
 func WithAuditService(svc AuditService) Option {
-	return func(o *apiOptions) { o.auditService = svc }
+	return func(o *apiOptions) {
+		if svc != nil {
+			o.auditService = svc
+		}
+	}
 }
 
 // WithAuthzAdminService 注入 #59 团队/角色/环境授权/对象归属共用 service；
@@ -143,7 +147,7 @@ func RegisterWithServices(reg *httpx.Registry, identitySvc *identity.Service, se
 }
 
 func registerPublicRoutes(reg *httpx.Registry, identitySvc *identity.Service, settingsSvc *settings.Service, opts ...Option) error {
-	o := apiOptions{auditService: &audit.Service{}}
+	o := apiOptions{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
