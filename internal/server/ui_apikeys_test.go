@@ -434,7 +434,7 @@ func assertOneTimeCookie(t *testing.T, rec *httptest.ResponseRecorder) string {
 		if strings.HasPrefix(line, identity.OneTimeAPIKeyCookieName+"=") {
 			if !strings.Contains(line, "HttpOnly") || !strings.Contains(line, "Secure") ||
 				!strings.Contains(line, "SameSite=Lax") || !strings.Contains(line, "Max-Age=60") ||
-				!strings.Contains(line, "Path=/") || strings.Contains(line, "Domain=") {
+				!strings.Contains(line, "; Path=/;") || strings.Contains(line, "Domain=") {
 				t.Fatalf("one-time cookie attributes wrong: %s", line)
 			}
 			start := len(identity.OneTimeAPIKeyCookieName) + 1
@@ -667,9 +667,14 @@ func TestAPIKeyUIPRGOneTimeCookieSessionBindingAndClearing(t *testing.T) {
 	}
 	assertClearedOneTimeCookie(t, rec)
 
-	// 篡改签名与非法格式 Cookie：一律不展示且清除。
+	// 篡改签名（保证翻转末位十六进制字符，避免末位本为 0 时篡改值仍是合法 Cookie）
+	// 与非法格式 Cookie：一律不展示且清除。
+	tampered := onceValue[:len(onceValue)-1] + "0"
+	if tampered == onceValue {
+		tampered = onceValue[:len(onceValue)-1] + "1"
+	}
 	for _, bad := range []string{
-		onceValue[:len(onceValue)-1] + "0",
+		tampered,
 		token, // 无 HMAC 签名
 		"garbage",
 	} {
@@ -703,6 +708,23 @@ func TestAPIKeyUIPRGOneTimeCookieSessionBindingAndClearing(t *testing.T) {
 	logoutRec := httptest.NewRecorder()
 	f.h.ServeHTTP(logoutRec, logoutReq)
 	assertClearedOneTimeCookie(t, logoutRec)
+
+	// 登录与会话轮换路径同样清除残留一次性 Cookie。
+	loginReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/auth/login", nil)
+	loginReq.AddCookie(&http.Cookie{Name: identity.OneTimeAPIKeyCookieName, Value: logoutOnce})
+	loginRec := httptest.NewRecorder()
+	if _, appErr := f.identity.ApplyLoginResult(loginRec, loginReq,
+		identity.LoginResult{Session: &identity.Session{Token: "cnxs_" + strings.Repeat("l", 43)}}); appErr != nil {
+		t.Fatal(appErr)
+	}
+	assertClearedOneTimeCookie(t, loginRec)
+
+	rotateReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/totp/enable", nil)
+	rotateReq.AddCookie(&http.Cookie{Name: identity.OneTimeAPIKeyCookieName, Value: logoutOnce})
+	rotateRec := httptest.NewRecorder()
+	f.identity.ApplySessionRotation(rotateRec, rotateReq,
+		identity.Session{Token: "cnxs_" + strings.Repeat("r", 43)})
+	assertClearedOneTimeCookie(t, rotateRec)
 }
 
 func TestAPIKeyUIUnauthenticatedAndNonHTMXFallback(t *testing.T) {
