@@ -276,7 +276,6 @@ func newRuntime(cfg config.Config, log *slog.Logger, opts ...Option) (*runtimeDe
 	if gateServices.Authorizer == nil && so.authorizer != nil {
 		gateServices.Authorizer = so.authorizer
 	}
-
 	if gateServices.Authenticator == nil && so.identity != nil {
 		gateServices.Authenticator = so.identity
 	}

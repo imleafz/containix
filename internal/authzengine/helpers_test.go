@@ -114,17 +114,22 @@ func (f *fixture) insertTeam(id string, deleted bool) {
 
 func (f *fixture) insertRole(roleID, teamID, templateKey string, permissions []string) {
 	f.t.Helper()
+	f.insertRoleWithBuiltin(roleID, teamID, templateKey, authz.IsBuiltinTemplate(authz.TemplateKey(templateKey)), permissions)
+}
+
+func (f *fixture) insertRoleWithBuiltin(roleID, teamID, templateKey string, builtin bool, permissions []string) {
+	f.t.Helper()
 	now := f.now()
 	var teamArg any
 	if teamID != "" {
 		teamArg = teamID
 	}
-	builtin := 0
-	if authz.IsBuiltinTemplate(authz.TemplateKey(templateKey)) {
-		builtin = 1
+	builtinFlag := 0
+	if builtin {
+		builtinFlag = 1
 	}
 	f.exec(`INSERT INTO roles (id, team_id, template_key, name, description, is_builtin, created_at, updated_at)
-		VALUES (?, ?, ?, ?, '', ?, ?, ?)`, roleID, teamArg, templateKey, templateKey, builtin, now, now)
+		VALUES (?, ?, ?, ?, '', ?, ?, ?)`, roleID, teamArg, templateKey, templateKey, builtinFlag, now, now)
 	for _, perm := range permissions {
 		f.exec(`INSERT INTO role_permissions (role_id, permission) VALUES (?, ?)`, roleID, perm)
 	}

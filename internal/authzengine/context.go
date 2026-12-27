@@ -72,6 +72,7 @@ type teamChannel struct {
 	teamID     string
 	memberRole string
 	valid      bool
+	hasRole    bool
 	actions    map[string]struct{}
 }
 
@@ -381,8 +382,10 @@ func (c *AuthzContext) loadRoles(ctx context.Context) error {
 
 func applyPlatformRole(platform *platformChannel, role roleRecord) {
 	platform.roleCount++
-	if tmpl, ok := authz.LookupTemplate(authz.TemplateKey(role.templateKey)); ok {
-		if tmpl.Channel != authz.ChannelPlatform {
+	key := authz.TemplateKey(role.templateKey)
+	tmpl, knownTemplate := authz.LookupTemplate(key)
+	if role.isBuiltin {
+		if !knownTemplate || tmpl.Channel != authz.ChannelPlatform {
 			platform.valid = false
 			platform.onlyViewer = false
 			return
@@ -409,8 +412,9 @@ func applyPlatformRole(platform *platformChannel, role roleRecord) {
 		}
 		return
 	}
-	if role.isBuiltin {
-		// is_builtin=1 但模板键未知：数据损坏，fail-closed。
+	// 自定义平台角色不得复用任何内置模板键（is_builtin=0 与内置 template_key 不一致
+	// 属伪造/损坏数据，fail-closed）；也不走模板校验、不获得全局环境范围或管理员资格。
+	if knownTemplate {
 		platform.valid = false
 		platform.onlyViewer = false
 		return
@@ -429,8 +433,10 @@ func applyTeamRole(channel *teamChannel, role roleRecord) {
 	if !channel.valid {
 		return
 	}
-	if tmpl, ok := authz.LookupTemplate(authz.TemplateKey(role.templateKey)); ok {
-		if tmpl.Channel != authz.ChannelTeam {
+	key := authz.TemplateKey(role.templateKey)
+	tmpl, knownTemplate := authz.LookupTemplate(key)
+	if role.isBuiltin {
+		if !knownTemplate || tmpl.Channel != authz.ChannelTeam {
 			channel.valid = false
 			return
 		}
@@ -439,9 +445,12 @@ func applyTeamRole(channel *teamChannel, role roleRecord) {
 			return
 		}
 		addActions(channel.actions, tmpl.Permissions())
+		channel.hasRole = true
 		return
 	}
-	if role.isBuiltin {
+	// 自定义团队角色不得复用内置模板键；按普通团队权限校验（拒绝 *、平台专属动作与
+	// config:share/secret:share），不获得任何内置模板能力。
+	if knownTemplate {
 		channel.valid = false
 		return
 	}
@@ -450,6 +459,7 @@ func applyTeamRole(channel *teamChannel, role roleRecord) {
 		channel.valid = false
 		return
 	}
+	channel.hasRole = true
 	addActions(channel.actions, normalized)
 }
 

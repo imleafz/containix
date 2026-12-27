@@ -31,10 +31,12 @@
 //     对象层拒绝返回 404；未知表达式、损坏角色/密钥权限、缺失上下文一律
 //     fail-closed 拒绝。
 //   - 审计：网关已按 RouteMeta.audit=["denial"] 写拒绝/对象 404 审计，本引擎
-//     Authorize 不重复写拒绝事件；平台只读通道（仅内置 platform_viewer）的集合
-//     访问与 SSE/WS 订阅写一条 allow 审计（Outcome=allow），break-glass 允许
-//     事件由网关 elevation 阶段写 authorization.elevation_granted。审计事件只
-//     含固定原因与主体/路由上下文，不含秘密。
+//     Authorize 不重复写拒绝事件；平台只读通道（仅内置 platform_viewer）的集合/
+//     导出访问与 SSE/WS 订阅在通过 WithAuditSink 注入 sink 时写一条 allow 审计
+//     （Outcome=allow）；app.NewWithStore 当前仅默认注入授权引擎、未注入审计
+//     sink，组合根审计接线由后续集成任务处理；break-glass 允许事件由网关
+//     elevation 阶段写 authorization.elevation_granted。审计事件只含固定原因与
+//     主体/路由上下文，不含秘密。
 //   - API Key：#63 落地前本包按 api_keys 表事实只读求值（personal 密钥以 owner
 //     全通道求值并按非空 permissions 收窄；team 密钥仅走指定团队通道、权限为
 //     密钥 permissions ∩ 签发人该团队当前权限与范围，平台资源一律 403；owner

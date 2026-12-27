@@ -171,6 +171,16 @@ func (s *authzServerSeed) grant(envID, subjectType, subjectID, permission string
 		VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`, fmt.Sprintf("grant-%d", s.seq), envID, subjectType, subjectID, permission, now, now)
 }
 
+func (s *authzServerSeed) exception(envID, subjectType, subjectID, permission string, expiresAt int64) {
+	s.t.Helper()
+	now := s.now()
+	s.seq++
+	s.exec(`INSERT INTO environment_grant_exceptions
+		(id, env_id, subject_type, subject_id, permission, reason, expires_at, granted_by, revoked_at, revoked_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'server-test', ?, NULL, NULL, NULL, ?, ?)`,
+		fmt.Sprintf("exc-%d", s.seq), envID, subjectType, subjectID, permission, expiresAt, now, now)
+}
+
 func (s *authzServerSeed) ownership(envID, kind, objectID, ownerType, ownerID string) {
 	s.t.Helper()
 	now := s.now()
@@ -305,6 +315,20 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 				})); err != nil {
 					return err
 				}
+				envTags := httpx.RouteMeta{
+					ID: "api.environment.tags.get", OperationID: "getEnvironmentTags", Method: http.MethodGet,
+					Path: "/api/v1/environments/{envId}/tags", Surface: httpx.MetaSurfaceAPI,
+					Auth: httpx.MetaAuthSessionOrAPIKey, Permission: "environment:read",
+					Scope: httpx.MetaScopeEnvironment, CSRF: httpx.MetaCSRFNone,
+					Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenDenial},
+					RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
+					Idempotency: httpx.MetaIdempotencyNone,
+				}
+				if err := reg.Register(envTags, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				})); err != nil {
+					return err
+				}
 				objectDelete := httpx.RouteMeta{
 					ID: "api.demo.container.delete", OperationID: "demoContainerDelete", Method: http.MethodGet,
 					Path: "/api/v1/docker/{envId}/containers/{id}", Surface: httpx.MetaSurfaceAPI,
@@ -378,6 +402,30 @@ func TestServerRealAuthorizerAccessSurfaceProtectedRoutesAndElevation(t *testing
 		}
 		if surface.Scope != "environment" || !containsPerm(surface.Permissions, "container:read") || containsPerm(surface.Permissions, "container:create") {
 			t.Fatalf("teamOwner env access-surface data = %+v", surface)
+		}
+		// 团队只有 env read 级别：敏感 tags 页面不在访问面 allowed，后端路由 403。
+		if containsPerm(surface.Allowed, "api.environment.tags.get") {
+			t.Fatalf("sensitive tags route leaked in access-surface at read level: %v", surface.Allowed)
+		}
+		rec = authzDo(h, http.MethodGet, "/api/v1/environments/"+env1+"/tags", teamOwner, "", nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("teamOwner tags at read level = %d body=%s", rec.Code, rec.Body.String())
+		}
+		// 有效 manage 例外提升后：访问面与后端一致放行敏感页面。
+		seed.exception(env1, "team", teamA, "environment:manage", seed.now()+3_600_000)
+		rec = authzDo(h, http.MethodGet, "/api/v1/access-surface?env_id="+env1, teamOwner, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("teamOwner manage env access-surface = %d body=%s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(authzEnvelope(t, rec).Data, &surface); err != nil {
+			t.Fatal(err)
+		}
+		if !containsPerm(surface.Allowed, "api.environment.tags.get") {
+			t.Fatalf("sensitive tags route missing at manage level: %v", surface.Allowed)
+		}
+		rec = authzDo(h, http.MethodGet, "/api/v1/environments/"+env1+"/tags", teamOwner, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("teamOwner tags at manage level = %d body=%s", rec.Code, rec.Body.String())
 		}
 		for _, path := range []string{
 			"/api/v1/access-surface?env_id=" + env2,

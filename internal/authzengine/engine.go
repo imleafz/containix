@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"sort"
-	"strings"
 
 	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/core"
@@ -205,6 +204,14 @@ func (c *AuthzContext) authorizeEnvironmentMeta(ctx context.Context, r *http.Req
 				return denyNotFound()
 			}
 			return c.authorizeObjectAction(ctx, envID, ident.kind, ident.objectID, meta.Permission, required)
+		}
+		// 需要归属校验的对象动作无法识别对象身份：不得退化为仅检查环境范围+动作。
+		// 批处理/清理路径由 service 在事务前调用 AuthorizeObjects/逐项预检。
+		if actionRequiresObjectIdentity(meta.Permission) && !isBatchOrPruneObjectPath(meta.Path) {
+			if len(c.envCandidates(meta.Permission, envID, required)) == 0 {
+				return denyForbidden(nil)
+			}
+			return denyNotFound()
 		}
 	}
 	if meta.Permission == "" {
@@ -432,9 +439,12 @@ func (c *AuthzContext) accessSurfaceEnvironment(ctx context.Context, envID strin
 	}
 	allowed := false
 	set := make(map[string]struct{})
+	permissionLevels := make(map[string]authz.ScopeLevel)
+	var maxLevel authz.ScopeLevel
 	if level, ok := c.platformEnvLevel(envID); ok && !c.teamKeyOnly() && c.platform.usable() {
 		allowed = true
-		c.addEnvironmentPermissions(set, c.platform.sortedActions(), level)
+		maxLevel = maxScopeLevel(maxLevel, level)
+		c.addEnvironmentPermissions(set, permissionLevels, c.platform.sortedActions(), level)
 	}
 	for teamID, channel := range c.teams {
 		if channel == nil || !channel.usable() {
@@ -448,16 +458,36 @@ func (c *AuthzContext) accessSurfaceEnvironment(ctx context.Context, envID strin
 			continue
 		}
 		allowed = true
-		c.addEnvironmentPermissions(set, channel.sortedActions(), level)
+		maxLevel = maxScopeLevel(maxLevel, level)
+		c.addEnvironmentPermissions(set, permissionLevels, channel.sortedActions(), level)
 	}
 	return httpx.AccessSurfaceDecision{
-		HasPlatformRole: hasPlatform,
-		ScopeAllowed:    allowed,
-		Permissions:     finalizePermissionSet(set),
+		HasPlatformRole:       hasPlatform,
+		ScopeAllowed:          allowed,
+		Permissions:           finalizePermissionSet(set),
+		EnvironmentScopeLevel: maxLevel,
+		PermissionLevels:      permissionLevels,
 	}, nil
 }
 
-func (c *AuthzContext) addEnvironmentPermissions(set map[string]struct{}, actions []string, level authz.ScopeLevel) {
+func maxScopeLevel(current, candidate authz.ScopeLevel) authz.ScopeLevel {
+	if !candidate.Valid() {
+		return current
+	}
+	if !current.Valid() || candidate.Rank() > current.Rank() {
+		return candidate
+	}
+	return current
+}
+
+func recordPermissionLevel(levels map[string]authz.ScopeLevel, action string, level authz.ScopeLevel) {
+	if action == "" || !level.Valid() {
+		return
+	}
+	levels[action] = maxScopeLevel(levels[action], level)
+}
+
+func (c *AuthzContext) addEnvironmentPermissions(set map[string]struct{}, levels map[string]authz.ScopeLevel, actions []string, level authz.ScopeLevel) {
 	if !level.Valid() {
 		return
 	}
@@ -466,11 +496,13 @@ func (c *AuthzContext) addEnvironmentPermissions(set map[string]struct{}, action
 			for action := range c.key.permissions {
 				if required := ActionScopeLevel(action); required.Valid() && level.Satisfies(required) {
 					set[action] = struct{}{}
+					recordPermissionLevel(levels, action, level)
 				}
 			}
 			return
 		}
 		set[authz.Wildcard] = struct{}{}
+		recordPermissionLevel(levels, authz.Wildcard, level)
 		return
 	}
 	for _, action := range actions {
@@ -485,6 +517,7 @@ func (c *AuthzContext) addEnvironmentPermissions(set map[string]struct{}, action
 			continue
 		}
 		set[action] = struct{}{}
+		recordPermissionLevel(levels, action, level)
 	}
 }
 
@@ -510,20 +543,28 @@ func isPlatformReadAuditRoute(meta httpx.RouteMeta) bool {
 	if meta.Method != http.MethodGet && meta.Method != http.MethodHead {
 		return false
 	}
-	if strings.HasSuffix(meta.ID, ".list") {
+	// 集合/导出类只读访问按路由元数据判定（不绑定路由 id 命名）：路径末尾为字面量
+	// 段（集合、/export 等）或权限动作属于 list/export/download；单对象路径末尾为
+	// {param} 时仅在动作明确为集合读取时留痕。
+	segs := splitPath(meta.Path)
+	if len(segs) == 0 || !isParamSegment(segs[len(segs)-1]) {
 		return true
 	}
 	if meta.Permission != "" {
-		if info, ok := authz.LookupAction(meta.Permission); ok && info.Name == "list" {
-			return true
+		if info, ok := authz.LookupAction(meta.Permission); ok {
+			switch info.Name {
+			case "list", "export", "download":
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// auditPlatformReadAllow 仅在平台只读通道（仅内置 platform_viewer）访问集合或
-// SSE/WS 订阅时写一条 allow 审计；对象/权限拒绝与对象 404 审计由网关按路由
-// audit 元数据写入，此处不重复；elevation 允许事件由网关 elevation 阶段写入。
+// auditPlatformReadAllow 仅在平台只读通道（仅内置 platform_viewer）访问集合/
+// 导出或 SSE/WS 订阅且通过 WithAuditSink 注入了审计 sink 时写一条 allow 审计；
+// 对象/权限拒绝与对象 404 审计由网关按路由 audit 元数据写入，此处不重复；
+// elevation 允许事件由网关 elevation 阶段写入。
 func (c *AuthzContext) auditPlatformReadAllow(ctx context.Context, meta httpx.RouteMeta, principal httpx.Principal, viaPlatform bool) error {
 	if c == nil || c.engine == nil || c.engine.audit == nil || !viaPlatform {
 		return nil

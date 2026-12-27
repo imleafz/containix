@@ -8,66 +8,54 @@ import (
 	"github.com/imleafz/containix/internal/httpx"
 )
 
-// ActionScopeLevel 返回目录动作在环境作用域中的默认最小范围级别（安全基线 §5.3）：
-//   - list/read/logs 为 environment:read；
-//   - environment:update/create/delete/manage/claim 为 environment:manage；
-//   - 其余变更/使用/触发/exec/share 类动作为 environment:use。
-//
-// 未知动作返回空值（fail-closed，不满足任何级别）。环境标签/安全策略/文件根/
-// 授权边/例外等敏感页面即使权限为 environment:read 也要求 manage 级别，由
-// RequiredScopeLevel(RouteMeta) 结合路径统一判定。
+// ActionScopeLevel 返回目录动作在环境作用域中的默认最小范围级别（安全基线 §5.3），
+// 与 httpx.ActionEnvironmentScopeRequirement 共用同一规则（兼容导出入口）。
 func ActionScopeLevel(action string) authz.ScopeLevel {
+	return httpx.ActionEnvironmentScopeRequirement(action)
+}
+
+// RequiredScopeLevel 结合路由权限与路径判定环境/对象作用域所需的最小范围级别，
+// 与 /api/v1/access-surface 路由过滤共用 httpx.EnvironmentScopeRequirement 同一规则：
+// 敏感环境管理页面（tags/security-policy/file-roots/grants/exceptions/access）
+// 的读与写统一要求 environment:manage（优先于空权限默认 read）。
+func RequiredScopeLevel(meta httpx.RouteMeta) authz.ScopeLevel {
+	return httpx.EnvironmentScopeRequirement(meta)
+}
+
+// actionRequiresObjectIdentity 报告对象级动作是否必须有可识别的对象身份（kind+id）
+// 才能执行归属规则；node_file 等非 object_ownership 资源不在此列。读类动作
+// （list/read/logs）不按归属隐藏，也不需要对象身份。
+func actionRequiresObjectIdentity(action string) bool {
+	if actionSkipsOwnership(action) {
+		return false
+	}
 	info, ok := authz.LookupAction(action)
 	if !ok {
-		return ""
+		return true // 未知动作 fail-closed
 	}
-	switch {
-	case info.Resource == "environment":
-		switch info.Name {
-		case "list", "read":
-			return authz.ScopeLevelRead
-		default:
-			return authz.ScopeLevelManage
-		}
-	case info.Name == "list" || info.Name == "read" || info.Name == "logs":
-		return authz.ScopeLevelRead
+	switch info.Resource {
+	case "container", "image", "volume", "network", "config", "secret", "service", "project":
+		return true
+	case "environment":
+		return info.Name == "claim"
 	default:
-		return authz.ScopeLevelUse
+		return false
 	}
 }
 
-// RequiredScopeLevel 结合路由权限与路径判定环境/对象作用域所需的最小范围级别。
-// 敏感环境管理页面（tags/security-policy/file-roots/grants/exceptions/access）
-// 的读与写统一要求 environment:manage；permission 为空时默认 read。
-func RequiredScopeLevel(meta httpx.RouteMeta) authz.ScopeLevel {
-	if meta.Permission == "" {
-		return authz.ScopeLevelRead
+// isBatchOrPruneObjectPath 标记批处理/清理路径：这些端点不携带单对象 ID，对象级
+// 规则由 service 在事务前调用 AuthorizeObjects/逐项预检；路由层仅校验范围/动作。
+func isBatchOrPruneObjectPath(path string) bool {
+	segs := splitPath(path)
+	if len(segs) == 0 {
+		return false
 	}
-	if isSensitiveEnvironmentPath(meta.Path) {
-		return authz.ScopeLevelManage
+	switch segs[len(segs)-1] {
+	case "batch", "prune":
+		return true
+	default:
+		return false
 	}
-	return ActionScopeLevel(meta.Permission)
-}
-
-func isSensitiveEnvironmentPath(path string) bool {
-	segments := splitPath(path)
-	for i, seg := range segments {
-		if seg != "environments" && seg != "environment" {
-			continue
-		}
-		if i+2 >= len(segments) {
-			continue
-		}
-		// /environments/{envId}/{sub}
-		if !isParamSegment(segments[i+1]) {
-			continue
-		}
-		switch segments[i+2] {
-		case "tags", "security-policy", "file-roots", "grants", "exceptions", "access":
-			return true
-		}
-	}
-	return false
 }
 
 func splitPath(path string) []string {
@@ -225,10 +213,11 @@ func normalizeObjectKind(raw string) (string, bool) {
 	}
 }
 
-// extractObjectIdentity 从路径参数识别 object_ownership 的对象类型与 ID。
-// 显式 /objects/{kind}/{objectId} 路径在 kind 非法时返回 identified=true, valid=false
-// （按对象不存在 fail-closed 404）；Docker 资源路径仅在存在 docker 路径段时推断，
-// 避免误把 Kubernetes 同名资源段当作本地对象归属。
+// extractObjectIdentity 从路径模板参数识别 object_ownership 的对象类型与 ID。
+// 支持显式 /objects/{kind}/{objectId}、Docker 资源路径与 /environments/{envId}/
+// {resources}/{id} 等路径中的已知对象资源段；显式 kind 非法时返回 identified=true,
+// valid=false（按对象不存在 fail-closed 404）。Kubernetes 路径含命名空间层级，
+// 不映射到本地 object_ownership，交由后续专用端点/服务处理。
 func extractObjectIdentity(meta httpx.RouteMeta, r *http.Request) objectIdentity {
 	params := requestPathParams(meta, r)
 	if objectID := firstParam(params, "objectId", "object_id"); objectID != "" {
@@ -240,15 +229,10 @@ func extractObjectIdentity(meta httpx.RouteMeta, r *http.Request) objectIdentity
 		return objectIdentity{kind: kind, objectID: objectID, identified: true, valid: true}
 	}
 	segs := splitPath(meta.Path)
-	hasDocker := false
 	for _, seg := range segs {
-		if seg == "docker" {
-			hasDocker = true
-			break
+		if seg == "kubernetes" {
+			return objectIdentity{}
 		}
-	}
-	if !hasDocker {
-		return objectIdentity{}
 	}
 	for i, seg := range segs {
 		kind, ok := normalizeObjectKind(seg)

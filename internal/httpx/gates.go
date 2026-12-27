@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/core"
 )
 
@@ -138,10 +139,17 @@ const (
 )
 
 // AccessSurfaceDecision 是授权上下文对 /access-surface 的最小只读视图。
+// EnvironmentScopeLevel 与 PermissionLevels 仅用于环境作用域（选中 env_id）：
+// 前者表示任一单一通道可满足的最高环境范围级别（供无权限敏感路径检查），后者
+// 把每个有效权限表达式映射到单一通道授予该权限时的最高环境范围级别；accesssurface
+// 服务据此按路由级最小环境范围级别（与后端 RequiredScopeLevel 同一规则）过滤，
+// 避免仅凭权限集合把 environment:read 误放到要求 environment:manage 的敏感页面。
 type AccessSurfaceDecision struct {
-	HasPlatformRole bool
-	ScopeAllowed    bool
-	Permissions     []string // 有效权限表达式（可含 "*"）；nil/空表示无权限
+	HasPlatformRole       bool
+	ScopeAllowed          bool
+	Permissions           []string // 有效权限表达式（可含 "*"）；nil/空表示无权限
+	EnvironmentScopeLevel authz.ScopeLevel
+	PermissionLevels      map[string]authz.ScopeLevel
 }
 
 // Authorizer 是路由级授权与访问面决策接口（#57/#58 实现）。

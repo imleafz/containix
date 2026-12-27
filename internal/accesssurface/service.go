@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/imleafz/containix/internal/authz"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
 )
@@ -83,6 +84,9 @@ func (s Service) Resolve(ctx context.Context, principal httpx.Principal, sel htt
 			if route.Permission != "" && !permissionAllowed(permissions, route.Permission) {
 				continue
 			}
+			if sel.Kind == httpx.AccessScopeEnvironment && !environmentScopeAllows(decision, route) {
+				continue
+			}
 			if !scopeAllows(sel.Kind, route.Scope) {
 				continue
 			}
@@ -133,11 +137,44 @@ func normalizePermissions(in []string) []string {
 		if p == "" || seen[p] {
 			continue
 		}
+		if p == "*" {
+			// 防御性折叠：含通配符时有效权限集合规范为 ["*"]。
+			return []string{"*"}
+		}
 		seen[p] = true
 		out = append(out, p)
 	}
 	sort.Strings(out)
 	return out
+}
+
+// environmentScopeAllows 使用与后端 RequiredScopeLevel 相同的路由级最小环境范围
+// 级别（httpx.EnvironmentScopeRequirement）过滤环境作用域访问面：权限集合中的
+// environment:read 不能在只有 read 范围时暴露敏感环境管理页面（tags/security-policy/
+// file-roots/grants/exceptions/access 等要求 manage）。若调用方未提供环境级别元数据
+// （旧测试/自定义 Authorizer 仅返回 Permissions），保持原有仅按权限过滤的行为。
+func environmentScopeAllows(decision httpx.AccessSurfaceDecision, route httpx.RouteMeta) bool {
+	hasMetadata := decision.EnvironmentScopeLevel.Valid() || decision.PermissionLevels != nil
+	if !hasMetadata {
+		return true
+	}
+	required := httpx.EnvironmentScopeRequirement(route)
+	if !required.Valid() {
+		return false
+	}
+	if route.Permission == "" {
+		return decision.EnvironmentScopeLevel.Valid() && decision.EnvironmentScopeLevel.Satisfies(required)
+	}
+	best := authz.ScopeLevel("")
+	if level, ok := decision.PermissionLevels[route.Permission]; ok && level.Valid() {
+		best = level
+	}
+	if level, ok := decision.PermissionLevels["*"]; ok && level.Valid() {
+		if !best.Valid() || level.Rank() > best.Rank() {
+			best = level
+		}
+	}
+	return best.Valid() && best.Satisfies(required)
 }
 
 func permissionAllowed(permissions []string, required string) bool {

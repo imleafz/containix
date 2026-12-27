@@ -32,7 +32,7 @@
 - 平台通道按平台角色动作并集 + 内置三角色全局环境范围（自定义平台角色仅显式 `subject_type=user` grant/例外）；团队通道按团队分别求值（有效成员 + 该团队角色动作 + 该团队 grant/例外），不跨团队/跨通道并集；`environment:manage` 目录动作仍仅平台角色可持有，范围级别与目录动作命名空间隔离。`init()` 同理校验内置模板精确集合，损坏/未知权限表达式、`*` 用于非 `platform_admin`、API Key 权限 JSON 非法/越界一律 fail-closed 拒绝。
 - 对象层按 §5.3 判定：`list/read/logs` 不按归属隐藏；其他对象操作要求角色动作 + 环境范围 + 归属用户/所属团队/环境 manage 级别/平台通道管理者，无归属对象可用，`object_shares` 仅 reference 不授予对象操作，`:share` 需归属者/管理者，`environment:claim` 仅平台通道；缺少对象权限或对象不存在均返回 404（网关映射 `object_denied` 内部审计，可由 #66 有界丢弃）；`AuthorizeObjects` 预检任一失败整批 404，不执行副作用。
 - `elevation=required` 路由先按 permission/通道/范围授权，用户会话还须具备有效内置 `platform_admin` 角色（否则 403 不泄露细节）；API Key 在 permission 通过后由网关 elevation 阶段返回 `ELEVATION_REQUIRED`。API Key 主体由默认只读 provider 解析 `api_keys`（personal 按 owner 全通道求值并与非空 permissions 交集；team 仅指定团队通道，有效权限 = 密钥 permissions ∩ 签发人团队当前权限与范围，平台资源 403；owner 停用/移出团队/吊销/过期/团队软删除即时失效），`APIKeyProvider` 预留 #63 扩展点。
-- 审计：拒绝与对象 404 由网关按 `RouteMeta.audit=["denial"]` 写入，本引擎不重复写拒绝事件；仅内置 `platform_viewer` 平台只读通道的集合访问（`*.list`/`*:list`）与 SSE/WS 订阅经 `AuditSink` 写一条 `outcome=allow` 事件；break-glass 允许事件由网关 elevation 阶段写 `authorization.elevation_granted`。测试见[测试](../dev/testing.md)与 [门禁](../dev/gates.md)。
+- 审计：拒绝与对象 404 由网关按 `RouteMeta.audit=["denial"]` 写入，本引擎不重复写拒绝事件；仅内置 `platform_viewer` 平台只读通道的集合/导出类只读访问（按路由元数据路径/权限判定，不绑定路由 id 命名）与 SSE/WS 订阅在通过 `authzengine.WithAuditSink` 注入审计 sink 时写一条 `outcome=allow` 事件（`app.NewWithStore` 当前仅通过 `server.WithAuthorizer` 注入授权引擎，未注入审计 sink；组合根审计接线由后续集成任务处理）；break-glass 允许事件由网关 elevation 阶段写 `authorization.elevation_granted`。`AccessSurface` 环境作用域携带与后端 `RequiredScopeLevel` 同一规则的路由级最小范围级别信息，供 `internal/accesssurface` 过滤敏感环境页面。测试见[测试](../dev/testing.md)与 [门禁](../dev/gates.md)。
 
 ## 备选方案
 

@@ -22,7 +22,12 @@ func (c *AuthzContext) envCandidates(action, envID string, required authz.ScopeL
 	var out []channelCandidate
 	if level, ok := c.platformEnvLevel(envID); ok && level.Satisfies(required) {
 		if action == "" || c.platformAllowsAction(action) {
-			out = append(out, channelCandidate{platform: true, manager: true})
+			// 仅环境 manage 级别（内置平台角色全局范围映射 manage，或自定义平台角色
+			// 显式 manage grant/例外）可作为全对象管理者；use/read 级别不是管理者。
+			out = append(out, channelCandidate{
+				platform: true,
+				manager:  level.Rank() >= authz.ScopeLevelManage.Rank(),
+			})
 		}
 	}
 	for teamID, channel := range c.teams {
@@ -162,21 +167,17 @@ func (c *AuthzContext) authorizeObjectAction(ctx context.Context, envID, kind, o
 		return allowOutcome(hasPlatformCandidate(candidates))
 	}
 	for _, candidate := range candidates {
-		if candidate.platform {
-			// 平台通道管理者可管理全部对象。
-			return allowOutcome(true)
-		}
 		if candidate.manager {
-			// 环境范围 manage 级别可管理该环境内全部对象。
-			return allowOutcome(false)
+			// 环境 manage 级别（含内置平台角色全局范围映射的 manage）可管理全部对象。
+			return allowOutcome(candidate.platform)
 		}
 		switch fact.ownerType {
 		case "user":
 			if fact.ownerID == c.user.ID {
-				return allowOutcome(false)
+				return allowOutcome(candidate.platform)
 			}
 		case "team":
-			if fact.ownerID == candidate.teamID {
+			if !candidate.platform && fact.ownerID == candidate.teamID {
 				return allowOutcome(false)
 			}
 		}
@@ -235,7 +236,7 @@ func (c *AuthzContext) AuthorizeObjects(ctx context.Context, envID, kindRaw stri
 		}
 		allowed := false
 		for _, candidate := range candidates {
-			if candidate.platform || candidate.manager {
+			if candidate.manager {
 				allowed = true
 				break
 			}
@@ -243,7 +244,7 @@ func (c *AuthzContext) AuthorizeObjects(ctx context.Context, envID, kindRaw stri
 				allowed = true
 				break
 			}
-			if fact.ownerType == "team" && fact.ownerID == candidate.teamID {
+			if fact.ownerType == "team" && !candidate.platform && fact.ownerID == candidate.teamID {
 				allowed = true
 				break
 			}
@@ -255,9 +256,53 @@ func (c *AuthzContext) AuthorizeObjects(ctx context.Context, envID, kindRaw stri
 	return nil
 }
 
+type referenceChannel struct {
+	platform bool
+	teamID   string
+	level    authz.ScopeLevel
+	manager  bool
+}
+
+// referenceChannels 返回可用于对象引用判断的单一通道集合：团队通道必须自身有效、
+// 具备有效角色（hasRole）且拥有该环境 grant/例外范围；团队 API Key 仅匹配其指定
+// 团队。引用判断不得跨通道组合环境范围与对象归属/共享资格。
+func (c *AuthzContext) referenceChannels(envID string) []referenceChannel {
+	if c == nil || !c.valid || envID == "" {
+		return nil
+	}
+	var out []referenceChannel
+	if level, ok := c.platformEnvLevel(envID); ok && c.platform.usable() && !c.teamKeyOnly() {
+		out = append(out, referenceChannel{
+			platform: true,
+			level:    level,
+			manager:  level.Rank() >= authz.ScopeLevelManage.Rank(),
+		})
+	}
+	for teamID, channel := range c.teams {
+		if channel == nil || !channel.usable() || !channel.hasRole {
+			continue
+		}
+		if c.key != nil && c.key.scope == authz.APIKeyScopeTeam && c.key.teamID != teamID {
+			continue
+		}
+		level, ok := c.teamEnvLevel(teamID, envID)
+		if !ok {
+			continue
+		}
+		out = append(out, referenceChannel{
+			teamID:  teamID,
+			level:   level,
+			manager: level.Rank() >= authz.ScopeLevelManage.Rank(),
+		})
+	}
+	return out
+}
+
 // CanReferenceObject 判断主体是否可引用指定对象（object_shares 仅授予 reference）：
 // 拥有者（用户/所属团队成员）、环境管理者、归属当前用户/团队的对象，或被授予
 // reference 的用户/所属团队成员可引用；该判断不授予详情/exec/更新/删除权限。
+// 团队归属/团队共享必须由同一团队通道自身具备环境范围与有效角色，不得用其他团队
+// 的环境范围拼接。
 func (c *AuthzContext) CanReferenceObject(ctx context.Context, envID, kindRaw, objectID string) (bool, error) {
 	if c == nil || !c.valid || envID == "" || objectID == "" {
 		return false, nil
@@ -270,9 +315,15 @@ func (c *AuthzContext) CanReferenceObject(ctx context.Context, envID, kindRaw, o
 	if err != nil || !active {
 		return false, err
 	}
-	// 引用权仍在环境边界内：至少具备环境 read 范围（平台全局或所属团队 grant/例外）。
-	if len(c.envCandidates("", envID, authz.ScopeLevelRead)) == 0 {
+	channels := c.referenceChannels(envID)
+	if len(channels) == 0 {
 		return false, nil
+	}
+	// 环境 manage 级别通道（或内置平台角色全局范围映射的 manage）可管理/引用全部对象。
+	for _, channel := range channels {
+		if channel.manager {
+			return true, nil
+		}
 	}
 	fact, found, err := c.ownership(ctx, objectKey{envID: envID, kind: kind, objectID: objectID})
 	if err != nil {
@@ -284,12 +335,7 @@ func (c *AuthzContext) CanReferenceObject(ctx context.Context, envID, kindRaw, o
 	if fact.ownerType == "user" && fact.ownerID == c.user.ID {
 		return true, nil
 	}
-	if fact.ownerType == "team" && c.IsTeamMember(fact.ownerID) {
-		if c.key == nil || c.key.scope != authz.APIKeyScopeTeam || c.key.teamID == fact.ownerID {
-			return true, nil
-		}
-	}
-	if len(c.envCandidates("", envID, authz.ScopeLevelManage)) > 0 {
+	if fact.ownerType == "team" && c.teamChannelHasReferenceScope(channels, fact.ownerID) {
 		return true, nil
 	}
 	shares, err := c.objectShares(ctx, objectKey{envID: envID, kind: kind, objectID: objectID})
@@ -306,13 +352,25 @@ func (c *AuthzContext) CanReferenceObject(ctx context.Context, envID, kindRaw, o
 				return true, nil
 			}
 		case "team":
-			if c.key != nil && c.key.scope == authz.APIKeyScopeTeam && c.key.teamID != share.granteeID {
-				continue
-			}
-			if c.IsTeamMember(share.granteeID) {
+			if c.teamChannelHasReferenceScope(channels, share.granteeID) {
 				return true, nil
 			}
 		}
 	}
 	return false, nil
+}
+
+func (c *AuthzContext) teamChannelHasReferenceScope(channels []referenceChannel, teamID string) bool {
+	if teamID == "" {
+		return false
+	}
+	if c.key != nil && c.key.scope == authz.APIKeyScopeTeam && c.key.teamID != teamID {
+		return false
+	}
+	for _, channel := range channels {
+		if !channel.platform && channel.teamID == teamID && channel.level.Satisfies(authz.ScopeLevelRead) {
+			return true
+		}
+	}
+	return false
 }
