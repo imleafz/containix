@@ -50,6 +50,11 @@ func IsValidSessionToken(token string) bool {
 	return validTokenFormat(token, "cnxs_")
 }
 
+// IsValidChallengeToken 报告 token 是否为 MFA 预认证挑战令牌格式：cnxc_ + 32 字节 base64url。
+func IsValidChallengeToken(token string) bool {
+	return validTokenFormat(token, "cnxc_")
+}
+
 func validTokenFormat(token, prefix string) bool {
 	if len(token) != len(prefix)+tokenBase64URLTailLen || !strings.HasPrefix(token, prefix) {
 		return false

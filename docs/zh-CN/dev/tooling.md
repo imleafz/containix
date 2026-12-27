@@ -16,6 +16,7 @@
 | xterm.js | https://xtermjs.org/ | 6.0.0 |
 | WCAG | https://www.w3.org/TR/WCAG22/ | 2.2（AA 目标） |
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
+| TOTP 二维码编码（#51） | https://pkg.go.dev/github.com/skip2/go-qrcode · https://github.com/skip2/go-qrcode | `github.com/skip2/go-qrcode` v0.0.0-20200617195104-da1b6568686e（MIT；纯 Go、无传递依赖；2026-12-27 经 pkg.go.dev `@latest` 与官方仓库核对为最新可用版本（仓库无版本 tag，仅 pseudo-version）；[ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md)） |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | 见下文锁定版本 |
 | govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.11.0 |
@@ -63,6 +64,10 @@ Tailwind CSS 4 的官方浏览器兼容基线（Chrome 111、Safari 16.4、Firef
 ## OpenAPI 契约工具（#62）
 
 `#62` 未引入新运行时/开发依赖：`internal/contract`、`tools/openapigen` 与 `tools/openapicheck` 全部使用 Go 1.27.5 标准库（`encoding/json`、`reflect`、`go/parser`、`go/token` 等），按 [OpenAPI 3.2.1 规范](https://spec.openapis.org/oas/v3.2.1.html) 与固定方言 `https://spec.openapis.org/oas/3.2/dialect/2026-02-26` 自实现生成器、结构校验与最小响应校验器，不依赖 npm/CLI 外部校验器或网络；`mise run openapi-generate` / `openapi-check` 与双语 [API 契约规格](../specs/api-contract.md) §7 对齐。
+
+## TOTP 二维码依赖（#51）
+
+`#51` 引入 `github.com/skip2/go-qrcode`（锁定 `v0.0.0-20200617195104-da1b6568686e`；MIT；纯 Go、无传递依赖），仅用于 `internal/identity/totp.go` 的 TOTP setup 二维码生成：`qrcode.Encode(uri, qrcode.Medium, 256)` 返回 256×256 PNG 字节，再编码为 `qr_code` 的 `data:image/png;base64,...`。2026-12-27 通过官方 pkg.go.dev 页面（`@latest`，页面标注 License: MIT）与 GitHub 官方仓库/README 核对模块路径、API 与最新可用版本（仓库无版本 tag，`@latest` 解析为上述 pseudo-version，发布日期 2020-06-17）；未发现更新的版本或替代发布。版本、许可证与官方来源同时记录于 [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md) 实现注记（#51）与变更日志。
 
 ## 测试基础设施来源（#47）
 

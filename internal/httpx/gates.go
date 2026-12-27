@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/imleafz/containix/internal/core"
@@ -170,6 +171,8 @@ type Elevation struct {
 
 const (
 	sessionCookieName      = "__Host-containix_session"
+	preAuthCookieName      = "__Host-containix_preauth"
+	verifyMFARouteID       = "api.auth.verify_mfa"
 	internalTokenHeader    = "X-Containix-Internal-Token"
 	legacyAPIKeyHeader     = "X-API-Key"
 	elevationReasonHeader  = "X-Containix-Elevation-Reason"
@@ -283,6 +286,12 @@ type discard struct{}
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, handler http.Handler) {
+	// verify-mfa 的预认证 Cookie 在成功/失败/过期后都必须清除；网关在进入 handler
+	// 之前产生的 4xx（CSRF/Origin 403、限流 429 等）也要下发删除 Cookie。handler
+	// 已自行写出删除 Cookie 时包装器不重复追加。
+	if meta.ID == verifyMFARouteID {
+		w = &preAuthFailureCookieWriter{ResponseWriter: w}
+	}
 	ctx := contextWithServices(r.Context(), g.services)
 	ctx = contextWithOriginPolicy(ctx, g.origin)
 	ctx = contextWithRouteMeta(ctx, meta)
@@ -451,6 +460,51 @@ func (g *gateEnv) serve(w http.ResponseWriter, r *http.Request, meta RouteMeta, 
 
 	handler.ServeHTTP(w, r)
 }
+
+// preAuthFailureCookieWriter 为 verify-mfa 路由包装响应写入：任何 >=400 的失败
+// 响应在写出头之前追加删除 __Host-containix_preauth 的 Set-Cookie（保持
+// HttpOnly/Secure/SameSite=Lax/Path=/ 与 Max-Age<0/Expires 1970 持久化回落语义）；
+// 若 handler 已写出同名删除指令则不重复追加。仅增删 Cookie，不改状态码、缓存头或
+// 认证挑战头。
+type preAuthFailureCookieWriter struct {
+	http.ResponseWriter
+	cleared bool
+}
+
+func (w *preAuthFailureCookieWriter) clearPreAuthCookie() {
+	if w == nil || w.cleared {
+		return
+	}
+	w.cleared = true
+	for _, value := range w.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(value, preAuthCookieName+"=") {
+			return
+		}
+	}
+	http.SetCookie(w.ResponseWriter, &http.Cookie{
+		Name:     preAuthCookieName,
+		Value:    "",
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+		Expires:  time.Unix(1, 0).UTC(),
+	})
+}
+
+func (w *preAuthFailureCookieWriter) WriteHeader(code int) {
+	if code >= http.StatusBadRequest {
+		w.clearPreAuthCookie()
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *preAuthFailureCookieWriter) Write(p []byte) (int, error) {
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *preAuthFailureCookieWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func needsRouteAuthorization(meta RouteMeta) bool {
 	if meta.Permission != "" || meta.Elevation == MetaElevationRequired {

@@ -9,6 +9,7 @@ require (
 	github.com/chromedp/cdproto v0.161.4
 	github.com/chromedp/chromedp v0.24.8
 	github.com/jackc/pgx/v5 v5.14.0
+	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0

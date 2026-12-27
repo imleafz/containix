@@ -337,6 +337,210 @@ func init() {
 		Batch:      contract.BatchNone,
 	})
 
+	// AUTH-02：TOTP 双因素、预认证与管理员解绑（#51）。
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:               "TOTPCodeRequest",
+		GoType:             reflect.TypeOf(totpCodeRequest{}),
+		Description:        "TOTP 验证/启用请求体；严格 JSON，未知字段 422。",
+		DisallowAdditional: true,
+		Fields: []contract.DTOField{
+			{
+				Name: "totp_code", Type: "string",
+				Description: "6 位数字 TOTP 验证码（HMAC-SHA1/30s/±1 步）。",
+				Constraint:  contract.Constraint{Required: true, Pattern: `^[0-9]{6}$`},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:               "TOTPDisableRequest",
+		GoType:             reflect.TypeOf(totpDisableRequest{}),
+		Description:        "禁用 TOTP 请求体；需当前口令 + 有效 TOTP，严格 JSON，未知字段 422。",
+		DisallowAdditional: true,
+		Fields: []contract.DTOField{
+			{
+				Name: "current_password", Type: "string",
+				Description: "当前口令（Argon2id 验证；失败统一 401）。",
+				Constraint:  contract.Constraint{Required: true, MinLength: intPtr(1), MaxLength: intPtr(1024)},
+			},
+			{
+				Name: "totp_code", Type: "string",
+				Description: "6 位数字 TOTP 验证码。",
+				Constraint:  contract.Constraint{Required: true, Pattern: `^[0-9]{6}$`},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:               "AuthVerifyMFARequest",
+		GoType:             reflect.TypeOf(authVerifyMFARequest{}),
+		Description:        "POST /api/v1/auth/verify-mfa 请求体；challenge_token 可选（缺省读取 __Host-containix_preauth Cookie），严格 JSON，未知字段 422。",
+		DisallowAdditional: true,
+		Fields: []contract.DTOField{
+			{
+				Name: "challenge_token", Type: "string",
+				Description: "mfa_login 预认证挑战令牌（cnxc_ + 32 字节 base64url，48 字符）；与 Cookie 同时存在时必须一致。",
+				Constraint:  contract.Constraint{Required: false, MinLength: intPtr(48), MaxLength: intPtr(48), Pattern: `^cnxc_[A-Za-z0-9_-]{43}$`},
+			},
+			{
+				Name: "totp_code", Type: "string",
+				Description: "6 位数字 TOTP 验证码；错误不消耗挑战且原子递增 attempts，5 次后挑战失效。",
+				Constraint:  contract.Constraint{Required: true, Pattern: `^[0-9]{6}$`},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "TOTPSetupData",
+		GoType:      reflect.TypeOf(totpSetupDataDTO{}),
+		Description: "TOTP setup 成功 data：secret/otpauth_uri/qr_code 仅在本次响应返回一次，响应带 Cache-Control: no-store，绝不写日志/审计。",
+		Fields: []contract.DTOField{
+			{
+				Name: "secret", Type: "string",
+				Description: "20 字节随机 secret 的无填充 base32 展示（32 字符）。",
+				Constraint:  contract.Constraint{Required: true, MinLength: intPtr(32), MaxLength: intPtr(32), Pattern: `^[A-Z2-7]{32}$`},
+			},
+			{
+				Name: "otpauth_uri", Type: "string",
+				Description: "otpauth://totp/Containix:<email>?secret=...&issuer=Containix&algorithm=SHA1&digits=6&period=30。",
+				Constraint:  contract.Constraint{Required: true, Pattern: `^otpauth://totp/`},
+			},
+			{
+				Name: "qr_code", Type: "string",
+				Description: "二维码 PNG 的 data URI（data:image/png;base64,...）。",
+				Constraint:  contract.Constraint{Required: true, Pattern: `^data:image/png;base64,`},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "TOTPVerifyData",
+		GoType:      reflect.TypeOf(totpVerifyDataDTO{}),
+		Description: "TOTP verify 成功 data：验证码校验结果与当前启用状态（不消费验证码/不改库）。",
+		Fields: []contract.DTOField{
+			{Name: "valid", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{Name: "enabled", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{
+				Name: "confirmed_at", Type: "string",
+				Constraint: contract.Constraint{Required: true, Nullable: true, Format: "date-time", Pattern: contract.RFC3339MillisPattern},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "TOTPStatusData",
+		GoType:      reflect.TypeOf(totpStatusDataDTO{}),
+		Description: "TOTP 启用/禁用成功 data：enabled 与 confirmed_at（未启用为 null）；会话与 CSRF Cookie 已轮换。",
+		Fields: []contract.DTOField{
+			{Name: "enabled", Type: "boolean", Constraint: contract.Constraint{Required: true}},
+			{
+				Name: "confirmed_at", Type: "string",
+				Constraint: contract.Constraint{Required: true, Nullable: true, Format: "date-time", Pattern: contract.RFC3339MillisPattern},
+			},
+		},
+	})
+	contract.MustRegisterDTO(contract.DTODefinition{
+		Name:        "AuthVerifyMFAData",
+		GoType:      reflect.TypeOf(authVerifyMFADataDTO{}),
+		Description: "verify-mfa 成功 data：返回新会话对应的用户安全公开对象；会话与 CSRF Cookie 已轮换，预认证 Cookie 已清除。",
+		Fields: []contract.DTOField{
+			{Name: "user", Ref: "AuthUser", Constraint: contract.Constraint{Required: true}},
+		},
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/totp/setup",
+		Summary:     "生成待确认 TOTP secret 与二维码",
+		Description: "已认证会话（CSRF）生成 20 字节随机 secret，经 #41 v1 信封加密存于 user_totp.secret_encrypted（上下文 containix:v1:user_totp.secret_encrypted:<user_id>）并返回 secret/otpauth_uri/qr_code 一次（Cache-Control: no-store）。security.otp_enabled=false 返回 403 FEATURE_DISABLED；已启用 TOTP 时重复 setup 返回 409 TOTP_ALREADY_ENABLED；未启用存在待确认 secret 时覆盖并清空 confirmed_at。",
+		Tags:        []string{"totp"},
+		Success:     contract.ResponseSpec{Content: contract.EnvelopeContent("TOTPSetupData")},
+		Pagination:  contract.PaginationNone,
+		Batch:       contract.BatchNone,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/totp/verify",
+		Summary:     "校验 TOTP 验证码（注册确认）",
+		Description: "已认证会话（CSRF，认证档限流）校验 6 位 TOTP 验证码并返回 valid/enabled/confirmed_at 状态；仅校验不消费验证码/不改库；格式非法 422，验证码错误 401，security.otp_enabled=false 返回 403 FEATURE_DISABLED。",
+		Tags:        []string{"totp"},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "TOTP 校验请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("TOTPCodeRequest")},
+			},
+		},
+		Success:      contract.ResponseSpec{Content: contract.EnvelopeContent("TOTPVerifyData")},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: authMaxBodyBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/totp/enable",
+		Summary:     "启用 TOTP 并轮换会话",
+		Description: "已认证会话（CSRF，认证档限流）提交有效 6 位 TOTP 验证码：置 enabled=1、confirmed_at=now、写入 last_used_at 拒绝重放；递增 session_generation、吊销全部旧会话（totp_changed）并签发全新会话与 CSRF Cookie；写审计 auth.totp.enabled。security.otp_enabled=false 403 FEATURE_DISABLED；已启用 409 TOTP_ALREADY_ENABLED；验证码错误/重放 401。",
+		Tags:        []string{"totp"},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "TOTP 启用请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("TOTPCodeRequest")},
+			},
+		},
+		Success:      contract.ResponseSpec{Content: contract.EnvelopeContent("TOTPStatusData")},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: authMaxBodyBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/totp/disable",
+		Summary:     "禁用 TOTP 并轮换会话",
+		Description: "已认证会话（CSRF，认证档限流）校验当前口令 + 有效 TOTP（重放保护）：删除 user_totp 行、递增 session_generation、吊销全部旧会话（totp_changed）并签发全新会话与 CSRF Cookie；写审计 auth.totp.disabled。security.otp_enabled=false 403 FEATURE_DISABLED；字段非法 422；口令或验证码错误 401。",
+		Tags:        []string{"totp"},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "TOTP 禁用请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("TOTPDisableRequest")},
+			},
+		},
+		Success:      contract.ResponseSpec{Content: contract.EnvelopeContent("TOTPStatusData")},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: authMaxBodyBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodPost,
+		Path:        "/api/v1/auth/verify-mfa",
+		Summary:     "完成登录 MFA 预认证",
+		Description: "公开预认证表单（CSRF/Origin，认证档限流）：校验 mfa_login 预认证挑战（Cookie/字段，5 分钟、最多 5 次）与 TOTP；TOTP 错误不消耗挑战并原子递增 attempts（条件更新），5 次后失效；仅正确时条件消费挑战、更新 last_used_at，创建全新会话（single_session 先吊销旧会话）、轮换会话/CSRF Cookie 并清除预认证 Cookie；挑战不可跨会话复用，改密/重置前签发的挑战失效；security.otp_enabled=false 返回 403 FEATURE_DISABLED。",
+		Tags:        []string{"auth"},
+		RequestBody: &contract.RequestBodySpec{
+			Description: "MFA 校验请求体（严格 JSON；未知字段 422；请求体上限 64 KiB）。",
+			Required:    true,
+			Content: map[string]contract.MediaTypeSpec{
+				"application/json": {Schema: contract.Ref("AuthVerifyMFARequest")},
+			},
+		},
+		Success:      contract.ResponseSpec{Content: contract.EnvelopeContent("AuthVerifyMFAData")},
+		Pagination:   contract.PaginationNone,
+		Batch:        contract.BatchNone,
+		MaxBodyBytes: authMaxBodyBytes,
+	})
+	contract.MustRegister(contract.OperationDescriptor{
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/users/{id}/totp",
+		Summary:     "管理员解绑用户 TOTP",
+		Description: "需平台 user:update（会话 + CSRF）；不受 security.otp_enabled 限制，可清理已启用或待确认 TOTP 行并写强制审计 auth.totp.admin_reset；删除 user_totp、递增 session_generation、吊销全部会话（totp_admin_reset），不签发新会话；目标不存在/已删除 404，无 TOTP 行时幂等 204。",
+		Tags:        []string{"totp"},
+		Parameters: []contract.Parameter{
+			{Name: "id", In: "path", Required: true, Schema: contract.Schema{"type": "string", "pattern": contract.UUIDv7Pattern}},
+		},
+		SuccessStatus: http.StatusNoContent,
+		Success: contract.ResponseSpec{
+			Description: "No Content",
+		},
+		Pagination: contract.PaginationNone,
+		Batch:      contract.BatchNone,
+	})
+
 	// AUTH-03/AUTH-12：个人资料、自助改密与头像（#52）。
 	contract.MustRegisterDTO(contract.DTODefinition{
 		Name:               "ProfileUpdateRequest",

@@ -16,6 +16,7 @@ Before changing a dependency, framework API, configuration or action, consult th
 | xterm.js | https://xtermjs.org/ | 6.0.0 |
 | WCAG | https://www.w3.org/TR/WCAG22/ | 2.2 (AA target) |
 | chromedp | https://pkg.go.dev/github.com/chromedp/chromedp | 0.24.8 |
+| TOTP QR encoding (#51) | https://pkg.go.dev/github.com/skip2/go-qrcode · https://github.com/skip2/go-qrcode | `github.com/skip2/go-qrcode` v0.0.0-20200617195104-da1b6568686e (MIT; pure Go, no transitive dependencies; verified on 2026-12-27 via pkg.go.dev `@latest` and the official repository as the latest available version (no version tags in the repo, pseudo-version only); [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md)) |
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.2.1 |
 | GitHub Actions | https://docs.github.com/actions | see pinned versions below |
 | govulncheck | https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck | 1.11.0 |
@@ -63,6 +64,10 @@ Context7 was unavailable in this environment, so library API details must still 
 ## OpenAPI contract tooling (#62)
 
 `#62` adds no new runtime or development dependency: `internal/contract`, `tools/openapigen` and `tools/openapicheck` use only the Go 1.27.5 standard library (`encoding/json`, `reflect`, `go/parser`, `go/token`, etc.) to implement the generator, structural checker and minimal response validator against [OpenAPI 3.2.1](https://spec.openapis.org/oas/v3.2.1.html) with the fixed dialect `https://spec.openapis.org/oas/3.2/dialect/2026-02-26`; no external npm/CLI validator or network access is required. `mise run openapi-generate` / `openapi-check` and bilingual [API Contract](../specs/api-contract.md) §7 stay aligned.
+
+## TOTP QR dependency (#51)
+
+`#51` introduces `github.com/skip2/go-qrcode` (pinned to `v0.0.0-20200617195104-da1b6568686e`; MIT; pure Go with no transitive dependencies), used only by `internal/identity/totp.go` to generate the TOTP setup QR code: `qrcode.Encode(uri, qrcode.Medium, 256)` returns 256x256 PNG bytes, which are encoded as the `qr_code` `data:image/png;base64,...` value. On 2026-12-27 the module path, API and latest available version were verified against the official pkg.go.dev page (`@latest`; page lists License: MIT) and the official GitHub repository/README (the repository publishes no version tags, so `@latest` resolves to the pseudo-version above, published 2020-06-17); no newer release or replacement was found. The version, license and official sources are also recorded in the [ADR 0016](../adr/0016-authentication-sessions-and-api-keys.md) implementation note (#51) and changelog.
 
 ## Test infrastructure sources (#47)
 

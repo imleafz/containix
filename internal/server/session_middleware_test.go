@@ -69,28 +69,13 @@ func newProtectedFixture(t *testing.T, configure func(*config.Config), identityO
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte("<p>protected-ok</p>"))
 	})
-	verifyMFAMeta := httpx.RouteMeta{
-		ID: "api.auth.verify_mfa_test", OperationID: "verifyMfaTest", Method: http.MethodPost, Path: "/api/v1/auth/verify-mfa",
-		Surface: httpx.MetaSurfaceAPI, Auth: httpx.MetaAuthPublic, Scope: httpx.MetaScopeSelf,
-		CSRF: httpx.MetaCSRFRequired, Elevation: httpx.MetaElevationNone, Audit: []string{httpx.AuditTokenAuth},
-		RateLimit: httpx.MetaRateLimitAuth, Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
-	}
-	verifyMFAHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p, ok := httpx.PrincipalFromContext(r.Context()); ok && p.Authenticated() {
-			t.Errorf("verify-mfa placeholder must be anonymous, got principal %+v", p)
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
 	h, err := server.NewHandler(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		server.WithAssets(testUIAssets()), server.WithIdentity(svc),
 		server.WithRouteSetup(func(reg *httpx.Registry) error {
 			if err := reg.Register(pageMeta, protectedHandler); err != nil {
 				return err
 			}
-			if err := reg.Register(fragmentMeta, protectedHandler); err != nil {
-				return err
-			}
-			return reg.Register(verifyMFAMeta, verifyMFAHandler)
+			return reg.Register(fragmentMeta, protectedHandler)
 		}))
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -401,13 +386,15 @@ func TestMFALoginClearsExistingSessionAndUsesPreAuthCSRF(t *testing.T) {
 	if newCSRF == nil || newCSRF.Value == oldCSRF || !identity.ValidCSRFTokenFormat(newCSRF.Value) {
 		t.Fatalf("MFA branch did not rotate preauth CSRF: %+v", newCSRF)
 	}
-	// 清除后的 Cookie 集合（无会话、含新预认证 CSRF）访问公开 verify-mfa：按 double-submit 通过。
-	rec = doPost("/api/v1/auth/verify-mfa", `{"code":"123456"}`, newCSRF.Value, nextCookies)
-	if rec.Code != http.StatusNoContent {
+	// 清除后的 Cookie 集合（无会话、含新预认证 CSRF）访问公开 verify-mfa：按 double-submit
+	// 通过网关 CSRF 到达真实 handler；fixture 无密钥环且 user_totp 为占位密文，按 fail-closed
+	// 返回 500 而不是 403 CSRF。
+	rec = doPost("/api/v1/auth/verify-mfa", `{"totp_code":"123456"}`, newCSRF.Value, nextCookies)
+	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("verify-mfa with cleared session + new preauth CSRF = %d body=%s", rec.Code, rec.Body.String())
 	}
 	// 若仍携带旧会话 Cookie，同一新预认证 CSRF 会被旧会话按派生 HMAC 校验而拒绝（回归确认冲突场景）。
-	rec = doPost("/api/v1/auth/verify-mfa", `{"code":"123456"}`, newCSRF.Value,
+	rec = doPost("/api/v1/auth/verify-mfa", `{"totp_code":"123456"}`, newCSRF.Value,
 		append(nextCookies, &http.Cookie{Name: identity.SessionCookieName, Value: oldSession}))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("verify-mfa with stale session cookie = %d body=%s", rec.Code, rec.Body.String())

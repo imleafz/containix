@@ -35,6 +35,7 @@ type serviceConfig struct {
 	kdfConcurrency int
 	avatar         AvatarStore
 	totp           TOTPVerifier
+	builtinTOTP    bool
 }
 
 // Option 配置 Service。
@@ -58,7 +59,7 @@ func WithSecuritySettingsProvider(p SecuritySettingsProvider) Option {
 	}
 }
 
-// WithMFAEvaluator 覆盖 MFA 需求判定实现（#51 可注入正式判定）。
+// WithMFAEvaluator 覆盖 MFA 需求判定实现（默认 StoreMFAEvaluator 读取 user_totp.enabled）。
 func WithMFAEvaluator(e MFAEvaluator) Option {
 	return func(c *serviceConfig) {
 		if e != nil {
@@ -104,13 +105,22 @@ func WithAvatarStore(s AvatarStore) Option {
 	}
 }
 
-// WithTOTPVerifier 注入 TOTP 校验实现（#51 TOTP 服务落地后由组合根注入）。
-// 未注入且 security.otp_enabled=true 且用户已启用 TOTP 时，自助改密按 503 fail-closed。
+// WithTOTPVerifier 注入 TOTP 校验实现（生产组合根可通过 WithBuiltinTOTPVerifier
+// 使用同包实现，或注入自定义 TOTPVerifier）；未注入且 security.otp_enabled=true
+// 且用户已启用 TOTP 时，自助改密按 503 fail-closed。
 func WithTOTPVerifier(v TOTPVerifier) Option {
 	return func(c *serviceConfig) {
 		if v != nil {
 			c.totp = v
 		}
+	}
+}
+
+// WithBuiltinTOTPVerifier 将 Service 自身的 TOTP 校验实现注入为 TOTPVerifier
+// （生产组合根与启用 TOTP 的测试使用；未注入其他自定义 verifier 时生效）。
+func WithBuiltinTOTPVerifier() Option {
+	return func(c *serviceConfig) {
+		c.builtinTOTP = true
 	}
 }
 
@@ -194,6 +204,9 @@ func New(db store.DB, suite crypto.CryptoSuite, opts ...Option) (*Service, error
 		return nil, errors.New("identity: empty dummy password hash")
 	}
 	s.dummy = dummy
+	if s.totp == nil && cfg.builtinTOTP {
+		s.totp = s
+	}
 	return s, nil
 }
 

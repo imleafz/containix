@@ -85,7 +85,10 @@ func NewWithStore(cfg config.Config, log *slog.Logger, st *store.Store, opts ...
 	// 认证服务通过 settings.Service 读取并校验 security.* 开关（单一事实源；
 	// 缺失行默认全 false，读取失败/损坏文档 fail-closed 503）；头像存储未注入时
 	// 头像端点 503 fail-closed。
-	identityOpts := []identity.Option{identity.WithSecuritySettingsProvider(settingsSvc)}
+	identityOpts := []identity.Option{
+		identity.WithSecuritySettingsProvider(settingsSvc),
+		identity.WithBuiltinTOTPVerifier(),
+	}
 	if avatarStore != nil {
 		identityOpts = append(identityOpts, identity.WithAvatarStore(avatarStore))
 	}
