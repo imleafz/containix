@@ -566,6 +566,46 @@ func (b *Browser) Sleep(d time.Duration) {
 	b.Do(chromedp.Sleep(d))
 }
 
+// WaitForPageReload 执行 trigger 触发的整页导航，并等待新文档加载完成、小助手就绪。
+// 旧文档被打上一次性的页面标记，只有离开旧文档且新文档 readyState=complete、
+// dataset.uiReady=true 时才返回；相比仅检查可能与旧文档相同的 lang/theme 或固定 sleep，
+// 可确定性避免后续 Navigate 与进行中的偏好重载竞争（net::ERR_ABORTED）。
+func (b *Browser) WaitForPageReload(trigger func()) {
+	b.T.Helper()
+	token := fmt.Sprintf("cx-reload-%d", time.Now().UnixNano())
+	if !b.EvalBool(fmt.Sprintf(`(() => { window.__cxPageSentinel = %q; return true; })()`, token)) {
+		b.T.Fatal("failed to install page reload sentinel")
+	}
+	if trigger != nil {
+		trigger()
+	}
+	b.WaitPredicate(fmt.Sprintf(`window.__cxPageSentinel !== %q && document.readyState === 'complete' && document.documentElement.dataset.uiReady === 'true'`, token))
+}
+
+// Cookie 返回当前页面可见的指定 Cookie 值（含 HttpOnly）；不存在时返回空字符串。
+func (b *Browser) Cookie(name string) string {
+	b.T.Helper()
+	ctx, cancel := b.ActionContext()
+	defer cancel()
+	var value string
+	if err := chromedp.Do(ctx, chromedp.Func(func(ctx context.Context, target *chromedp.Target) error {
+		res, err := cdp.Call(ctx, target, network.GetCookies, network.GetCookiesParams{})
+		if err != nil {
+			return err
+		}
+		for _, c := range res.Cookies {
+			if c != nil && c.Name == name {
+				value = c.Value
+				break
+			}
+		}
+		return nil
+	})); err != nil {
+		b.T.Fatalf("get cookie %q: %v", name, err)
+	}
+	return value
+}
+
 // Click 点击 CSS 选择器匹配的元素。
 func (b *Browser) Click(selector string) {
 	b.T.Helper()

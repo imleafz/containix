@@ -9,6 +9,7 @@ import (
 	"github.com/imleafz/containix/internal/audit"
 	"github.com/imleafz/containix/internal/core"
 	"github.com/imleafz/containix/internal/httpx"
+	"github.com/imleafz/containix/internal/i18n"
 	"github.com/imleafz/containix/internal/server"
 )
 
@@ -125,15 +126,26 @@ func TestAuditLogsFlow(t *testing.T) {
 	}
 
 	b := NewBrowser(t)
-	// 首页公开，先设置测试会话 Cookie 并显式切到 en（本机 Chrome 默认可能是 zh-CN），再进入受保护页面。
+	// 首页公开，先设置测试会话 Cookie 并显式切到 en（Chrome 默认 Accept-Language 可能是 en-US
+	// 或 zh-CN，lang 不能作为切换完成的判据），等待偏好重载完成后再进入受保护页面。
 	b.Navigate(f.URL + "/")
 	b.WaitVisible("h1")
 	b.WaitPredicate(`document.documentElement.dataset.uiReady === 'true'`)
 	if !b.EvalBool(`(() => { document.cookie = 'e2e_session=operator; Path=/'; return true; })()`) {
 		t.Fatal("failed to set operator session cookie")
 	}
-	b.EvalBool(`(() => { const s = document.querySelector('#pref-locale'); s.value = 'en'; s.dispatchEvent(new Event('change', {bubbles: true})); return true; })()`)
+	b.WaitForPageReload(func() {
+		if !b.EvalBool(`(() => { const s = document.querySelector('#pref-locale'); s.value = 'en'; s.dispatchEvent(new Event('change', {bubbles: true})); return true; })()`) {
+			t.Fatal("failed to trigger locale en change")
+		}
+	})
+	if got := b.Cookie(i18n.CookieName); got != "en" {
+		t.Fatalf("locale cookie = %q, want en", got)
+	}
 	b.WaitPredicate(`document.documentElement.lang === 'en'`)
+	if enSkip := b.Text(".cx-skip-link"); enSkip != "Skip to main content" {
+		t.Fatalf("en skip link = %q", enSkip)
+	}
 
 	b.Navigate(f.URL + "/audit-logs")
 	b.WaitVisible("#audit-logs-table")
@@ -184,7 +196,8 @@ func TestAuditLogsFlow(t *testing.T) {
 	}
 	b.SetValue("#audit-logs-filter-occurred_from", "")
 	b.Click(`#audit-logs-filter button[type="submit"]`)
-	b.WaitPredicate(`document.querySelectorAll('#audit-logs-table tbody tr').length === 3 && (document.querySelector('#audit-logs-filter-errors')?.textContent || '').trim() === ''`)
+	// 等待 htmx 成功交换及其 after:swap 焦点/ARIA 清理全部生效，避免捕获交换与回调之间的中间态。
+	b.WaitPredicate(`document.querySelectorAll('#audit-logs-table tbody tr').length === 3 && (document.querySelector('#audit-logs-filter-errors')?.textContent || '').trim() === '' && document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-invalid') !== 'true'`)
 	if b.EvalBool(`document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-invalid') === 'true'`) {
 		t.Fatal("stale aria-invalid after successful filter")
 	}
@@ -209,7 +222,7 @@ func TestAuditLogsFlow(t *testing.T) {
 	b.SetValue("#audit-logs-filter-occurred_from", "")
 	b.EvalBool(`(() => { window.__auditNoReload = true; return true; })()`)
 	b.Click(`#audit-logs-filter button[type="submit"]`)
-	b.WaitPredicate(`document.querySelectorAll('#audit-logs-table tbody tr').length === 3 && (document.querySelector('#audit-logs-filter-errors')?.textContent || '').trim() === ''`)
+	b.WaitPredicate(`document.querySelectorAll('#audit-logs-table tbody tr').length === 3 && (document.querySelector('#audit-logs-filter-errors')?.textContent || '').trim() === '' && document.querySelector('#audit-logs-filter-occurred_from')?.getAttribute('aria-invalid') !== 'true' && !document.querySelector('#audit-logs-filter-occurred_from-error')`)
 	if !b.EvalBool(`window.__auditNoReload === true`) {
 		t.Fatal("full-page 422 correction reloaded page instead of htmx update")
 	}
