@@ -459,6 +459,9 @@ func (d *Document) validateSSEItems(itemSchema Schema, body []byte) error {
 	dataLines := []string{}
 	flush := func() error {
 		if len(dataLines) == 0 {
+			// 空行始终清空事件缓冲（即使该事件没有 data 行，也不污染下一事件）。
+			event = map[string]any{}
+			dataLines = nil
 			return nil
 		}
 		events++

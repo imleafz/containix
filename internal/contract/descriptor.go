@@ -226,9 +226,15 @@ func SecurityMatchesAuth(security []map[string][]string, auth httpx.MetaAuth, pa
 		if len(alt) != len(want[i]) {
 			return false
 		}
-		for name := range want[i] {
-			if _, ok := alt[name]; !ok {
+		for name, wantScopes := range want[i] {
+			gotScopes, ok := alt[name]
+			if !ok || len(gotScopes) != len(wantScopes) {
 				return false
+			}
+			for j := range wantScopes {
+				if gotScopes[j] != wantScopes[j] {
+					return false
+				}
 			}
 		}
 	}

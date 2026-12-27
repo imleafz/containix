@@ -67,13 +67,14 @@ type Constraint struct {
 
 // DTOField 是注册 DTO 的单个字段描述。
 type DTOField struct {
-	Name        string // JSON 字段名（lower_snake_case）
-	Type        string // string|integer|number|boolean|object|array
-	Constraint  Constraint
-	Description string
-	Fields      []DTOField // Type=object 时的嵌套字段
-	Ref         string     // 非空时直接引用已注册组件 Schema
-	ItemsRef    string     // Type=array 时数组元素的组件 Schema 引用
+	Name               string // JSON 字段名（lower_snake_case）
+	Type               string // string|integer|number|boolean|object|array
+	Constraint         Constraint
+	Description        string
+	Fields             []DTOField // Type=object 时的嵌套字段
+	Ref                string     // 非空时直接引用已注册组件 Schema
+	ItemsRef           string     // Type=array 时数组元素的组件 Schema 引用
+	DisallowAdditional bool       // Type=object 时是否禁止嵌套对象的未知字段（零值=允许）
 }
 
 // DTODefinition 是显式描述的资源 DTO Schema；支持 reflect 校验 Go 类型字段存在性。
@@ -182,7 +183,7 @@ func buildDTOFields(fields []DTOField, disallowAdditional bool) (Schema, error) 
 		case f.Ref != "":
 			s = Ref(f.Ref)
 		case f.Type == "object":
-			nested, err := buildDTOFields(f.Fields, true)
+			nested, err := buildDTOFields(f.Fields, f.DisallowAdditional)
 			if err != nil {
 				return nil, fmt.Errorf("field %s: %w", f.Name, err)
 			}

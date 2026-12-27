@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -420,6 +421,83 @@ func scimRouteMeta(id, op, method, path string) httpx.RouteMeta {
 		Elevation: httpx.MetaElevationNone, Audit: []string{"none"},
 		RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone,
 		Idempotency: httpx.MetaIdempotencyNone,
+	}
+}
+
+// TestSCIMErrorResponsesDefaultPassesCheckDocument 验证文档推荐的
+// StatusOverrides: contract.SCIMErrorResponses() 覆盖全部通用错误码（含 428/502/507）
+// 且生成的 SCIM 列表/详情/写契约通过 openapicheck。
+func TestSCIMErrorResponsesDefaultPassesCheckDocument(t *testing.T) {
+	routes := []httpx.RouteMeta{
+		scimRouteMeta("api.scim.users.list", "listSCIMUsers", "GET", "/api/v1/scim/v2/Users"),
+		scimRouteMeta("api.scim.users.get", "getSCIMUser", "GET", "/api/v1/scim/v2/Users/{id}"),
+		scimRouteMeta("api.scim.users.create", "createSCIMUser", "POST", "/api/v1/scim/v2/Users"),
+	}
+	r := contract.NewRegistry()
+	scimErrors := contract.SCIMErrorResponses()
+	if len(scimErrors) != len(contract.CommonErrorStatuses) {
+		t.Fatalf("SCIMErrorResponses() covers %d statuses, want %d", len(scimErrors), len(contract.CommonErrorStatuses))
+	}
+	for _, status := range []int{428, 502, 507} {
+		spec, ok := scimErrors[status]
+		if !ok {
+			t.Fatalf("SCIMErrorResponses() missing status %d", status)
+		}
+		if spec.Headers["X-Request-Id"] == nil || (status == 401 && spec.Headers["WWW-Authenticate"] == nil) {
+			t.Fatalf("SCIM error %d missing required headers: %+v", status, spec.Headers)
+		}
+	}
+	if scimErrors[401].Headers["WWW-Authenticate"] == nil {
+		t.Fatal("SCIM 401 error must carry WWW-Authenticate Bearer challenge")
+	}
+
+	scimContent := map[string]contract.MediaTypeSpec{
+		"application/scim+json": {Schema: contract.Ref("SCIMListResponse")},
+	}
+	r.MustRegister(contract.OperationDescriptor{
+		Method: "GET", Path: "/api/v1/scim/v2/Users",
+		Parameters: []contract.Parameter{
+			{Name: "startIndex", In: "query", Schema: contract.Schema{"type": "integer", "minimum": 1}},
+			{Name: "count", In: "query", Schema: contract.Schema{"type": "integer", "minimum": 0, "maximum": 200}},
+		},
+		Success:         contract.ResponseSpec{Content: scimContent},
+		StatusOverrides: scimErrors,
+		Pagination:      contract.PaginationSCIM, Batch: contract.BatchNone,
+	})
+	r.MustRegister(contract.OperationDescriptor{
+		Method: "GET", Path: "/api/v1/scim/v2/Users/{id}",
+		Success:         contract.ResponseSpec{Content: scimContent},
+		StatusOverrides: scimErrors,
+		Pagination:      contract.PaginationNone, Batch: contract.BatchNone,
+	})
+	r.MustRegister(contract.OperationDescriptor{
+		Method: "POST", Path: "/api/v1/scim/v2/Users", SuccessStatus: 201,
+		RequestBody:     &contract.RequestBodySpec{Content: scimContent},
+		Success:         contract.ResponseSpec{Content: scimContent},
+		StatusOverrides: scimErrors,
+		Pagination:      contract.PaginationNone, Batch: contract.BatchNone,
+	})
+	docBytes, err := r.BuildDocument(routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := CheckDocument(docBytes, routes); len(problems) != 0 {
+		t.Fatalf("generated SCIM contract must pass openapicheck: %v", problems)
+	}
+	// 逐个错误状态确认均指向 SCIMError 而非 ErrorEnvelope。
+	var parsed map[string]any
+	if err := json.Unmarshal(docBytes, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range contract.CommonErrorStatuses {
+		op := opOf(parsed, "/api/v1/scim/v2/Users/{id}", "get")
+		resp, _ := asMap(op["responses"].(map[string]any)[strconv.Itoa(status)])
+		if !schemaContainsRef(resp, "#/components/schemas/SCIMError") {
+			t.Fatalf("SCIM status %d does not reference SCIMError: %+v", status, resp)
+		}
+		if schemaContainsRef(resp, "#/components/schemas/ErrorEnvelope") {
+			t.Fatalf("SCIM status %d must not reference ErrorEnvelope", status)
+		}
 	}
 }
 

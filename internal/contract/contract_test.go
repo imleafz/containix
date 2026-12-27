@@ -3,6 +3,7 @@ package contract_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -476,6 +477,96 @@ func TestUnknownResponseFieldsAllowed(t *testing.T) {
 	closed, _ := isolated.SchemaOf("ClosedDTO")
 	if closed["additionalProperties"] != false {
 		t.Fatalf("expected additionalProperties=false when explicitly disallowed, got %v", closed)
+	}
+}
+
+func TestNestedDTOAdditionalProperties(t *testing.T) {
+	newDoc := func(disallowNested bool) (*contract.Document, string) {
+		r := contract.NewRegistry()
+		type sample struct {
+			Nested map[string]string `json:"nested"`
+		}
+		if err := r.RegisterDTO(contract.DTODefinition{
+			Name: "NestedDTO", GoType: reflect.TypeOf(sample{}),
+			Fields: []contract.DTOField{{
+				Name: "nested", Type: "object", DisallowAdditional: disallowNested,
+				Constraint: contract.Constraint{Required: true},
+				Fields:     []contract.DTOField{{Name: "known", Type: "string", Constraint: contract.Constraint{Required: true}}},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta := httpx.RouteMeta{
+			ID: "api.nested.get", OperationID: "getNested", Method: "GET", Path: "/api/v1/nested",
+			Surface: httpx.MetaSurfaceAPI, Auth: httpx.MetaAuthPublic, Scope: httpx.MetaScopeNone,
+			CSRF: httpx.MetaCSRFNone, Elevation: httpx.MetaElevationNone, Audit: []string{"none"},
+			RateLimit: httpx.MetaRateLimitAPIDefault, Concurrency: httpx.MetaConcurrencyNone, Idempotency: httpx.MetaIdempotencyNone,
+		}
+		r.MustRegister(contract.OperationDescriptor{
+			Method: "GET", Path: "/api/v1/nested", Pagination: contract.PaginationNone, Batch: contract.BatchNone,
+			Success: contract.ResponseSpec{Content: contract.EnvelopeContent("NestedDTO")},
+		})
+		doc, err := r.Document([]httpx.RouteMeta{meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc, fmt.Sprintf(`{"success":true,"code":"OK","message":"OK","data":{"nested":{"known":"v","future_nested":123}},"request_id":%q,"timestamp":%q}`, fixedRequestID, fixedTimestamp)
+	}
+	openDoc, body := newDoc(false)
+	nested := contract.Schema(openDoc.Components.Schemas["NestedDTO"]["properties"].(map[string]any)["nested"].(contract.Schema))
+	if nested["additionalProperties"] != true {
+		t.Fatalf("nested DTO must allow unknown fields by default, got %v", nested["additionalProperties"])
+	}
+	in := contract.ResponseInput{
+		Method: "GET", Path: "/api/v1/nested", Status: 200,
+		ContentType: core.ContentTypeJSON, Body: []byte(body),
+		Headers: http.Header{"X-Request-Id": {fixedRequestID}},
+	}
+	if err := openDoc.ValidateResponse(in); err != nil {
+		t.Fatalf("unknown nested response field must pass: %v", err)
+	}
+	closedDoc, closedBody := newDoc(true)
+	closedNested := contract.Schema(closedDoc.Components.Schemas["NestedDTO"]["properties"].(map[string]any)["nested"].(contract.Schema))
+	if closedNested["additionalProperties"] != false {
+		t.Fatalf("explicitly disallowed nested DTO must have additionalProperties=false, got %v", closedNested["additionalProperties"])
+	}
+	in.Body = []byte(closedBody)
+	if err := closedDoc.ValidateResponse(in); err == nil || !strings.Contains(err.Error(), "future_nested") {
+		t.Fatalf("explicitly closed nested DTO must reject unknown field, got %v", err)
+	}
+}
+
+func TestSecurityMatchesAuthScopesAndSSEBlankLineReset(t *testing.T) {
+	// scopes 值差异（空 vs 非空）必须被识别。
+	if contract.SecurityMatchesAuth([]map[string][]string{{"cookieSession": {"extra"}}}, httpx.MetaAuthSession, "/api/v1/version") {
+		t.Fatal("extra security scopes must not match")
+	}
+	if !contract.SecurityMatchesAuth([]map[string][]string{{"cookieSession": {}}}, httpx.MetaAuthSession, "/api/v1/version") {
+		t.Fatal("empty scopes must match session auth")
+	}
+	// SSE 空行清空事件缓冲：含 event/id 但无 data 的注释事件不得污染下一事件。
+	strict := contract.ObjectSchema([]string{"event", "data"}, map[string]contract.Schema{
+		"event": {"type": "string", "enum": []any{"message"}},
+		"data":  {"type": "string"},
+	})
+	doc := &contract.Document{
+		Paths: map[string]map[string]contract.OperationSpec{
+			"/api/v1/events/stream": {"get": {
+				Responses: map[string]any{"200": contract.ResponseSpec{
+					Content: map[string]contract.MediaTypeSpec{"text/event-stream": {ItemSchema: strict}},
+				}},
+				Security: []map[string][]string{{"cookieSession": {}}},
+			}},
+		},
+	}
+	in := contract.ResponseInput{
+		Method: "GET", Path: "/api/v1/events/stream", Status: 200,
+		ContentType: "text/event-stream",
+		Body:        []byte("event: stale\nid: 1\n\n: comment\nevent: message\ndata: ok\n\n"),
+		Headers:     http.Header{"X-Request-Id": {fixedRequestID}},
+	}
+	if err := doc.ValidateResponse(in); err != nil {
+		t.Fatalf("blank line must reset stale SSE event fields: %v", err)
 	}
 }
 

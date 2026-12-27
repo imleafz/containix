@@ -301,22 +301,32 @@ func SecurityForAuth(auth httpx.MetaAuth, path string) []map[string][]string {
 
 // SCIMErrorResponses 生成 SCIM RFC 7644 错误响应覆盖（application/scim+json + SCIMError），
 // 供 SCIM 路由 owner 直接放入 OperationDescriptor.StatusOverrides，降低覆盖成本。
-// statuses 为空时返回全部常见 SCIM 错误状态码。
+// statuses 为空时使用 CommonErrorStatuses（含 428/502/507），避免遗漏状态码后回退为 ErrorEnvelope。
 func SCIMErrorResponses(statuses ...int) map[int]ResponseSpec {
 	if len(statuses) == 0 {
-		statuses = []int{
-			http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
-			http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusConflict,
-			http.StatusPreconditionFailed, http.StatusRequestEntityTooLarge,
-			http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity,
-			http.StatusTooManyRequests, http.StatusInternalServerError,
-			http.StatusServiceUnavailable,
-		}
+		statuses = CommonErrorStatuses
 	}
+	requestIDHeader := map[string]any{"$ref": "#/components/headers/X-Request-Id"}
 	out := make(map[int]ResponseSpec, len(statuses))
 	for _, status := range statuses {
+		headers := map[string]any{"X-Request-Id": requestIDHeader}
+		switch status {
+		case http.StatusUnauthorized:
+			headers["WWW-Authenticate"] = map[string]any{
+				"description": `Bearer realm="containix"`,
+				"schema":      Schema{"type": "string"},
+			}
+		case http.StatusMethodNotAllowed:
+			headers["Allow"] = map[string]any{
+				"description": "该路径支持的方法列表。",
+				"schema":      Schema{"type": "string"},
+			}
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			headers["Retry-After"] = map[string]any{"$ref": "#/components/headers/Retry-After"}
+		}
 		out[status] = ResponseSpec{
 			Description: "SCIM RFC 7644 Error",
+			Headers:     headers,
 			Content: map[string]MediaTypeSpec{
 				"application/scim+json": {Schema: Ref("SCIMError")},
 			},
